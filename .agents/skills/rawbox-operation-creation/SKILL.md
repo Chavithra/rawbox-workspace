@@ -100,6 +100,9 @@ const sumNumbersDefinition = createOperationDefinition(
 export default sumNumbersDefinition;
 ```
 
+### Emitting Logs or Progress from a Handler:
+Handlers may optionally accept a second `context: HandlerContext` parameter (`async (input, context) => ...`) to emit structured `log` or `step.progress` events to the host (for example `@rawbox/runner`) via `context.emitRunEvent(...)`. It returns `true` if a host accepted the event and `false` when running standalone (so you can fall back to `console.*` if needed).
+
 ---
 
 ## 4. Testing the Operation

@@ -719,8 +719,8 @@ export type RunHeartbeatEvent = Static<typeof RunHeartbeatEvent>;
 
 /**
  * `step.progress` — opt-in: an operation reports what it is doing partway
- * through a long step, via the same ambient run-event channel `log` uses
- * (`@rawbox/plugin`'s `emitRunEvent`, OBSERVABILITY.md, "Event kinds").
+ * through a long step, via the same `HandlerContext` `log` uses
+ * (`context.emitRunEvent`, `@rawbox/plugin`, OBSERVABILITY.md, "Event kinds").
  *
  * Validated and stamped identically to `log` (see `producer.ts`): the runner
  * recognises the event kind, not the plugin that sent it, stamps the envelope

@@ -96,8 +96,6 @@ describe('run registry — end-to-end lifecycle', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: lifecycle-ok-workflow
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -108,6 +106,7 @@ storage:
 steps:
   - label: sleep-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -158,8 +157,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: lifecycle-error-workflow
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -174,6 +171,7 @@ storage:
 steps:
   - label: echo-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: value-ops/echo
     inputs:
       value: echo_input
@@ -197,8 +195,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: lifecycle-bootstrap-failed-workflow
-plugins:
-  "rawbox-plugin-nonexistent-e2e": "file:${path.join(rootDir, 'no-such-plugin-dir')}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -206,6 +202,7 @@ storage:
 steps:
   - label: unreachable-step
     plugin: "rawbox-plugin-nonexistent-e2e"
+    specifier: "file:${path.join(rootDir, 'no-such-plugin-dir')}"
     operation: whatever/op
     inputs: {}
 `.trim(),

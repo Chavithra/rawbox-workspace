@@ -31,17 +31,15 @@
  * These are the honest edges of "stop waiting", recorded here rather than fixed:
  *
  * - **The orphaned handler keeps running.** A bound limits the *wait*, not the
- *   *execution*: nothing here is an abort signal. No late store write is
- *   possible — handlers never touch the store, and every write happens from
- *   `doneStep`, which is `null` on this path — but a side effect outside the
- *   store (an HTTP POST already in flight, a file already opened) is not undone.
- * - **Log lines from an abandoned handler are misattributed.** The run-event
- *   channel `emitRunEvent` writes to is a process-wide `Symbol.for` global, and
- *   the producer stamps a `log`/`step.progress` event with whichever step is in
- *   flight *when it arrives*. An orphaned handler that logs after its step was
- *   abandoned therefore lands under a later step. This is pre-existing on the
- *   SIGTERM path (an interrupted run abandons its in-flight handler the same
- *   way); a timeout makes it reachable without an operator.
+ *   *execution*: nothing here is an abort signal yet (until `AbortSignal` is
+ *   added to `HandlerContext`). No late store write is possible — handlers
+ *   never touch the store, and every write happens from `doneStep`, which is
+ *   `null` on this path — but a side effect outside the store (an HTTP POST
+ *   already in flight, a file already opened) is not undone. Step-scoped
+ *   revocation on `HandlerContext` (`stepContext?.revoke()` and `inFlight`
+ *   identity checks in `RunEventProducer`) ensures late `context.emitRunEvent`
+ *   calls from an abandoned handler return `false` instead of misattributing
+ *   events to a later step or writing into a closed run.
  * - **A pending timer survives an interrupt.** See {@link startDeadline} and
  *   `RunWorkflowOptions.signal`.
  * - **The bound covers this actor only.** `preloadStepDefinitions` in
@@ -60,6 +58,7 @@ import { ok, err, type Result } from 'neverthrow';
 import { loadDefinition } from '@rawbox/plugin/core';
 
 import type { ContractRegistryCache } from '@rawbox/plugin/core';
+import type { StepHandlerContextHandle } from '../../events/producer.js';
 import type { DoneStep, MachineExecution } from '../machine-types.js';
 import type { ResolvedWorkflow } from '../../workflow/workflow-types.js';
 import { TIMED_OUT, startDeadline } from './deadline.js';
@@ -117,12 +116,18 @@ function describeTimeout(
 // ---------------------------------------------------------------------------
 
 export const runFunc = async ({
-  input: { contractRegistryCache, workflow, execution },
+  input: {
+    contractRegistryCache,
+    workflow,
+    execution,
+    createStepHandlerContext,
+  },
 }: {
   input: {
     contractRegistryCache: ContractRegistryCache;
     workflow: ResolvedWorkflow;
     execution: MachineExecution;
+    createStepHandlerContext?: (() => StepHandlerContextHandle) | undefined;
   };
 }): Promise<Result<{
   doneStep: DoneStep;
@@ -171,6 +176,8 @@ export const runFunc = async ({
     );
   };
 
+  let stepContext: StepHandlerContextHandle | undefined;
+
   try {
     const definitionResult = await deadline.race(
       loadDefinition(step.definitionLocation, contractRegistryCache),
@@ -185,9 +192,10 @@ export const runFunc = async ({
     }
 
     const definition = definitionResult.value;
+    stepContext = createStepHandlerContext?.();
 
     const handlerResult = await deadline.race(
-      definition.validatedHandler(handlerInput),
+      definition.validatedHandler(handlerInput, stepContext?.context),
     );
 
     if (handlerResult === TIMED_OUT) {
@@ -216,6 +224,12 @@ export const runFunc = async ({
       },
     });
   } finally {
+    // Revoke the step's HandlerContext before/alongside disarming the timer so
+    // any orphaned async work from a timed-out or completed handler stops
+    // emitting events immediately. On an interrupt where this `finally` never
+    // runs, `RunEventProducer.createStepHandlerContext()` still rejects late
+    // calls via `inFlight` identity and `runEndEmitted`.
+    stepContext?.revoke();
     // Every exit above disarms the timer, so a step that finished well within
     // its bound leaves nothing behind holding the event loop open. The one path
     // that skips this is an interrupt: a stopped actor's promise is abandoned

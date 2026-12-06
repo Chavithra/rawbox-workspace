@@ -8,14 +8,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const tempDir = path.join(__dirname, 'temp-output');
 
-describe('copyTemplateFile', () => {
-  beforeAll(async () => {
-    await fs.mkdir(tempDir, { recursive: true });
-  });
+beforeAll(async () => {
+  await fs.mkdir(tempDir, { recursive: true });
+});
 
-  afterAll(async () => {
-    await fs.rm(tempDir, { recursive: true, force: true });
-  });
+afterAll(async () => {
+  await fs.rm(tempDir, { recursive: true, force: true });
+});
+
+describe('copyTemplateFile', () => {
 
   it('should copy and render an EJS template file correctly', async () => {
     const destPath = path.join(tempDir, 'package.json');
@@ -128,12 +129,10 @@ describe('plugin package.json template — dependency kinds', () => {
   });
 
   it('floors @rawbox/plugin at a caret range, defaulting when none is supplied', async () => {
-    // No `pluginSdkVersion` passed in. Two commands render this template —
-    // `plugin create` and `project create` — and when only the first supplied
-    // the value, the second rendered `^undefined`: a manifest that installs
-    // nothing and fails at the scaffold's first import. The guard in the
-    // template is what makes a forgetful third caller merely stale rather than
-    // broken.
+    // No `pluginSdkVersion` passed in: if a caller omits it, rendering
+    // `^undefined` would produce a manifest that installs nothing and fails at
+    // the scaffold's first import. The guard in the template is what makes a
+    // forgetful caller merely stale rather than broken.
     const manifest = await renderedManifest();
     expect(manifest.peerDependencies?.['@rawbox/plugin']).toBe('^0.1.0');
     expect(manifest.devDependencies?.['@rawbox/plugin']).toBe('^0.1.0');

@@ -427,6 +427,49 @@ describe('runStepFunc — a step\'s timeoutMs', () => {
     expect(result._unsafeUnwrap().doneStep).toMatchObject({ index: 0 });
     expect(result._unsafeUnwrap().doneStep?.outputRecord).toHaveProperty('timestamp');
   });
+
+  it('creates and revokes a step HandlerContext on both normal completion and StepTimeoutError', async () => {
+    let createdCount = 0;
+    let revokedCount = 0;
+    const createStepHandlerContext = () => {
+      createdCount += 1;
+      let revoked = false;
+      return {
+        context: {
+          emitRunEvent: () => !revoked,
+        },
+        revoke: () => {
+          revoked = true;
+          revokedCount += 1;
+        },
+      };
+    };
+
+    const okResult = await runStepFunc({
+      input: {
+        contractRegistryCache,
+        workflow: sleepWorkflow(),
+        execution: { todoStep: { index: 0, inputRecord: { ms: 10 } }, doneStep: null },
+        createStepHandlerContext,
+      },
+    });
+    expect(okResult.isOk()).toBe(true);
+    expect(createdCount).toBe(1);
+    expect(revokedCount).toBe(1);
+
+    const timeoutResult = await runStepFunc({
+      input: {
+        contractRegistryCache,
+        workflow: sleepWorkflow(30),
+        execution: { todoStep: { index: 0, inputRecord: { ms: 60_000 } }, doneStep: null },
+        createStepHandlerContext,
+      },
+    });
+    expect(timeoutResult.isErr()).toBe(true);
+    expect(timeoutResult._unsafeUnwrapErr()).toBeInstanceOf(StepTimeoutError);
+    expect(createdCount).toBe(2);
+    expect(revokedCount).toBe(2);
+  });
 });
 
 describe('Workflow State Machine Integration', () => {

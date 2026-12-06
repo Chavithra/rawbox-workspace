@@ -33,16 +33,18 @@ export async function loadDefinition(
     return err(`Contract not found in registry: ${definitionLocation.definitionPath}`);
   }
 
+  const basePath = definitionLocation.contractRegistryPath ?? registry.contractRegistryPath;
+
   if (contract.type === 'operation') {
     return await loadOperationDefinition({
-      contractRegistryHash: registry.contractRegistryPath,
+      contractRegistryHash: basePath,
       definitionPath: definitionLocation.definitionPath,
     });
   }
 
   if (contract.type === 'control-flow') {
     return await loadControlFlowDefinition({
-      contractRegistryHash: registry.contractRegistryPath,
+      contractRegistryHash: basePath,
       definitionPath: definitionLocation.definitionPath,
     });
   }

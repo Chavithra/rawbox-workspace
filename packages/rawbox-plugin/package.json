@@ -49,8 +49,6 @@
   },
   "scripts": {
     "build": "tsc",
-    "demo-definition": "npx tsx src/demos/demo-definition.js",
-    "demo-registry": "npm run build && node dist/demos/demo-registry.js",
     "lint": "eslint .",
     "start": "npm run build && node dist/index.js",
     "test": "vitest run tests",

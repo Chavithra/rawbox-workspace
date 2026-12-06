@@ -184,8 +184,8 @@ With this architecture, the Runner can trust that any `Definition` it receives m
 ## 4. Building Rawbox Plugins
 
 A Rawbox plugin is a modular, content-addressable package exposing **Operation** or
-**Control-Flow** definitions. A workflow can reach any package it declares under
-`plugins:`, but to be **auto-discovered** a package must satisfy all three of:
+**Control-Flow** definitions. A workflow step can reference any package via `plugin:` +
+`specifier:`, and to be **auto-discovered** a package must satisfy all three of:
 
 1. **Naming**: The `rawbox-plugin-*` prefix (e.g. `rawbox-plugin-example`), optionally inside any scope (e.g. `@acme/rawbox-plugin-example`).
 2. **Keywords**: The keyword `"rawbox-plugin"` in its `package.json`.
@@ -258,7 +258,7 @@ generic directly over TypeBox's `TObject`, which includes a *computed* field:
 `required: TRequiredArray<Properties>`, a tuple type TypeScript evaluates fresh per installed
 copy of `typebox`. When a plugin's `typebox` and `@rawbox/plugin`'s `typebox` were different
 installed copies — which npm's dedupe cannot always prevent; an isolated `node_modules` tree,
-as `workspace setup` produces (see [@rawbox/runner](../rawbox-runner/README.md)), is its own
+as each env `workspace setup` produces (see [@rawbox/runner](../rawbox-runner/README.md)), is its own
 resolution root — TypeScript fell back to comparing that computed tuple structurally and
 refused to unify it. The failure was genuinely confusing: it did **not** say "typebox version
 mismatch". It said something like:
@@ -310,7 +310,7 @@ conditional or mapped type written over the type parameter — even one that loo
 ### Diagnosing a version mismatch
 
 `npx rawbox-cli plugin info <workflow file>` still resolves every declared plugin from the
-workspace's own install and, alongside the usual status and lock report, reports that plugin's
+workflow's own dependency env and, alongside the usual status and lock report, reports that plugin's
 resolved `typebox` version next to the framework's. Since the two no longer have to agree for
 correctness, this is neutral context, not a diagnosis: it states the two resolved versions and
 stops there — it does not prescribe pinning one to the other.
@@ -458,9 +458,10 @@ Two details are load-bearing:
 * **The `node_modules` walk in step 2 is not an optimization.** `require.resolve('<dep>/package.json')` cannot be used: Node's `exports` encapsulation blocks deep imports a package's `exports` map does not list, and every Rawbox plugin declares `exports`. Walking up from the workspace directory also handles hoisting.
 * **Steps 3 and 4 run before the import.** The keyword is the opt-in, and checking the subpath first means a missing export is reported as a skip reason rather than as an opaque module-resolution failure.
 
-Resolution starts from the workspace's target folder (see `resolveTargetFolder`), then the
-workspace directory, then the process cwd — which is what makes `workspace setup` and
-`workflow run` agree on where a plugin lives.
+Resolution starts from the workflow's env, `<target folder>/envs/<hash>/` (see
+`resolveTargetFolder`), then the target folder, the workspace directory and the process
+cwd — which is what makes `workspace setup` and `workflow run` agree on where a plugin
+lives.
 
 ### Registry Cache Hashing
 
@@ -480,45 +481,57 @@ npx rawbox-cli registry hash ./packages/rawbox-plugin-example/dist/contract-regi
 
 ---
 
-## 6. The Run-Event Channel
+## 6. Handler Context & Run Events
 
-A handler's signature is `(input) => Result<…>` and nothing more — it receives no
-run context, no logger, no span. `@rawbox/plugin`'s **run-event channel** is the one
-seam a definition has for handing a structured event to whatever is executing it
-anyway, without that signature growing a parameter:
+A handler's signature is `(input, context) => Result<…>`, where `context` is a
+host-injected `HandlerContext` (`@rawbox/plugin`). Handlers that do not emit
+events can keep writing `(input) => …` with no second parameter; handlers that
+do want to emit structured events read `context.emitRunEvent`:
 
 ```typescript
-import { emitRunEvent } from '@rawbox/plugin';
-
-const routed = emitRunEvent({ event: 'log', level: 'info', message: 'checkpoint reached' });
-// `routed` is `false` with no host installed — see the fallback note below.
+const myDefinition = createOperationDefinition(
+  './my.definition.js',
+  async (input, context) => {
+    const routed = context.emitRunEvent({
+      event: 'log',
+      level: 'info',
+      message: 'checkpoint reached',
+    });
+    // `routed` is `false` with no host attached — see the fallback note below.
+    return ok({ ... });
+  },
+);
 ```
 
-`emitRunEvent` hands the payload to whatever `RunEventChannel` the host installed via
-`setRunEventChannel` (`@rawbox/plugin/core`) — an **ambient, process-wide slot**
-addressed by a `Symbol.for` key, not a module-level variable, because a plugin
-resolved into a workspace's own `.rawbox/node_modules` is frequently a *different
-copy* of this package than the one the host imported, and only a cross-realm symbol
-registry guarantees both land on the same slot. `@rawbox/runner`'s
-`runWorkflowInstance` installs the channel for the duration of a run and removes it
-afterwards (see [@rawbox/runner](../rawbox-runner/README.md) §4.2); a host recognises
-**the event kind it owns**, never which plugin sent it, and drops any kind it does
-not. With no channel installed — a unit test, a different embedder — `emitRunEvent`
-returns `false` rather than throwing, which is the signal a definition uses to fall
-back to its own standalone behaviour (`observability/log` in
-`@rawbox/rawbox-plugin-default` falls back to `console.<level>`, for instance) so a
-line is never simply lost.
+`context.emitRunEvent` hands the payload to whatever host called
+`validatedHandler(input, context)` — a plain `{ emitRunEvent }` object passed
+explicitly per execution rather than an ambient global channel, so concurrent
+in-process runs never interfere and a copy of `@rawbox/plugin` inside a
+workflow's own `.rawbox/envs/<hash>/node_modules` receives the host context
+directly across the `validatedHandler` call boundary. `@rawbox/runner` creates
+a **step-scoped, revocable** `HandlerContext` for each step execution (see
+[@rawbox/runner](../rawbox-runner/README.md) §4.2), revoking it when the step
+finishes, times out, or is interrupted so late calls from orphaned background
+work return `false` instead of misattributing events to a later step; a host
+recognises **the event kind it owns**, never which plugin sent it, and drops any
+kind it does not. With no host attached — a unit test calling
+`validatedHandler(input)` with one argument, a different embedder —
+`validatedHandler` supplies a default context whose `emitRunEvent` returns
+`false` (and catches any exception thrown by a host's `emitRunEvent`, also
+returning `false`), which is the signal a definition uses to fall back to its
+own standalone behaviour (`observability/log` in `@rawbox/rawbox-plugin-default`
+falls back to `console.<level>`, for instance) so a line is never simply lost.
 
-**`step.progress`** is the second event kind the runner recognises through this same
-channel, alongside `log` (see [@rawbox/runner](../rawbox-runner/README.md#44-stepprogress--opt-in-mid-step-progress)
-§4.4): it is opt-in
-mid-step progress for an operation with real work to report partway through a long
-step, e.g. a batch import that wants to say "4200 of 10000 rows processed" without
-waiting for the step to finish. Call it exactly like `log`, just with no `level`:
-`emitRunEvent({ event: 'step.progress', message: 'processed 4200 of 10000 rows',
-data: { processed: 4200, total: 10000 } })` — the runner-side channel host validates
-and stamps it the same way it does `log` (a non-string `message` is dropped, an
-absent one is fine since a progress line may carry only `data`), attaches the
-envelope and the current step's correlation, and routes it into the same NDJSON
-file, terminal render, and OTel span the rest of the stream uses — no side channel,
-no new host API to learn.
+**`step.progress`** is the second event kind the runner recognises through this
+same method, alongside `log` (see
+[@rawbox/runner](../rawbox-runner/README.md#44-stepprogress--opt-in-mid-step-progress)
+§4.4): it is opt-in mid-step progress for an operation with real work to report
+partway through a long step, e.g. a batch import that wants to say "4200 of
+10000 rows processed" without waiting for the step to finish. Call it exactly
+like `log`, just with no `level`:
+`context.emitRunEvent({ event: 'step.progress', message: 'processed 4200 of 10000 rows', data: { processed: 4200, total: 10000 } })`
+— the runner-side host validates and stamps it the same way it does `log` (a
+non-string `message` is dropped, an absent one is fine since a progress line may
+carry only `data`), attaches the envelope and the captured step's correlation,
+and routes it into the same NDJSON file, terminal render, and OTel span the
+rest of the stream uses — no side channel, no new host API to learn.

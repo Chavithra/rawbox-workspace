@@ -41,7 +41,6 @@ function workflowWithSteps(
     kind: 'Workflow',
     formatVersion: '1.0',
     name: 'example',
-    plugins: { '@rawbox/rawbox-plugin-default': '^1.0.0' },
     storage: { defaultStrategy: KV, ...block },
     steps,
   };
@@ -460,6 +459,7 @@ function stepBinding(role: string, ref: unknown): Record<string, unknown> {
   return {
     label: 'worker',
     plugin: '@rawbox/rawbox-plugin-default',
+    specifier: '^1.0.0',
     operation: 'time/sleep',
     [role]: { field: ref },
   };
@@ -793,6 +793,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'sleep_ms' },
         outputs: { timestamp: 'bound_only_key' },
@@ -873,6 +874,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'sleep_ms' },
       },
@@ -893,6 +895,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'cell' },
       },
@@ -915,6 +918,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'ghost' },
       },

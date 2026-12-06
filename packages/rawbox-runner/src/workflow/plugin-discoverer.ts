@@ -7,7 +7,13 @@ import {
   CONTRACT_REGISTRY_SUBPATH,
   loadPluginContractRegistry,
   pluginRegistryResolvable,
+  type PluginRegistryLoadFailure,
 } from './plugin-registry-loader.js';
+import {
+  canonicalLockSpecifier,
+  type PluginDependency,
+} from './dependency-env.js';
+import type { LoadedPluginRef } from './resolver.js';
 
 /** Subpath every Rawbox plugin must export to expose its ContractRegistry. */
 const REGISTRY_SUBPATH = `./${CONTRACT_REGISTRY_SUBPATH}`;
@@ -58,6 +64,47 @@ async function readDependencyPackageJson(
 export interface SkippedPlugin {
   name: string;
   reason: string;
+}
+
+/** A `(plugin, specifier)` dependency that failed to load. */
+export interface SkippedPluginDependency {
+  plugin: string;
+  specifier: string;
+  reason: string;
+}
+
+/** Options for {@link PluginDiscoverer.loadPluginDependencies}. */
+export interface PluginDependencyLoadOptions {
+  /** Base directories to resolve each `(plugin, specifier)` pair against, in order. */
+  resolveFromFor: (dependency: PluginDependency) => readonly string[];
+  /** Fall back to resolving the bare specifier relative to `@rawbox/runner` when no base resolves. */
+  bareSpecifierFallback?: boolean;
+}
+
+/** Outcome of loading a list of `(plugin, specifier)` dependencies into a cache. */
+export interface PluginDependencyLoadResult {
+  /** `(plugin, canonicalSpecifier) → { registryHash, registryPath? }`, for `resolveWorkflow`. */
+  registryHashByDependency: Record<string, Record<string, LoadedPluginRef>>;
+  /** Dependencies whose registries are now in the cache, in request order. */
+  loaded: PluginDependency[];
+  /** Dependencies that failed to load, each with the reason why. */
+  skipped: SkippedPluginDependency[];
+}
+
+function formatLoadFailure(pluginName: string, failure: PluginRegistryLoadFailure): string {
+  if (failure.kind === 'not-a-registry') {
+    return (
+      `Module at '${pluginName}' does not have a default export ContractRegistry.` +
+      (failure.cause ? ` ${failure.cause[0]!.toUpperCase()}${failure.cause.slice(1)}.` : '')
+    );
+  }
+  if (failure.kind === 'import-failed') {
+    return `Failed to import registry for '${pluginName}': ${failure.cause}`;
+  }
+  return (
+    `Failed to import registry for '${pluginName}': could not resolve ` +
+    `'${failure.specifier}'.`
+  );
 }
 
 /** Outcome of scanning a workspace's dependencies for plugins. */
@@ -246,31 +293,75 @@ export class PluginDiscoverer {
       return ok(result.value.registryHash);
     }
 
-    const failure = result.error;
-    if (failure.kind === 'not-a-registry') {
-      return err(
-        `Module at '${pluginName}' does not have a default export ContractRegistry.` +
-          (failure.cause ? ` ${failure.cause[0]!.toUpperCase()}${failure.cause.slice(1)}.` : ''),
-      );
+    return err(formatLoadFailure(pluginName, result.error));
+  }
+
+  /**
+   * Loads a list of `(plugin, specifier)` dependencies into `registryCache`,
+   * resolving each pair from its own base directory list.
+   *
+   * Deduplicates by `(plugin, canonicalLockSpecifier(specifier))` and captures
+   * both `registryHash` and `registryPath` so `resolveWorkflow` can preserve the
+   * exact module directory per step even when two versions of one plugin share
+   * an identical `contractRecord` hash.
+   */
+  public static async loadPluginDependencies(
+    dependencies: readonly PluginDependency[],
+    registryCache: ContractRegistryCache,
+    options: PluginDependencyLoadOptions,
+  ): Promise<PluginDependencyLoadResult> {
+    const unique: Array<{ dep: PluginDependency; canonicalSpec: string }> = [];
+    const seen = new Set<string>();
+
+    for (const dep of dependencies) {
+      const canonicalSpec = canonicalLockSpecifier(dep.specifier);
+      const key = `${dep.plugin}\0${canonicalSpec}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push({ dep, canonicalSpec });
     }
-    if (failure.kind === 'import-failed') {
-      return err(`Failed to import registry for '${pluginName}': ${failure.cause}`);
-    }
-    // Defensive: with the fallback on, the loader never reports `unresolved`.
-    return err(
-      `Failed to import registry for '${pluginName}': could not resolve ` +
-        `'${failure.specifier}'.`,
+
+    const loadResults = await Promise.all(
+      unique.map(({ dep }) =>
+        loadPluginContractRegistry(dep.plugin, {
+          resolveFrom: options.resolveFromFor(dep),
+          registryCache,
+          ...(options.bareSpecifierFallback === true ? { bareSpecifierFallback: true } : {}),
+        }),
+      ),
     );
+
+    const registryHashByDependency: Record<string, Record<string, LoadedPluginRef>> = {};
+    const loaded: PluginDependency[] = [];
+    const skipped: SkippedPluginDependency[] = [];
+
+    unique.forEach(({ dep, canonicalSpec }, index) => {
+      const result = loadResults[index]!;
+      if (result.isErr()) {
+        skipped.push({
+          plugin: dep.plugin,
+          specifier: dep.specifier,
+          reason: formatLoadFailure(dep.plugin, result.error),
+        });
+        return;
+      }
+
+      const bySpecifier = (registryHashByDependency[dep.plugin] ??= {});
+      bySpecifier[canonicalSpec] = {
+        registryHash: result.value.registryHash,
+        ...(result.value.registryPath === undefined
+          ? {}
+          : { registryPath: result.value.registryPath }),
+      };
+      loaded.push(dep);
+    });
+
+    return { registryHashByDependency, loaded, skipped };
   }
 
   /**
    * Loads a known list of plugin packages into the cache and returns the
    * package → registry-hash mapping alongside it.
-   *
-   * The packages are named by the workflow's `plugins:` map, so
-   * a caller usually knows them without scanning a `package.json`; that is what
-   * this entry point exists for, and {@link discoverAndLoadPlugins} layers
-   * discovery on top of it.
    *
    * A package that fails to load is recorded in `skipped` rather than aborting
    * the batch. A partial result is genuinely more useful than a hard failure
@@ -326,7 +417,7 @@ export class PluginDiscoverer {
    * duplicate `loadPlugins`' loading/caching behaviour — it answers "would
    * this resolve", nothing more.
    *
-   * @param pluginNameList - Package names to check (a workflow's `plugins:` keys).
+   * @param pluginNameList - Package names to check.
    * @param options - Optional resolution base, see {@link PluginLoadOptions}.
    * @returns Names, in request order, of the plugins that would NOT resolve.
    *   Empty means every plugin resolves.

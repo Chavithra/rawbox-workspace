@@ -4,7 +4,7 @@ import { Type } from 'typebox';
 import { ContractRegistryCache, setupContractRegistry } from '@rawbox/plugin/core';
 import type { Contract, ContractRegistry } from '@rawbox/plugin/core';
 
-import { resolveWorkflow } from '../../src/workflow/resolver.js';
+import { resolveWorkflow, type RegistryHashByDependency } from '../../src/workflow/resolver.js';
 import type { ResolvedWorkflow, Workflow } from '../../src/workflow/workflow-types.js';
 import type { RawboxLock } from '../../src/workflow/lock-types.js';
 
@@ -91,13 +91,13 @@ const DEFAULT_HASH = hashOf(DEFAULT_REGISTRY);
 const KRAKEN_HASH = hashOf(KRAKEN_REGISTRY);
 
 /** The map the runner builds from `PluginDiscoverer` + `addContractRegistry`. */
-const DEFAULT_MAP: Readonly<Record<string, string>> = {
-  [DEFAULT_PLUGIN]: DEFAULT_HASH,
+const DEFAULT_MAP: RegistryHashByDependency = {
+  [DEFAULT_PLUGIN]: { '^1.0.0': DEFAULT_HASH },
 };
-const KRAKEN_MAP: Readonly<Record<string, string>> = {
-  [KRAKEN_PLUGIN]: KRAKEN_HASH,
+const KRAKEN_MAP: RegistryHashByDependency = {
+  [KRAKEN_PLUGIN]: { 'file:../kraken': KRAKEN_HASH },
 };
-const BOTH_MAP: Readonly<Record<string, string>> = { ...DEFAULT_MAP, ...KRAKEN_MAP };
+const BOTH_MAP: RegistryHashByDependency = { ...DEFAULT_MAP, ...KRAKEN_MAP };
 
 function makeCache(
   registries: ContractRegistry<Contract>[] = [DEFAULT_REGISTRY],
@@ -112,7 +112,6 @@ function makeWorkflow(overrides: Partial<Workflow> = {}): Workflow {
     kind: 'Workflow',
     formatVersion: '1.0',
     name: 'example',
-    plugins: { [DEFAULT_PLUGIN]: '^1.0.0' },
     storage: { defaultStrategy: KV },
     steps: [],
     ...overrides,
@@ -136,6 +135,7 @@ function expectErr(result: { isErr(): boolean; error?: string; value?: unknown }
 const sleepStep = {
   label: 'sleep-step',
   plugin: DEFAULT_PLUGIN,
+  specifier: '^1.0.0',
   operation: 'time/sleep',
   inputs: { ms: 'sleep_ms' },
   outputs: { timestamp: 'sleep_done_at' },
@@ -166,6 +166,7 @@ describe('resolveWorkflow — step addressing', () => {
         {
           label: 'check-ready',
           plugin: DEFAULT_PLUGIN,
+          specifier: '^1.0.0',
           operation: 'control-flow/branch',
           inputs: {
             condition: 'is_ready',
@@ -195,7 +196,9 @@ describe('resolveWorkflow — step addressing', () => {
     const workflow = makeWorkflow({ steps: [sleepStep] as Workflow['steps'] });
 
     const resolved = expectOk(
-      resolveWorkflow(workflow, makeCache([registry]), { [DEFAULT_PLUGIN]: hashOf(registry) }),
+      resolveWorkflow(workflow, makeCache([registry]), {
+        [DEFAULT_PLUGIN]: { '^1.0.0': hashOf(registry) },
+      }),
     );
 
     expect(resolved.stepList[0]!.definitionLocation.contractRegistryHash).toBe(DEFAULT_HASH);
@@ -203,13 +206,13 @@ describe('resolveWorkflow — step addressing', () => {
 
   it('keeps two plugins apart', () => {
     const workflow = makeWorkflow({
-      plugins: { [DEFAULT_PLUGIN]: '^1.0.0', [KRAKEN_PLUGIN]: 'file:../kraken' },
       storage: { defaultStrategy: KV, keys: { queue_items: { strategy: FIFO } } },
       steps: [
         sleepStep,
         {
           label: 'drain-step',
           plugin: KRAKEN_PLUGIN,
+          specifier: 'file:../kraken',
           operation: 'queue/drain',
           inputs: { item: 'queue_items' },
           outputs: { drained: 'drained_count' },
@@ -225,6 +228,93 @@ describe('resolveWorkflow — step addressing', () => {
     expect(resolved.stepList[0]!.definitionLocation.contractRegistryHash).toBe(DEFAULT_HASH);
     expect(resolved.stepList[1]!.definitionLocation.contractRegistryHash).toBe(KRAKEN_HASH);
     expect(resolved.pluginPathList).toEqual([DEFAULT_PLUGIN, KRAKEN_PLUGIN]);
+  });
+
+  it('resolves two steps using different specifiers of one plugin with distinct hashes and registry paths', () => {
+    const v1Registry = makeRegistry(
+      defaultPluginContracts,
+      '/envs/v1/node_modules/@rawbox/rawbox-plugin-default/dist/contract-registry.js',
+    );
+    const v2Contracts = {
+      ...defaultPluginContracts,
+      './time/sleep-v2.definition.js': defaultPluginContracts['./time/sleep.definition.js'],
+    };
+    const v2Registry = makeRegistry(
+      v2Contracts,
+      '/envs/v2/node_modules/@rawbox/rawbox-plugin-default/dist/contract-registry.js',
+    );
+    const hashV1 = hashOf(v1Registry);
+    const hashV2 = hashOf(v2Registry);
+    expect(hashV1).not.toBe(hashV2);
+
+    const workflow = makeWorkflow({
+      steps: [
+        sleepStep,
+        {
+          ...sleepStep,
+          label: 'sleep-v2',
+          specifier: '^2.0.0',
+          operation: 'time/sleep-v2',
+        },
+      ] as Workflow['steps'],
+    });
+
+    const resolved = expectOk(
+      resolveWorkflow(workflow, makeCache([v1Registry, v2Registry]), {
+        [DEFAULT_PLUGIN]: {
+          '^1.0.0': { registryHash: hashV1, registryPath: v1Registry.contractRegistryPath },
+          '^2.0.0': { registryHash: hashV2, registryPath: v2Registry.contractRegistryPath },
+        },
+      }),
+    );
+
+    expect(resolved.pluginPathList).toEqual([DEFAULT_PLUGIN]);
+    expect(resolved.stepList[0]!.definitionLocation).toEqual({
+      contractRegistryHash: hashV1,
+      definitionPath: './time/sleep.definition.js',
+      contractRegistryPath: v1Registry.contractRegistryPath,
+    });
+    expect(resolved.stepList[1]!.definitionLocation).toEqual({
+      contractRegistryHash: hashV2,
+      definitionPath: './time/sleep-v2.definition.js',
+      contractRegistryPath: v2Registry.contractRegistryPath,
+    });
+  });
+
+  it('preserves distinct contractRegistryPath even when two versions share an identical contract hash', () => {
+    const v1Registry = makeRegistry(
+      defaultPluginContracts,
+      '/envs/v1/node_modules/@rawbox/rawbox-plugin-default/dist/contract-registry.js',
+    );
+    const v1PatchRegistry = makeRegistry(
+      defaultPluginContracts,
+      '/envs/v1-patch/node_modules/@rawbox/rawbox-plugin-default/dist/contract-registry.js',
+    );
+    const sharedHash = hashOf(v1Registry);
+    expect(hashOf(v1PatchRegistry)).toBe(sharedHash);
+
+    const workflow = makeWorkflow({
+      steps: [
+        { ...sleepStep, specifier: '1.0.0' },
+        { ...sleepStep, label: 'sleep-patch', specifier: '1.0.1' },
+      ] as Workflow['steps'],
+    });
+
+    const resolved = expectOk(
+      resolveWorkflow(workflow, makeCache([v1Registry, v1PatchRegistry]), {
+        [DEFAULT_PLUGIN]: {
+          '1.0.0': { registryHash: sharedHash, registryPath: v1Registry.contractRegistryPath },
+          '1.0.1': { registryHash: sharedHash, registryPath: v1PatchRegistry.contractRegistryPath },
+        },
+      }),
+    );
+
+    expect(resolved.stepList[0]!.definitionLocation.contractRegistryPath).toBe(
+      v1Registry.contractRegistryPath,
+    );
+    expect(resolved.stepList[1]!.definitionLocation.contractRegistryPath).toBe(
+      v1PatchRegistry.contractRegistryPath,
+    );
   });
 });
 
@@ -267,11 +357,11 @@ describe('resolveWorkflow — storage bindings', () => {
 
   it('carries `workflow:` through on a cross-workflow read, and only there', () => {
     const workflow = makeWorkflow({
-      plugins: { [KRAKEN_PLUGIN]: 'file:../kraken' },
       steps: [
         {
           label: 'drain-step',
           plugin: KRAKEN_PLUGIN,
+          specifier: 'file:../kraken',
           operation: 'queue/drain',
           inputs: {
             item: 'queue_items',
@@ -300,7 +390,6 @@ describe('resolveWorkflow — storage bindings', () => {
 
   it('takes a FIFO strategy from the keys: entry that declares it', () => {
     const workflow = makeWorkflow({
-      plugins: { [KRAKEN_PLUGIN]: 'file:../kraken' },
       storage: {
         defaultStrategy: KV,
         keys: {
@@ -312,6 +401,7 @@ describe('resolveWorkflow — storage bindings', () => {
         {
           label: 'drain-step',
           plugin: KRAKEN_PLUGIN,
+          specifier: 'file:../kraken',
           operation: 'queue/drain',
           inputs: { item: 'queue_items' },
           outputs: { drained: 'drained_count' },
@@ -531,6 +621,7 @@ describe('resolveWorkflow — steps', () => {
         {
           label: 'check-ready',
           plugin: DEFAULT_PLUGIN,
+          specifier: '^1.0.0',
           operation: 'control-flow/branch',
           inputs: { condition: 'is_ready', thenLabel: 'a', elseLabel: 'b' },
           errors: { message: 'branch_error' },
@@ -577,6 +668,7 @@ describe('resolveWorkflow — the removed { value: … } binding', () => {
   const literalBranchStep = {
     label: 'check-ready',
     plugin: DEFAULT_PLUGIN,
+    specifier: '^1.0.0',
     operation: 'control-flow/branch',
     inputs: {
       condition: 'is_ready',
@@ -645,6 +737,7 @@ describe('resolveWorkflow — the removed { value: … } binding', () => {
         {
           label: 'check-ready',
           plugin: DEFAULT_PLUGIN,
+          specifier: '^1.0.0',
           operation: 'control-flow/branch',
           inputs: {
             condition: 'is_ready',
@@ -699,7 +792,7 @@ describe('resolveWorkflow — rawbox.lock verification', () => {
   function lockWith(registryHash: string): RawboxLock {
     return {
       version: '1',
-      plugins: { [DEFAULT_PLUGIN]: { resolved: '1.0.0', registryHash } },
+      dependencies: { [DEFAULT_PLUGIN]: { '^1.0.0': { resolved: '1.0.0', registryHash } } },
     };
   }
 
@@ -737,27 +830,88 @@ describe('resolveWorkflow — rawbox.lock verification', () => {
     const workflow = makeWorkflow({ steps: [sleepStep] as Workflow['steps'] });
     const lock: RawboxLock = {
       version: '1',
-      plugins: {
-        [DEFAULT_PLUGIN]: { resolved: '1.0.0', registryHash: DEFAULT_HASH },
-        [KRAKEN_PLUGIN]: { resolved: '2.0.0', registryHash: 'a'.repeat(64) },
+      dependencies: {
+        [DEFAULT_PLUGIN]: { '^1.0.0': { resolved: '1.0.0', registryHash: DEFAULT_HASH } },
+        [KRAKEN_PLUGIN]: { '^2.0.0': { resolved: '2.0.0', registryHash: 'a'.repeat(64) } },
       },
     };
 
     expect(resolveWorkflow(workflow, makeCache(), DEFAULT_MAP, lock).isOk()).toBe(true);
   });
 
+  it('checks only the entry for the declared specifier, not a sibling pin of the same package', () => {
+    // Another workflow of the workspace pins `^2.0.0` into its own env; its
+    // entry must not be held against this workflow's `^1.0.0` install.
+    const workflow = makeWorkflow({ steps: [sleepStep] as Workflow['steps'] });
+    const lock: RawboxLock = {
+      version: '1',
+      dependencies: {
+        [DEFAULT_PLUGIN]: {
+          '^1.0.0': { resolved: '1.0.0', registryHash: DEFAULT_HASH },
+          '^2.0.0': { resolved: '2.0.0', registryHash: 'b'.repeat(64) },
+        },
+      },
+    };
+    expect(resolveWorkflow(workflow, makeCache(), DEFAULT_MAP, lock).isOk()).toBe(true);
+
+    const mismatched = makeWorkflow({
+      steps: [{ ...sleepStep, specifier: '^2.0.0' }] as Workflow['steps'],
+    });
+    const mismatchedMap: RegistryHashByDependency = {
+      [DEFAULT_PLUGIN]: { '^2.0.0': DEFAULT_HASH },
+    };
+    expect(expectErr(resolveWorkflow(mismatched, makeCache(), mismatchedMap, lock))).toContain(
+      'b'.repeat(64),
+    );
+  });
+
+  it('checks each specifier independently when one workflow uses two versions of one plugin', () => {
+    const workflow = makeWorkflow({
+      steps: [
+        { ...sleepStep, specifier: '^1.0.0' },
+        { ...sleepStep, label: 'sleep-v2', specifier: '^2.0.0' },
+      ] as Workflow['steps'],
+    });
+    const map: RegistryHashByDependency = {
+      [DEFAULT_PLUGIN]: {
+        '^1.0.0': DEFAULT_HASH,
+        '^2.0.0': DEFAULT_HASH,
+      },
+    };
+    const lock: RawboxLock = {
+      version: '1',
+      dependencies: {
+        [DEFAULT_PLUGIN]: {
+          '^1.0.0': { resolved: '1.0.0', registryHash: DEFAULT_HASH },
+          '^2.0.0': { resolved: '2.0.0', registryHash: 'c'.repeat(64) },
+        },
+      },
+    };
+
+    const message = expectErr(resolveWorkflow(workflow, makeCache(), map, lock));
+    expect(message).toContain('specifier: ^2.0.0');
+    expect(message).toContain('c'.repeat(64));
+  });
+
   it('accepts a partial lock that has no entry for a declared package', () => {
     const workflow = makeWorkflow({ steps: [sleepStep] as Workflow['steps'] });
-    const lock: RawboxLock = { version: '1', plugins: {} };
+    const lock: RawboxLock = { version: '1', dependencies: {} };
     expect(resolveWorkflow(workflow, makeCache(), DEFAULT_MAP, lock).isOk()).toBe(true);
   });
 });
 
 describe('resolveWorkflow — plugin/registry mapping', () => {
-  it('reports a declared package absent from the supplied map, listing what was supplied', () => {
+  it('reports a referenced (plugin, specifier) absent from the supplied map, listing what was supplied', () => {
     const workflow = makeWorkflow({
-      plugins: { [DEFAULT_PLUGIN]: '^1.0.0', [KRAKEN_PLUGIN]: 'file:../kraken' },
-      steps: [sleepStep] as Workflow['steps'],
+      steps: [
+        sleepStep,
+        {
+          label: 'drain-step',
+          plugin: KRAKEN_PLUGIN,
+          specifier: 'file:../kraken',
+          operation: 'queue/drain',
+        },
+      ] as Workflow['steps'],
     });
 
     const message = expectErr(resolveWorkflow(workflow, makeCache(), DEFAULT_MAP));
@@ -765,16 +919,13 @@ describe('resolveWorkflow — plugin/registry mapping', () => {
     expect(message).toContain(KRAKEN_PLUGIN);
     expect(message).toContain('no contract registry was loaded for it');
     expect(message).toContain('Registries were loaded for (1):');
-    expect(message).toContain(`- ${DEFAULT_PLUGIN}`);
+    expect(message).toContain(`- ${DEFAULT_PLUGIN}@^1.0.0`);
     expect(message).toContain('workspace setup');
-    // An unrelated package name must not attract a suggestion — a wrong "did
-    // you mean" is worse than none, since the full list is printed anyway.
     expect(message).not.toContain('Did you mean');
   });
 
   it('suggests the nearest supplied package name on a near miss', () => {
     const workflow = makeWorkflow({
-      plugins: { '@rawbox/rawbox-plugin-defualt': '^1.0.0' },
       steps: [
         { ...sleepStep, plugin: '@rawbox/rawbox-plugin-defualt' },
       ] as Workflow['steps'],
@@ -789,7 +940,7 @@ describe('resolveWorkflow — plugin/registry mapping', () => {
     const workflow = makeWorkflow({ steps: [sleepStep] as Workflow['steps'] });
 
     const message = expectErr(
-      resolveWorkflow(workflow, makeCache(), { [DEFAULT_PLUGIN]: 'b'.repeat(64) }),
+      resolveWorkflow(workflow, makeCache(), { [DEFAULT_PLUGIN]: { '^1.0.0': 'b'.repeat(64) } }),
     );
 
     expect(message).toContain(DEFAULT_PLUGIN);
@@ -809,15 +960,15 @@ describe('resolveWorkflow — plugin/registry mapping', () => {
 });
 
 describe('resolveWorkflow — error quality', () => {
-  it('lists the declared packages and suggests the nearest for an unmatched plugin', () => {
+  it('lists the loaded registries and suggests the nearest for an unmatched plugin', () => {
     const workflow = makeWorkflow({
       steps: [{ ...sleepStep, plugin: '@rawbox/rawbox-plugin-defualt' }] as Workflow['steps'],
     });
 
     const message = expectErr(resolveWorkflow(workflow, makeCache(), DEFAULT_MAP));
 
-    expect(message).toContain('is not declared in `plugins:`');
-    expect(message).toContain(`- ${DEFAULT_PLUGIN}`);
+    expect(message).toContain('no contract registry was loaded for it');
+    expect(message).toContain(`- ${DEFAULT_PLUGIN}@^1.0.0`);
     expect(message).toContain(`Did you mean "${DEFAULT_PLUGIN}"?`);
   });
 
@@ -847,7 +998,7 @@ describe('resolveWorkflow — error quality', () => {
     const message = expectErr(resolveWorkflow(workflow, makeCache(), DEFAULT_MAP));
 
     expect(message).toContain('step "a"');
-    expect(message).toContain('step "b"');
+    expect(message).toContain('not-declared');
     expect(message).toContain('step "c"');
   });
 
@@ -880,11 +1031,11 @@ describe('resolveWorkflow — control-flow type cross-check', () => {
     // anywhere, and as long as the step declares no outputs it resolves fine.
     const registry = makeRegistry(pickContracts);
     const workflow = makeWorkflow({
-      plugins: { [KRAKEN_PLUGIN]: 'file:../kraken' },
       steps: [
         {
           label: 'pick',
           plugin: KRAKEN_PLUGIN,
+          specifier: 'file:../kraken',
           operation: 'routing/pick',
           inputs: { condition: 'is_ready' },
           errors: { message: 'pick_error' },
@@ -893,7 +1044,9 @@ describe('resolveWorkflow — control-flow type cross-check', () => {
     });
 
     const resolved = expectOk(
-      resolveWorkflow(workflow, makeCache([registry]), { [KRAKEN_PLUGIN]: hashOf(registry) }),
+      resolveWorkflow(workflow, makeCache([registry]), {
+        [KRAKEN_PLUGIN]: { 'file:../kraken': hashOf(registry) },
+      }),
     );
 
     expect(resolved.stepList[0]!.definitionLocation.definitionPath).toBe(
@@ -908,11 +1061,11 @@ describe('resolveWorkflow — control-flow type cross-check', () => {
     // so only the resolver can see that the contract has no outputSchema.
     const registry = makeRegistry(pickContracts);
     const workflow = makeWorkflow({
-      plugins: { [KRAKEN_PLUGIN]: 'file:../kraken' },
       steps: [
         {
           label: 'pick',
           plugin: KRAKEN_PLUGIN,
+          specifier: 'file:../kraken',
           operation: 'routing/pick',
           inputs: { condition: 'is_ready' },
           outputs: { label: 'next_label' },
@@ -921,7 +1074,9 @@ describe('resolveWorkflow — control-flow type cross-check', () => {
     });
 
     const message = expectErr(
-      resolveWorkflow(workflow, makeCache([registry]), { [KRAKEN_PLUGIN]: hashOf(registry) }),
+      resolveWorkflow(workflow, makeCache([registry]), {
+        [KRAKEN_PLUGIN]: { 'file:../kraken': hashOf(registry) },
+      }),
     );
 
     expect(message).toContain('produces no outputs');
@@ -942,11 +1097,11 @@ describe('resolveWorkflow — control-flow type cross-check', () => {
       },
     });
     const workflow = makeWorkflow({
-      plugins: { [KRAKEN_PLUGIN]: 'file:../kraken' },
       steps: [
         {
           label: 'tally',
           plugin: KRAKEN_PLUGIN,
+          specifier: 'file:../kraken',
           operation: 'control-flow/tally',
           inputs: { n: 'count' },
         },
@@ -954,7 +1109,9 @@ describe('resolveWorkflow — control-flow type cross-check', () => {
     });
 
     const message = expectErr(
-      resolveWorkflow(workflow, makeCache([registry]), { [KRAKEN_PLUGIN]: hashOf(registry) }),
+      resolveWorkflow(workflow, makeCache([registry]), {
+        [KRAKEN_PLUGIN]: { 'file:../kraken': hashOf(registry) },
+      }),
     );
 
     expect(message).toContain('declares type "operation"');
@@ -966,14 +1123,15 @@ describe('resolveWorkflow — control-flow type cross-check', () => {
       './weird/thing.definition.js': { type: 'trigger', inputSchema: Type.Object({}) },
     });
     const workflow = makeWorkflow({
-      plugins: { [KRAKEN_PLUGIN]: 'file:../kraken' },
       steps: [
-        { label: 'w', plugin: KRAKEN_PLUGIN, operation: 'weird/thing' },
+        { label: 'w', plugin: KRAKEN_PLUGIN, specifier: 'file:../kraken', operation: 'weird/thing' },
       ] as Workflow['steps'],
     });
 
     const message = expectErr(
-      resolveWorkflow(workflow, makeCache([registry]), { [KRAKEN_PLUGIN]: hashOf(registry) }),
+      resolveWorkflow(workflow, makeCache([registry]), {
+        [KRAKEN_PLUGIN]: { 'file:../kraken': hashOf(registry) },
+      }),
     );
     expect(message).toContain('unrecognised type "trigger"');
   });
@@ -1010,7 +1168,7 @@ describe('resolveWorkflow — bounded steps', () => {
     });
 
     return resolveWorkflow(workflow, makeCache([registry]), {
-      [DEFAULT_PLUGIN]: hashOf(registry),
+      [DEFAULT_PLUGIN]: { '^1.0.0': hashOf(registry) },
     });
   }
 
@@ -1086,7 +1244,7 @@ describe('resolveWorkflow — bounded steps', () => {
 
     const message = expectErr(
       resolveWorkflow(workflow, makeCache([registry]), {
-        [DEFAULT_PLUGIN]: hashOf(registry),
+        [DEFAULT_PLUGIN]: { '^1.0.0': hashOf(registry) },
       }),
     );
 
@@ -1145,6 +1303,7 @@ describe('resolveWorkflow — every key fact comes off the key table', () => {
     {
       label: 'drain-step',
       plugin: KRAKEN_PLUGIN,
+      specifier: 'file:../kraken',
       operation: 'queue/drain',
       inputs: { item: 'queue_items' },
       outputs: { drained: 'drained_count' },
@@ -1155,7 +1314,6 @@ describe('resolveWorkflow — every key fact comes off the key table', () => {
     return expectOk(
       resolveWorkflow(
         makeWorkflow({
-          plugins: { [KRAKEN_PLUGIN]: 'file:../kraken' },
           storage: STORAGE,
           steps: STEP_LIST,
         }),

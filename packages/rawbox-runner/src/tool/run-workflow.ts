@@ -17,9 +17,13 @@ import { openWorkflowStore } from '../workflow/store-router.js';
 import { resolveWorkflow } from '../workflow/resolver.js';
 import {
   PluginDiscoverer,
-  type SkippedPlugin,
+  type SkippedPluginDependency,
 } from '../workflow/plugin-discoverer.js';
 import { resolveTargetFolder } from '../workspace/workspace-types.js';
+import {
+  collectWorkflowDependencies,
+  resolveDependencyEnvDir,
+} from '../workflow/dependency-env.js';
 import {
   collectLogRotationProblems,
   type ResolvedLogRotate,
@@ -72,13 +76,13 @@ export function dedupePathList(pathList: readonly string[]): string[] {
 
 
 /** Renders a plugin skip list as an indented block, or '' when there are none. */
-function formatSkipped(skipped: readonly SkippedPlugin[]): string {
+function formatSkipped(skipped: readonly SkippedPluginDependency[]): string {
   if (skipped.length === 0) {
     return '';
   }
   return (
     `\n\nPlugins that could not be loaded:\n` +
-    skipped.map((s) => `  - '${s.name}': ${s.reason}`).join('\n')
+    skipped.map((s) => `  - '${s.plugin}' (${s.specifier}): ${s.reason}`).join('\n')
   );
 }
 
@@ -672,37 +676,35 @@ async function executeWorkflowRun(
   // nothing produces a stream identical to one from before `--seed` existed.
   producer.seedOverrideApplied(appliedSeedOverrideList);
 
-  // 4. Load the declared plugins — cache and hash map in a single pass
+  // 4. Load the declared `(plugin, specifier)` dependencies — cache and map in a single pass
   //
-  // `loadPlugins` writes each entry of `registryHashByPlugin` from the very
-  // `addContractRegistry` call that inserted the registry, so the map and the
-  // cache are produced together and cannot disagree. That is what makes the
-  // resolver's "stale map" diagnostic unreachable from this path.
+  // `loadPluginDependencies` writes each entry of `registryHashByDependency`
+  // from the very `addContractRegistry` call that inserted the registry, along
+  // with the resolved `registryPath`, so the map and the cache are produced
+  // together and two versions with identical contract hashes still resolve their
+  // own module directories.
   //
-  // Resolution bases, in order: the workspace's *target folder* — where
-  // `workspace setup` installed the declared plugins — then the workspace
-  // directory (a `node_modules` next to `workspace.yaml` or anywhere above it),
-  // then the process cwd. Node's own resolution, relative to this module,
-  // remains the last resort.
-  //
-  // The target folder leads because it is the only base that is authoritative:
-  // it is where setup put the packages this very workflow declared. A plugin
-  // installed *only* into a separate target folder is otherwise unresolvable
-  // from any cwd but that folder. The default target is
-  // `<workspaceDir>/.rawbox`, so a workspace that never declares `targetFolder:`
-  // still resolves and installs to the same place.
+  // Resolution bases per `(plugin, specifier)`, in order: that dependency's
+  // own env — `<targetFolder>/envs/<hash>/` — then the workspace's target
+  // folder, then the workspace directory (a `node_modules` next to
+  // `workspace.yaml` or anywhere above it), then the process cwd. Node's own
+  // resolution, relative to this module, remains the last resort.
   const resolvedTargetFolder = resolveTargetFolder(workspaceDir, workspace);
+  const dependencies = collectWorkflowDependencies(authoredWorkflow);
 
   const contractRegistryCache = new ContractRegistryCache();
-  const pluginLoad = await PluginDiscoverer.loadPlugins(
-    Object.keys(authoredWorkflow.plugins),
+  const pluginLoad = await PluginDiscoverer.loadPluginDependencies(
+    dependencies,
     contractRegistryCache,
     {
-      resolveFrom: dedupePathList([
-        resolvedTargetFolder,
-        workspaceDir,
-        process.cwd(),
-      ]),
+      resolveFromFor: (dep) =>
+        dedupePathList([
+          resolveDependencyEnvDir(resolvedTargetFolder, dep, workspaceDir),
+          resolvedTargetFolder,
+          workspaceDir,
+          process.cwd(),
+        ]),
+      bareSpecifierFallback: true,
     },
   );
 
@@ -716,7 +718,7 @@ async function executeWorkflowRun(
   const resolveResult = resolveWorkflow(
     authoredWorkflow,
     contractRegistryCache,
-    pluginLoad.registryHashByPlugin,
+    pluginLoad.registryHashByDependency,
     lockResult.value,
   );
   if (resolveResult.isErr()) {
@@ -828,11 +830,10 @@ async function executeWorkflowRun(
     return ok({ outcome: OUTCOME.INTERRUPTED });
   }
 
-  const machine = createWorkflowMachine(
-    boxStore,
-    contractRegistryCache,
+  const machine = createWorkflowMachine(boxStore, contractRegistryCache, {
     preflightTimeoutMs,
-  );
+    createStepHandlerContext: () => producer.createStepHandlerContext(),
+  });
   const input = {
     params: {
       runId: producer.runId,
@@ -857,10 +858,6 @@ async function executeWorkflowRun(
       producer.observe(state);
     },
   });
-
-  // Workflow-authored `observability/log` lines join the same stream for the
-  // duration of the run, and only for that duration.
-  producer.installLogChannel();
 
   // 10. Execute machine and return promise result
   //
@@ -964,7 +961,6 @@ async function executeWorkflowRun(
     if (signal !== undefined && onAbort !== undefined) {
       signal.removeEventListener('abort', onAbort);
     }
-    producer.uninstallLogChannel();
     await closeStore();
   }
 }

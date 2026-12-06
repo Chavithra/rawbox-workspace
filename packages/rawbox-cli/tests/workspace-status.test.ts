@@ -51,7 +51,6 @@ const MINIMAL_WORKFLOW = (name: string): string =>
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins: {}
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -285,8 +284,6 @@ describe('workspace status — end to end', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: e2e-workflow
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -297,6 +294,7 @@ storage:
 steps:
   - label: sleep-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/sleep
     inputs:
       ms: sleep_ms

@@ -14,6 +14,7 @@ import {
 import { type Static } from 'typebox';
 import type {
   DefinitionLocation,
+  HandlerContext,
   ValidatedResult,
   ValidatedHandler,
 } from '../../core/definition/definition-types.js';
@@ -53,6 +54,7 @@ export class OperationDynamicCaller<
     input: Static<
       TContractRegistry['contractRecord'][TDefinitionPath]['inputSchema']
     >,
+    context?: HandlerContext,
   ): Promise<
     ValidatedResult<
       TContractRegistry['contractRecord'][TDefinitionPath]['errorSchema'],
@@ -80,7 +82,7 @@ export class OperationDynamicCaller<
           TContractRegistry['contractRecord'][TDefinitionPath]['outputSchema']
         >;
 
-      return await validatedHandler(input);
+      return await validatedHandler(input, context);
     }
     // An `Err`, never a throw: the signature promises a `ValidatedResult`, whose
     // error channel is an `Error`, and a definition that cannot be loaded is

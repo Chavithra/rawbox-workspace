@@ -8,7 +8,7 @@ rules rather than arguing for them; where a rule exists for a reason that is not
 the rule itself, the reason is recorded beside the code that implements it.
 
 **Every document is closed.** An unrecognised field is an error, never ignored. The keys of a
-map an author owns — `plugins`, `storage.keys`, `backends`, a step's bindings — are values,
+map an author owns — `storage.keys`, `backends`, a step's bindings — are values,
 not fields, and are unconstrained by that rule.
 
 ---
@@ -35,9 +35,6 @@ formatVersion: "1.0"
 name: launch
 description: "Optional, free text."
 
-plugins:
-  "@rawbox/rawbox-plugin-default": "^0.1.0"
-
 storage:
   defaultStrategy: { name: lmdb-kv, valueSizeMax: 1900 }
   keys:
@@ -50,6 +47,7 @@ storage:
 steps:
   - label: tick
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: time/sleep
     inputs:
       ms: tick_ms
@@ -65,28 +63,10 @@ steps:
 | `formatVersion` | yes | `"1.0"` |
 | `name` | yes | non-empty string |
 | `description` | no | string |
-| `plugins` | yes | map of package name → npm specifier (§2.1) |
-| `storage` | yes | storage block (§2.2) |
-| `steps` | yes | array of steps (§2.3) |
+| `storage` | yes | storage block (§2.1) |
+| `steps` | yes | array of steps (§2.2) |
 
-### 2.1. `plugins`
-
-Package name → npm dependency specifier, exactly the shape of `dependencies` in a
-`package.json`, handed to npm verbatim.
-
-```yaml
-plugins:
-  "@rawbox/rawbox-plugin-default": "^0.1.0"                  # registry
-  "@acme/rawbox-plugin-kraken": "file:../packages/kraken"    # local path
-  "@acme/rawbox-plugin-exp": "git+https://…/exp.git#main"    # git
-```
-
-- Keys MUST be canonical package names.
-- A package MAY appear at most once. A duplicate is a parse error, not a validation one.
-- A relative `file:` specifier resolves against the **workspace directory**.
-- No integrity hashes appear here; they live in the lock file.
-
-### 2.2. `storage`
+### 2.1. `storage`
 
 | Field | Required | Meaning |
 | --- | --- | --- |
@@ -100,9 +80,9 @@ serves seeds, step bindings and the budget alike.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `strategy` | no | This key's strategy (§2.2.1) |
-| `seed` | no | Its value before the first step runs (§2.2.2) |
-| `workflow` | no | The workflow that owns this box (§2.4) |
+| `strategy` | no | This key's strategy (§2.1.1) |
+| `seed` | no | Its value before the first step runs (§2.1.2) |
+| `workflow` | no | The workflow that owns this box (§2.3) |
 
 An entry stating nothing is legal: it declares the key, which resolves to `defaultStrategy`.
 
@@ -110,7 +90,7 @@ An entry stating nothing is legal: it declares the key, which resolves to `defau
 `storage.strategies` and `storage.seed`, stated the first two facts one map per fact; both
 have been **removed** (§5).
 
-#### 2.2.1. Strategies
+#### 2.1.1. Strategies
 
 | `name` | Fields | Meaning |
 | --- | --- | --- |
@@ -144,31 +124,41 @@ read share a transaction, and a transaction does not span two stores. `lmdb-*` k
 workspace's environment; a backend-configured strategy's store is what its `backend` id names,
 so two ids are two stores.
 
-#### 2.2.2. `seed`
+#### 2.1.2. `seed`
 
 The key's value before the first step runs, applied on **every** run.
 
 - For a strategy whose writes **append** (`lmdb-fifo`, `pg-fifo`), `seed` MUST be a
   **list**: each element becomes one entry, in order. `[]` seeds an empty queue.
 - `valueSizeMax` bounds **one element**, not the list.
-- The element count MUST NOT exceed the strategy's capacity (§2.2.1).
+- The element count MUST NOT exceed the strategy's capacity (§2.1.1).
 - For a cell, `seed` is the value, stored as written. Any YAML value is legal.
 
 A key that declares `workflow` MUST NOT declare `seed`.
 
-### 2.3. `steps`
+### 2.2. `steps`
 
 Steps execute in order until a control-flow step redirects or the list ends.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `label` | no | Non-empty name, addressable as a jump target |
-| `plugin` | yes | A package named in `plugins` |
+| `plugin` | yes | npm package name of the plugin |
+| `specifier` | yes | npm dependency specifier (`^0.1.0`, `file:../packages/kraken`, `git+...`) |
 | `operation` | yes | `segment/segment…`, e.g. `time/sleep` |
 | `inputs` | no | Map of handler field → storage key |
 | `outputs` | no | Map of handler field → storage key |
 | `errors` | no | Map of handler field → storage key |
-| `timeoutMs` | no | Positive integer bound on this step |
+| `timeoutMs` | no | Positive integer bound on this step, or `"unbounded"` |
+
+- A relative `file:` `specifier` resolves against the **workspace directory**.
+- Each distinct `(plugin, normalizedSpecifier)` pair is installed into its own environment,
+  `<targetFolder>/envs/<hash>/`. Steps or workflows with identical `(plugin, specifier)`
+  pairs share one environment; steps in the same or different workflows MAY declare
+  different specifiers for the same package.
+- No integrity hashes appear here; they live in the lock file, `rawbox.lock`, beside the
+  workspace document: `version: "1"` and `dependencies`, a map of package name → canonical
+  specifier → `{ resolved, registryHash }`.
 
 An operation beginning `control-flow/` is a **control-flow step** and MUST NOT declare
 `outputs`. Any other operation MUST NOT be treated as one.
@@ -198,7 +188,7 @@ inputs:
 
 `outputs` and `errors` have **no** such form: a step cannot write outside its own workflow.
 
-### 2.4. Cross-workflow reads
+### 2.3. Cross-workflow reads
 
 A key may name the workflow that owns its box, either on the key entry (`workflow:`) or on an
 `inputs` binding. If both, they MUST agree.
@@ -210,7 +200,7 @@ A key that declares `workflow`:
 - MUST NOT name the declaring workflow itself;
 - is excluded from this workflow's storage budget — those bytes belong to the owner.
 
-### 2.5. Storage keys
+### 2.4. Storage keys
 
 **A storage key MUST be at most 79 bytes (UTF-8) and match `[A-Za-z0-9_.-]+`.** The limit
 applies to the key **as written**, not to anything a strategy derives from it. Neither rule is
@@ -250,7 +240,7 @@ logs:
 | `kind` | yes | `"Workspace"` |
 | `name` | yes | string |
 | `workflowPathList` | yes | Paths to the workflow documents, relative to this file |
-| `targetFolder` | no | Where installed plugins and data live. Defaults to `.rawbox` |
+| `targetFolder` | no | Where installed dependency environments and data live. Defaults to `.rawbox` |
 | `backends` | no | Map of backend id → connection (§3.1) |
 | `seedOverrides` | no | Map of workflow path → seed replacements (§3.2) |
 | `logs` | no | How this workspace's run logs are written, rotated and pruned (§3.3) |
@@ -412,9 +402,9 @@ example nothing about what to write instead.
 
 | Removed | Replaced by |
 | --- | --- |
-| `storage.strategies` — key → strategy | `storage.keys.<key>.strategy` (§2.2) |
-| `storage.seed` — key → value | `storage.keys.<key>.seed` (§2.2.2) |
-| `{ value: … }` on an input | a seeded key, bound by name (§2.3) |
+| `storage.strategies` — key → strategy | `storage.keys.<key>.strategy` (§2.1) |
+| `storage.seed` — key → value | `storage.keys.<key>.seed` (§2.1.2) |
+| `{ value: … }` on an input | a seeded key, bound by name (§2.2) |
 
 `storage.defaultStrategy` is **not** one of them. It is the strategy a key with no `strategy`
 of its own resolves to, not a shorthand for a `keys` entry, and it is unchanged.

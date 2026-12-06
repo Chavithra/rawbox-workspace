@@ -27,18 +27,27 @@ Scaffold and run entirely inside the clone:
 
 ```bash
 npx rawbox-cli workspace create --name my-workspace
-npx rawbox-cli run workspaces/my-workspace/workflows/example.workflow.yaml
+npx rawbox-cli run workspaces/my-workspace/workflows/launch.workflow.yaml
 ```
 
-The generated workflow declares the published range (`"@rawbox/rawbox-plugin-default":
-"^0.1.0"`), yet no registry is ever contacted here: plugin resolution walks up from the
-workspace directory into the repo root's hoisted symlinks, finds the sibling packages,
-and auto-setup installs nothing. The edit loop is therefore:
+The generated workflow declares the published range (`specifier: "^0.1.0"` on each step).
+Auto-setup installs each `(plugin, specifier)` pair into its own env,
+`<target folder>/envs/<hash>/`, and never counts on the repo root's hoisted symlinks, so
+the first run asks the npm registry for it. Inside the clone, point the step at the
+local package with a `file:` specifier instead (a relative path resolves against the
+workspace directory):
+
+```yaml
+- plugin: "@rawbox/rawbox-plugin-default"
+  specifier: "file:../../packages/rawbox-plugin-default"
+```
+
+npm links a `file:` directory, so after the first run's install the edit loop is live:
 
 ```bash
 # edit packages/rawbox-plugin-default/src/…
 npm run build:all
-npx rawbox-cli run workspaces/my-workspace/workflows/example.workflow.yaml
+npx rawbox-cli run workspaces/my-workspace/workflows/launch.workflow.yaml
 ```
 
 No `workspace setup`, no reinstall — the links are live. (If you changed the CLI's
@@ -83,13 +92,15 @@ done
 # consume them the way a user would, in a scratch directory
 echo "@rawbox:registry=http://localhost:4873" > .npmrc
 npm install @rawbox/cli
-npx rawbox-cli project create --name consumer-check --registry http://localhost:4873
+npx rawbox-cli workspace create --name consumer-check --registry http://localhost:4873
+cd consumer-check && npx rawbox-cli plugin create --name rawbox-plugin-example --install
 ```
 
-`project create` / `workspace create` `--registry <url>` writes that scoped `.npmrc`
-into the scaffold, and `workspace setup` propagates it into the workspace's target
-folder, so every install rawbox performs honours it. Scoped config keeps third-party
-packages coming from npmjs.
+`workspace create --registry <url>` writes that scoped `.npmrc` into the scaffold,
+`plugin create` syncs it to `./plugins/.npmrc` and initializes `plugins/package.json` as an
+npm workspace so `npm install` honours it, and `workspace setup` copies it into each
+dependency env under the workspace's target folder, so every install rawbox performs
+honours it. Scoped config keeps third-party packages coming from npmjs.
 
 **Registry hygiene:** the packages, the internal ranges, and the scaffold templates'
 ranges all move in lockstep — publishing a new version means bumping all three in one
@@ -138,7 +149,7 @@ resolve an ancient artifact that satisfies the range.
 > npm install --prefer-online
 > ```
 >
-> A workspace's `.rawbox/` target folder holds its own install; re-run
+> A workspace's `.rawbox/envs/<hash>/` directories hold its own installs; re-run
 > `rawbox-cli workspace setup <workspace file>` afterwards.
 
 ## 5. Consuming the clone from an external project
@@ -154,7 +165,7 @@ unlike `npm link` the entry lives in `package.json`, so it survives every future
 }
 ```
 
-Workflow `plugins:` specifiers compose the same way (relative `file:` resolves against
+Workflow step `specifier:` values compose the same way (relative `file:` resolves against
 the workspace directory). `npm link` also works for quick experiments — but any later
 `npm install` re-resolves from the registry and silently replaces the links, so the
 discipline is: install first, link second, re-link after every install.
@@ -166,12 +177,12 @@ Two sharp edges to know:
   registry that may not have it. Link (the default), or use the "Testing what a consumer gets" rehearsal.
 - **"Works in the clone" does not prove "works anywhere else."** Plugin resolution's
   bare-specifier fallback resolves a plugin as a sibling of `@rawbox/runner` itself, so
-  inside this repo a plugin the workspace never installed still resolves. The "Testing what a consumer gets"
+  inside this repo a plugin the workspace never installed can still resolve at load time. The "Testing what a consumer gets"
   rehearsal is the check that catches this class of mistake.
 
 ## 6. Locks and contract hashes during development
 
-`rawbox.lock` pins each plugin's contract-registry hash, enforced on the execution
+`rawbox.lock` (package name, then specifier) pins each plugin's contract-registry hash, enforced on the execution
 path, and every rebuild that changes a contract changes the hash. So: don't lock while
 iterating on contracts (an absent lock means "resolve whatever is installed" — the
 development posture); lock at stopping points — before sharing a workspace, in CI, at
@@ -191,6 +202,6 @@ carry rather than its exact sentence.
 
 `.agents/skills/<name>/SKILL.md` and `packages/rawbox-cli/src/templates/skills/<name>/SKILL.md`
 are separate files that must stay byte-identical — the first is what this repo's agents
-load, the second is what gets scaffolded into a generated project. `skill-examples.test.ts`
+load, the second is what gets scaffolded into a generated workspace. `skill-examples.test.ts`
 enforces that for the workflow-creation skill, and also extracts its fenced YAML and runs
 the real `workflow verify` over it, so any example you add there has to actually validate.

@@ -130,7 +130,7 @@ export async function createOperation(options: { name?: string | undefined } = {
 
   if (!registryPath) {
     p.log.error(pc.red('Could not find contract registry file in src/contract-registry.ts or src/contracts-registry.ts.'));
-    p.log.info('Make sure you run this command inside a Rawbox project or plugin directory.');
+    p.log.info('Make sure you run this command inside a Rawbox plugin directory (e.g. plugins/<plugin-name>/).');
     process.exit(1);
   }
 

@@ -7,13 +7,18 @@ import pc from 'picocolors';
 import {
   DOCUMENT_KIND,
   RAWBOX_LOCK_FILENAME,
+  canonicalLockSpecifier,
+  collectWorkflowDependencies,
   discoverWorkspace,
+  lookupRawboxLockEntry,
   parseConfig,
   rawboxLockPath,
   readRawboxLock,
+  resolveDependencyEnvDir,
   resolvePluginLockEntries,
   validateWorkflowType,
   verifyRawboxLock,
+  type PluginDependency,
   type RawboxLock,
   type ResolvedPluginLockEntry,
   type Workflow,
@@ -33,9 +38,9 @@ import { getErrorMessage } from '../../utils/error.js';
 //
 // This command exists so an agent authoring a workflow can find out *why* a
 // plugin will not resolve, without running the workflow. It answers, for every
-// package the document declares in `plugins:`:
+// `(plugin, specifier)` pair declared across the workflow's steps:
 //
-//   - what the workflow asked for (the specifier) and what npm actually gave
+//   - what the step asked for (the specifier) and what npm actually gave
 //     it (the resolved version);
 //   - whether that package is installed and its contract registry compiles;
 //   - the contract-registry hash, and whether `rawbox.lock` agrees with it;
@@ -47,7 +52,7 @@ import { getErrorMessage } from '../../utils/error.js';
 // whether the run will start.
 //
 // Nothing here is mutated. `plugin info` reads the workflow, the workspace's
-// `node_modules`, and the lock; it writes none of them.
+// envs/`node_modules`, and the lock; it writes none of them.
 // ---------------------------------------------------------------------------
 
 export interface PluginInfoOptions {
@@ -59,53 +64,70 @@ export interface PluginInfoOptions {
 // Package resolution — delegated to the shared loader
 // ---------------------------------------------------------------------------
 
-/** What this command knows about one declared package. */
-type PackageResolution =
-  | { name: string; status: 'available'; entry: ResolvedPluginLockEntry }
-  | { name: string; status: 'unavailable'; reason: string };
+/** What this command knows about one declared `(plugin, specifier)` dependency. */
+type DependencyResolution =
+  | {
+      dependency: PluginDependency;
+      envDir: string | undefined;
+      status: 'available';
+      entry: ResolvedPluginLockEntry;
+    }
+  | {
+      dependency: PluginDependency;
+      envDir: string | undefined;
+      status: 'unavailable';
+      reason: string;
+    };
 
 /**
- * Resolves each declared package against the workspace directory.
+ * Resolves each declared `(plugin, specifier)` pair against its env (or cwd
+ * when no workspace is present).
  *
- * `resolvePluginLockEntries` is asked about **one package per call**. It
+ * `resolvePluginLockEntries` is asked about **one target per call**. It
  * collects every failure and returns a single `err` for the batch — the right
  * shape for locking, where one unresolvable package means there is no lock to
  * write, but the wrong shape here: a batch `err` discards the entries it *did*
- * resolve, and this command's whole job is the per-package breakdown. Calling
- * it once per name recovers that without adding another private registry
- * loader, and keeps the shared loader's diagnostics verbatim.
+ * resolve, and this command's whole job is the per-dependency breakdown.
  */
-async function resolveDeclaredPackages(
-  packageNameList: readonly string[],
-  resolveFromDirectory: string,
+async function resolveDeclaredDependencies(
+  dependencies: readonly PluginDependency[],
+  resolveTargetFor: (dep: PluginDependency) => {
+    envDir: string | undefined;
+    resolveFrom: readonly string[];
+  },
   registryCache: ContractRegistryCache,
-): Promise<PackageResolution[]> {
-  const resolutionList: PackageResolution[] = [];
+): Promise<DependencyResolution[]> {
+  const resolutionList: DependencyResolution[] = [];
 
-  for (const name of packageNameList) {
+  for (const dependency of dependencies) {
+    const { envDir, resolveFrom } = resolveTargetFor(dependency);
     const result = await resolvePluginLockEntries(
-      [name],
-      resolveFromDirectory,
+      [{ plugin: dependency.plugin, specifier: dependency.specifier, resolveFrom }],
       registryCache,
     );
 
     if (result.isErr()) {
-      resolutionList.push({ name, status: 'unavailable', reason: result.error });
+      resolutionList.push({
+        dependency,
+        envDir,
+        status: 'unavailable',
+        reason: result.error,
+      });
       continue;
     }
 
     const [entry] = result.value;
     if (!entry) {
-      // Unreachable: a successful single-name call yields exactly one entry.
       resolutionList.push({
-        name,
+        dependency,
+        envDir,
         status: 'unavailable',
-        reason: `Plugin "${name}" resolved without producing a registry entry.`,
+        reason: `Plugin "${dependency.plugin}" resolved without producing a registry entry.`,
       });
       continue;
     }
 
-    resolutionList.push({ name, status: 'available', entry });
+    resolutionList.push({ dependency, envDir, status: 'available', entry });
   }
 
   return resolutionList;
@@ -115,31 +137,32 @@ async function resolveDeclaredPackages(
 // Operation references — what the workflow actually uses
 // ---------------------------------------------------------------------------
 
-/** Which operations of one package the workflow's steps name, in file order. */
+/** Which operations of one `(plugin, specifier)` pair the workflow's steps name, in file order. */
 interface OperationUsage {
   /** Distinct `operation:` values, first-reference order. */
   operationList: string[];
-  /** How many steps reference this package at all. */
+  /** How many steps reference this `(plugin, specifier)` pair at all. */
   stepCount: number;
 }
 
+function dependencyKey(plugin: string, specifier: string): string {
+  return `${plugin}\0${canonicalLockSpecifier(specifier)}`;
+}
+
 /**
- * Groups the workflow's steps by the package their `plugin:` field names.
- *
- * Keyed by the *referenced* name rather than by the declared one, so a step
- * naming a package the document never declared shows up as its own group and
- * can be reported instead of silently vanishing.
+ * Groups the workflow's steps by `(step.plugin, canonicalLockSpecifier(step.specifier))`.
  */
 function collectOperationUsage(
   workflow: Workflow,
 ): Map<string, OperationUsage> {
-  const usageByPlugin = new Map<string, OperationUsage>();
+  const usageByDependency = new Map<string, OperationUsage>();
 
   for (const step of workflow.steps) {
-    let usage = usageByPlugin.get(step.plugin);
+    const key = dependencyKey(step.plugin, step.specifier);
+    let usage = usageByDependency.get(key);
     if (!usage) {
       usage = { operationList: [], stepCount: 0 };
-      usageByPlugin.set(step.plugin, usage);
+      usageByDependency.set(key, usage);
     }
     usage.stepCount += 1;
     if (!usage.operationList.includes(step.operation)) {
@@ -147,7 +170,7 @@ function collectOperationUsage(
     }
   }
 
-  return usageByPlugin;
+  return usageByDependency;
 }
 
 /**
@@ -161,12 +184,12 @@ function operationDefinitionPath(operation: string): string {
 }
 
 /**
- * The `Operations:` line for one package.
+ * The `Operations:` line for one `(plugin, specifier)` dependency.
  *
  * When the package resolved, each referenced operation is checked against the
  * registry that was actually loaded and marked. "The plugin resolves" and "the
  * plugin provides the operation this workflow names" are separate questions,
- * and only the second predicts whether the run will start — so the report must
+ * and only the second one predicts whether the run will start — so the report must
  * not conflate them.
  */
 function describeOperations(
@@ -174,9 +197,7 @@ function describeOperations(
   contractKeySet?: ReadonlySet<string>,
 ): string {
   if (!usage || usage.stepCount === 0) {
-    return pc.yellow(
-      'no steps reference this plugin — declared in plugins: but unused',
-    );
+    return pc.yellow('no steps reference this plugin');
   }
 
   const stepWord = usage.stepCount === 1 ? 'step' : 'steps';
@@ -205,17 +226,6 @@ function missingOperations(
 
 // ---------------------------------------------------------------------------
 // Lock agreement
-//
-// The three lock states this command must keep distinct:
-//
-//   - **absent** — "resolve whatever is installed". Reported, never an error.
-//   - **present and matching** — the integrity guarantee holds.
-//   - **present and mismatched** — a hard error naming the package, because
-//     every step referencing it is bound to a registry that no longer exists.
-//
-// A **corrupt** lock is handled before any of this: `readRawboxLock` returns an
-// error for it, and it is reported as one. Downgrading a corrupt lock to
-// "unlocked" would turn an integrity failure into a clean report.
 // ---------------------------------------------------------------------------
 
 interface LockAgreement {
@@ -231,6 +241,7 @@ interface LockAgreement {
 
 function describeLockAgreement(
   name: string,
+  specifier: string,
   installedHash: string | undefined,
   lock: RawboxLock | undefined,
   lockLocated: boolean,
@@ -246,13 +257,13 @@ function describeLockAgreement(
     };
   }
 
-  const entry = lock.plugins[name];
+  const entry = lookupRawboxLockEntry(lock, name, specifier);
   if (!entry) {
     // A present lock missing one entry leaves a partially locked workspace
     // usable; that package is simply unlocked.
     return {
       note: pc.yellow(`${RAWBOX_LOCK_FILENAME}: ⚠️ no entry — this package is unlocked`),
-      };
+    };
   }
 
   if (installedHash === undefined) {
@@ -265,8 +276,13 @@ function describeLockAgreement(
     };
   }
 
+  const canonicalSpec = canonicalLockSpecifier(specifier);
   // Delegated so the mismatch wording is the one every other command emits.
-  const verification = verifyRawboxLock(lock, { [name]: installedHash }, [name]);
+  const verification = verifyRawboxLock(
+    lock,
+    { [name]: { [canonicalSpec]: installedHash } },
+    [{ plugin: name, specifier }],
+  );
 
   if (verification.isErr()) {
     return {
@@ -308,14 +324,13 @@ function shortHash(hash: string): string {
 // ---------------------------------------------------------------------------
 
 /**
- * Renders the plugin report: package, specifier plus resolved version,
- * install/compile status, registry hash with
- * `rawbox.lock` agreement, and the operations the workflow references.
+ * Renders the plugin report: package, env, specifier plus resolved version,
+ * install/compile status, registry hash with `rawbox.lock` agreement, and the
+ * operations the workflow references.
  *
  * Exits non-zero when the report contains something that would stop the
  * workflow from running — a package that will not resolve, a lock mismatch, or
- * a step naming a plugin the document never declared. An absent lock is none of
- * those and exits zero.
+ * a missing operation. An absent lock is none of those and exits zero.
  */
 export async function pluginInfo(
   workflowPath: string,
@@ -325,8 +340,6 @@ export async function pluginInfo(
 
   try {
     // -- 1. Load and schema-check the workflow -----------------------------
-    // Reporting on a document that does not validate would describe a file
-    // that can never run, so the schema gate comes first.
     const content = await fs.readFile(absoluteWorkflowPath, 'utf-8');
     const parsed = parseConfig(content, absoluteWorkflowPath);
     if (parsed.isErr()) {
@@ -346,8 +359,6 @@ export async function pluginInfo(
     const workflow = document as Workflow;
 
     // -- 2. Locate the workspace -------------------------------------------
-    // The workspace directory is both where plugins are installed and where
-    // `rawbox.lock` lives, so it determines almost every field below.
     let workspaceFile: string | undefined = options.workspace
       ? path.resolve(process.cwd(), options.workspace)
       : undefined;
@@ -374,12 +385,6 @@ export async function pluginInfo(
           `Auto-discovered workspace ${pc.green(workspaceFile)} (kind: ${DOCUMENT_KIND.WORKSPACE}).`,
         );
       } else {
-        // Unlike `workflow lock`, this is not fatal. `plugin info` mutates
-        // nothing, and the specifier and operation columns are still exactly
-        // the diagnosis an author needs; refusing to print them because the
-        // workspace could not be found withholds the answer to the question
-        // being asked. Resolution falls back to the working directory, which
-        // is what the upward walk would have reached anyway.
         p.log.warn(
           `No "kind: ${DOCUMENT_KIND.WORKSPACE}" document found in:\n` +
             discovery.searchedList.map((directory) => `  - ${directory}`).join('\n') +
@@ -397,16 +402,11 @@ export async function pluginInfo(
       ? path.dirname(workspaceFile)
       : process.cwd();
 
-    // Where `rawbox.lock` lives and where the *packages* live are two different
-    // questions once a workspace can declare a `targetFolder:`. The lock stays
-    // beside `workspace.yaml`; resolution follows setup.
-    const resolutionDirectory = workspaceFile
+    const targetFolder = workspaceFile
       ? await resolveWorkspaceTargetFolderOrWarn(workspaceFile)
-      : resolveFromDirectory;
+      : undefined;
 
     // -- 3. Read the lock --------------------------------------------------
-    // Before resolution, so a corrupt lock fails fast rather than after a
-    // report that implies everything is fine.
     let lock: RawboxLock | undefined;
     const lockLocated = workspaceFile !== undefined;
 
@@ -420,29 +420,34 @@ export async function pluginInfo(
       lock = lockResult.value;
     }
 
-    // -- 4. Resolve every declared package ---------------------------------
-    const declaredPackageList = Object.keys(workflow.plugins);
-    const usageByPlugin = collectOperationUsage(workflow);
+    // -- 4. Resolve every step-declared `(plugin, specifier)` --------------
+    const declaredDependencyList = collectWorkflowDependencies(workflow);
+    const usageByDependency = collectOperationUsage(workflow);
 
-    if (declaredPackageList.length === 0) {
+    if (declaredDependencyList.length === 0) {
       p.log.warn(
-        `Workflow "${workflow.name}" declares no plugins. Every step's plugin: must name ` +
-          `a package listed under plugins: (there is no implicit default).`,
+        `Workflow "${workflow.name}" declares no plugins (its steps list is empty).`,
       );
     }
 
-    // The cache is populated as a side effect of resolution, so each loaded
-    // registry can be looked up by the very hash the report prints — that is
-    // what lets the `Operations:` column say whether the operation exists.
     const registryCache = new ContractRegistryCache();
 
     const s = p.spinner();
     s.start(
-      `Resolving ${declaredPackageList.length} plugin(s) from ${pc.green(resolutionDirectory)}...`,
+      `Resolving ${declaredDependencyList.length} plugin dependency/dependencies...`,
     );
-    const resolutionList = await resolveDeclaredPackages(
-      declaredPackageList,
-      resolutionDirectory,
+    const resolutionList = await resolveDeclaredDependencies(
+      declaredDependencyList,
+      (dep) => {
+        if (targetFolder === undefined) {
+          return { envDir: undefined, resolveFrom: [resolveFromDirectory] };
+        }
+        const envDir = resolveDependencyEnvDir(targetFolder, dep, resolveFromDirectory);
+        return {
+          envDir,
+          resolveFrom: [...new Set([envDir, targetFolder, resolveFromDirectory])],
+        };
+      },
       registryCache,
     );
     s.stop(`Inspected ${resolutionList.length} declared plugin(s).`);
@@ -458,17 +463,13 @@ export async function pluginInfo(
     const typeboxNoteList: string[] = [];
 
     for (const resolution of resolutionList) {
-      const { name } = resolution;
-      // Guarded: `name` comes from `Object.keys(workflow.plugins)`.
-      const specifier = workflow.plugins[name] as string;
-      const usage = usageByPlugin.get(name);
+      const { dependency, envDir } = resolution;
+      const { plugin: name, specifier } = dependency;
+      const usage = usageByDependency.get(dependencyKey(name, specifier));
 
       const installedHash =
         resolution.status === 'available' ? resolution.entry.registryHash : undefined;
 
-      // Only a package that actually loaded has a registry to check operations
-      // against; for the rest the column stays unannotated rather than
-      // reporting every operation as missing, which would bury the real fault.
       const registry: ContractRegistry<Contract> | undefined =
         installedHash !== undefined
           ? registryCache.getContractRegistry(installedHash)
@@ -477,9 +478,12 @@ export async function pluginInfo(
         ? new Set(Object.keys(registry.contractRecord))
         : undefined;
 
-      const agreement = describeLockAgreement(name, installedHash, lock, lockLocated);
+      const agreement = describeLockAgreement(name, specifier, installedHash, lock, lockLocated);
 
       const lineList: string[] = [field('Package', pc.cyan(name))];
+      if (envDir !== undefined) {
+        lineList.push(field('Env', pc.green(envDir)));
+      }
 
       if (resolution.status === 'available') {
         lineList.push(
@@ -494,18 +498,13 @@ export async function pluginInfo(
           ),
         );
       } else {
-        unavailableList.push(name);
+        unavailableList.push(`${name}@${specifier}`);
         const lockedNote =
           agreement.lockedVersion !== undefined
             ? `; ${RAWBOX_LOCK_FILENAME} records ${agreement.lockedVersion}`
             : '';
         lineList.push(
           field('Specifier', `${specifier}  (resolved: not installed${lockedNote})`),
-          // The shared loader returns one opaque string covering "not
-          // resolvable", "failed to import", and "not a registry". Classifying
-          // it here would mean string-matching another module's messages, so
-          // the status stays coarse and the message itself — which is authored
-          // to be actionable — is reproduced verbatim below.
           field('Status', pc.red('❌ Unavailable — see the diagnostic below')),
           field(
             'Registry Hash',
@@ -541,12 +540,10 @@ export async function pluginInfo(
       if (contractKeySet) {
         const missingList = missingOperations(usage, contractKeySet);
         for (const operation of missingList) {
-          missingOperationList.push(`${name} → ${operation}`);
-          // Listing the registry's contract keys is the actionable half: the
-          // author picked a name and needs to see the ones that exist.
+          missingOperationList.push(`${name} (${specifier}) → ${operation}`);
           p.log.error(
             pc.red(
-              `Plugin "${name}" has no operation "${operation}".\n` +
+              `Plugin "${name}" (${specifier}) has no operation "${operation}".\n` +
                 `  Looked for contract "${operationDefinitionPath(operation)}".\n` +
                 `  This registry provides:\n` +
                 [...contractKeySet]
@@ -559,41 +556,13 @@ export async function pluginInfo(
       }
     }
 
-    // -- 6. Steps naming a package the document never declared -------------
-    // The schema cannot catch this: `plugin:` is just a string, and the tie to
-    // `plugins:` is semantic. `resolveWorkflow` rejects it later, but this
-    // command is where an author looks first, so it says so here — and lists
-    // what *was* declared, which is the actionable half.
-    const undeclaredList = [...usageByPlugin.keys()].filter(
-      (name) => !Object.prototype.hasOwnProperty.call(workflow.plugins, name),
-    );
-
-    for (const name of undeclaredList) {
-      const usage = usageByPlugin.get(name);
-      p.log.error(
-        pc.red(
-          `Step(s) reference plugin "${name}", which the workflow does not declare.\n` +
-            `  Referenced by: ${describeOperations(usage)}\n` +
-            `  Declared packages: ${
-              declaredPackageList.length > 0
-                ? declaredPackageList.map((entry) => `"${entry}"`).join(', ')
-                : '(none)'
-            }\n` +
-            `  Add it under plugins: with an npm specifier, e.g. ${name}: "^1.0.0".`,
-        ),
-      );
-    }
-
-    // -- 7. Outcome ---------------------------------------------------------
+    // -- 6. Outcome ---------------------------------------------------------
     const problemList: string[] = [];
     if (unavailableList.length > 0) {
       problemList.push(`${unavailableList.length} plugin(s) unavailable`);
     }
     if (mismatchList.length > 0) {
       problemList.push(`${mismatchList.length} ${RAWBOX_LOCK_FILENAME} mismatch(es)`);
-    }
-    if (undeclaredList.length > 0) {
-      problemList.push(`${undeclaredList.length} undeclared plugin reference(s)`);
     }
     if (missingOperationList.length > 0) {
       problemList.push(

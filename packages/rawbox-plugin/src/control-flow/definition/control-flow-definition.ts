@@ -11,6 +11,7 @@ import type {
   Handler,
   ValidatedHandler,
 } from '../../core/definition/definition-types.js';
+import { resolveHandlerContext } from '../../core/definition/definition-utils.js';
 import type { ControlFlowContract } from '../contract/control-flow-contract-types.js';
 
 /**
@@ -107,7 +108,7 @@ export class ControlFlowDefinition<
     handler: Handler<TError, TInput, TOutput>,
     validatorSet: HandlerValidatorSet<TError, TInput, TOutput>,
   ): ValidatedHandler<TError, TInput, TOutput> {
-    return async (input) => {
+    return async (input, context) => {
       const { inputValidator, outputValidator, errorValidator } = validatorSet;
 
       const inputValidationResult = inputValidator.Check(input);
@@ -120,9 +121,10 @@ export class ControlFlowDefinition<
         );
       }
 
+      const resolvedContext = resolveHandlerContext(context);
       let output;
       try {
-        output = await handler(input);
+        output = await handler(input, resolvedContext);
       } catch (error) {
         return err(new Error('Handler exception: ' + error));
       }

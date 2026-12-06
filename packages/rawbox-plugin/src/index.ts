@@ -12,6 +12,6 @@ export type { ObjectSchemaLike } from './core/contracts/contract-registry-types.
 // documentation for why a larger value inverts the bound instead of widening it.
 export { TIMEOUT_MS_MAX } from './core/contracts/contract-registry-types.js';
 
-// The one seam a definition handler has for handing a structured event to its
+// The host-injected handler context types for handing structured events to a
 // host (the runner's typed run-event stream, when a runner is the host).
-export { emitRunEvent, type HostRunEvent } from './core/run-event-channel.js';
+export type { HandlerContext, HostRunEvent } from './core/definition/definition-types.js';

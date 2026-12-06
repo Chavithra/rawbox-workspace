@@ -229,8 +229,6 @@ function sleepWorkflowYaml(): string {
 kind: Workflow
 formatVersion: "1.0"
 name: sleep-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     sleep_ms:
@@ -238,6 +236,7 @@ ${KV_STORAGE}
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -325,7 +324,6 @@ describe('workflow verify — workspace auto-discovery', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: plugin-free-workflow
-plugins: {}
 ${KV_STORAGE}
 steps: []
 `.trim(),
@@ -412,12 +410,11 @@ stepList: []
 kind: Workflow
 formatVersion: "1.0"
 name: boundary-breaker
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -445,12 +442,11 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: boundary-breaker
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms:
@@ -497,8 +493,6 @@ describe('workflow verify — resolution', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: seeded-label-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     flag:
@@ -510,6 +504,7 @@ ${KV_STORAGE}
 steps:
   - label: branch
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: control-flow/branch
     inputs:
       condition: flag
@@ -533,8 +528,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: seeded-label-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     flag:
@@ -546,6 +539,7 @@ ${KV_STORAGE}
 steps:
   - label: branch
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: control-flow/branch
     inputs:
       condition: flag
@@ -573,8 +567,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: literal-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     flag:
@@ -582,6 +574,7 @@ ${KV_STORAGE}
 steps:
   - label: branch
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: control-flow/branch
     inputs:
       condition: flag
@@ -605,14 +598,14 @@ steps:
     expect(output).toContain('steps[0].inputs.elseLabel');
   });
 
-  it('lists the declared packages and suggests the nearest for an unmatched `plugin:`', async () => {
-    const scenario = await makeScenario('resolution-bad-plugin', {
+  it('rejects a workflow carrying a top-level `dependencies:` field', async () => {
+    const scenario = await makeScenario('rejected-top-level-dependencies', {
       workspaceYaml: workspaceYaml(),
       workflowYaml: `
 kind: Workflow
 formatVersion: "1.0"
-name: bad-plugin-workflow
-plugins:
+name: legacy-dependencies-workflow
+dependencies:
   ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
@@ -620,22 +613,48 @@ ${KV_STORAGE}
       seed: 500
 steps:
   - label: sleep
-    plugin: rawbox-plugin-fak
+    plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
 `,
     });
-    await installFakePlugin(scenario.directory);
 
     await verifyWorkflow(scenario.workflowPath, { workspace: scenario.workspacePath });
 
     expectFailed();
     const output = reported();
-    expect(output).toContain('is not declared in `plugins:`');
-    expect(output).toContain('Declared packages:');
-    expect(output).toContain(`- ${FAKE_PLUGIN}`);
-    expect(output).toContain(`Did you mean "${FAKE_PLUGIN}"?`);
+    expect(output).toContain('Workflow schema is invalid');
+    expect(output).toContain('dependencies');
+  });
+
+  it('rejects a step missing `specifier:`', async () => {
+    const scenario = await makeScenario('missing-step-specifier', {
+      workspaceYaml: workspaceYaml(),
+      workflowYaml: `
+kind: Workflow
+formatVersion: "1.0"
+name: missing-specifier-workflow
+${KV_STORAGE}
+  keys:
+    sleep_ms:
+      seed: 500
+steps:
+  - label: sleep
+    plugin: ${FAKE_PLUGIN}
+    operation: time/sleep
+    inputs:
+      ms: sleep_ms
+`,
+    });
+
+    await verifyWorkflow(scenario.workflowPath, { workspace: scenario.workspacePath });
+
+    expectFailed();
+    const output = reported();
+    expect(output).toContain('Workflow schema is invalid');
+    expect(output).toContain('specifier');
   });
 
   it("lists the registry's operations for an unmatched `operation:`", async () => {
@@ -645,8 +664,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: bad-operation-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     sleep_ms:
@@ -654,6 +671,7 @@ ${KV_STORAGE}
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/slep
     inputs:
       ms: sleep_ms
@@ -704,10 +722,11 @@ describe('workflow verify — rawbox.lock', () => {
       path.join(scenario.directory, 'rawbox.lock'),
       `
 version: "1"
-plugins:
+dependencies:
   ${FAKE_PLUGIN}:
-    resolved: "1.0.0"
-    registryHash: "${'0'.repeat(64)}"
+    "^1.0.0":
+      resolved: "1.0.0"
+      registryHash: "${'0'.repeat(64)}"
 `.trim(),
       'utf-8',
     );
@@ -848,10 +867,17 @@ describe('workspace verify', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins:
-  ${FAKE_PLUGIN}: "${specifier}"
 ${KV_STORAGE}
-steps: []
+  keys:
+    sleep_ms:
+      seed: 100
+steps:
+  - label: sleep
+    plugin: ${FAKE_PLUGIN}
+    specifier: "${specifier}"
+    operation: time/sleep
+    inputs:
+      ms: sleep_ms
 `;
   }
 
@@ -867,24 +893,19 @@ steps: []
     expect(reported()).toContain(`Plugin ${FAKE_PLUGIN} → ^1.0.0`);
   });
 
-  it('fails when two workflows declare different specifiers for one package', async () => {
-    const { workspacePath } = await makeWorkspaceScenario('ws-conflicting', {
+  it('accepts two workflows declaring different specifiers for one package, listing both', async () => {
+    const { workspacePath } = await makeWorkspaceScenario('ws-differing', {
       'a.yaml': pluginWorkflowYaml('workflow-a', '^1.0.0'),
       'b.yaml': pluginWorkflowYaml('workflow-b', '^2.0.0'),
     });
 
     await verifyWorkspace(workspacePath);
 
-    expectFailed();
+    expectPassed();
     const output = reported();
-    expect(output).toContain(`Plugin "${FAKE_PLUGIN}" is declared with 2 different specifiers`);
-    // Both specifiers, and the file that declared each — the fix is always
-    // "make these agree", so the author needs to know which files to edit.
-    expect(output).toContain('"^1.0.0"');
-    expect(output).toContain('"^2.0.0"');
-    expect(output).toContain('./workflows/a.yaml');
-    expect(output).toContain('./workflows/b.yaml');
-    expect(output).toContain('rawbox.lock');
+    expect(output).toContain(`Plugin ${FAKE_PLUGIN} → ^1.0.0`);
+    expect(output).toContain(`Plugin ${FAKE_PLUGIN} → ^2.0.0`);
+    expect(output).not.toContain('different specifiers');
   });
 
   it('rejects a listed workflow with no `kind:`', async () => {
@@ -1054,8 +1075,6 @@ describe('workflow verify — storage budget', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -1074,6 +1093,7 @@ storage:
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -1159,8 +1179,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: undeclared-only-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -1173,6 +1191,7 @@ steps:
   # A write by any step counts, whatever the order.
   - label: prime
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -1180,6 +1199,7 @@ steps:
       timestamp: sleep_ms
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -1209,8 +1229,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: overflow-workflow-clean
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -1221,6 +1239,7 @@ storage:
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -1253,8 +1272,6 @@ describe('workflow verify — cross-workflow reads', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     sleep_ms:
@@ -1262,6 +1279,7 @@ ${KV_STORAGE}
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -1269,6 +1287,7 @@ steps:
       timestamp: slept_at
   - label: sleep-remote
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms:
@@ -1283,8 +1302,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     sleep_ms:
@@ -1292,6 +1309,7 @@ ${KV_STORAGE}
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -1332,8 +1350,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: cross-workflow-key-table
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     shared_ms:
@@ -1343,6 +1359,7 @@ ${KV_STORAGE}
 steps:
   - label: sleep
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -1350,6 +1367,7 @@ steps:
       timestamp: slept_at
   - label: sleep-remote
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: shared_ms
@@ -1431,8 +1449,6 @@ describe('workspace verify — storage budget total', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
   keys:
     ${keySeed}:
@@ -1534,12 +1550,11 @@ steps: []
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
 steps:
   - label: read-remote
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms:
@@ -1713,8 +1728,6 @@ backends:
 kind: Workflow
 formatVersion: "1.0"
 name: unknown-strategy-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 storage:
   defaultStrategy:
     name: unknown-kv

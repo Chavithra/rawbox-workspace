@@ -1,5 +1,4 @@
 import { ok } from '@rawbox/plugin/neverthrow';
-import { emitRunEvent } from '@rawbox/plugin';
 import { createOperationDefinition } from '../contract-registry.js';
 import { SNAPSHOT_VALUE_FIELD_LIST } from './snapshot-fields.js';
 
@@ -44,7 +43,7 @@ import { SNAPSHOT_VALUE_FIELD_LIST } from './snapshot-fields.js';
  */
 const snapshotDefinition = createOperationDefinition(
   './observability/snapshot.definition.js',
-  async (input) => {
+  async (input, context) => {
     const { label } = input;
     const timestamp = Date.now();
 
@@ -60,7 +59,7 @@ const snapshotDefinition = createOperationDefinition(
     const message =
       label !== undefined ? `Snapshot: ${label}` : 'Workflow snapshot';
 
-    const routed = emitRunEvent({
+    const routed = context.emitRunEvent({
       event: 'log',
       level: 'info',
       message,

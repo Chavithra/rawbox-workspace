@@ -45,7 +45,6 @@ function baseDocument(): Record<string, unknown> {
     kind: 'Workflow',
     formatVersion: '1.0',
     name: 'example',
-    plugins: { '@rawbox/rawbox-plugin-default': '^1.0.0' },
     // `sleep_ms` is seeded because the step below reads it, and a key that no
     // step writes and no seed sets is rejected. A base document every other
     // case is spliced from has to be valid on its own.
@@ -57,6 +56,7 @@ function baseDocument(): Record<string, unknown> {
       {
         label: 'sleep-step',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'sleep_ms' },
         outputs: { timestamp: 'sleep_done_at' },
@@ -172,7 +172,7 @@ describe('validateWorkflowType', () => {
 
   it('reports schema violations once the document is identified as a workflow', () => {
     const document = baseDocument();
-    delete document.plugins;
+    delete document.steps;
 
     const result = validateWorkflowType(document);
 
@@ -205,6 +205,7 @@ describe('validateWorkflowType — a { value: … } input is rejected', () => {
         {
           ...(label === undefined ? {} : { label }),
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'control-flow/branch',
           inputs: { condition: 'is_ready', [field]: { value } },
         },
@@ -287,6 +288,7 @@ describe('validateWorkflowType — a { value: … } input is rejected', () => {
       steps: [
         {
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           outputs: { timestamp: { value: 1 } },
         },
@@ -312,6 +314,7 @@ describe('validateWorkflowType — a { value: … } input is rejected', () => {
         {
           label: 'check-ready',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'control-flow/branch',
           inputs: { condition: 'is_ready', thenLabel: 'then_label' },
         },
@@ -388,8 +391,6 @@ describe('validateWorkflowType — how timeoutMs is spelled', () => {
         'kind: Workflow',
         'formatVersion: "1.0"',
         'name: example',
-        'plugins:',
-        '  "@rawbox/rawbox-plugin-default": "^1.0.0"',
         'storage:',
         '  defaultStrategy:',
         '    name: lmdb-kv',
@@ -400,6 +401,7 @@ describe('validateWorkflowType — how timeoutMs is spelled', () => {
         'steps:',
         '  - label: sleep-step',
         '    plugin: "@rawbox/rawbox-plugin-default"',
+        '    specifier: "^1.0.0"',
         '    operation: time/sleep',
         '    timeoutMs:',
         '    inputs:',
@@ -630,6 +632,7 @@ describe('validateWorkflowType — structural storage boundaries', () => {
   const step = () => ({
     label: 's',
     plugin: '@rawbox/rawbox-plugin-default',
+    specifier: '^1.0.0',
     operation: 'time/sleep',
     inputs: {} as Record<string, unknown>,
     outputs: {} as Record<string, unknown>,
@@ -1096,6 +1099,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'sleep-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'sleep_ms' },
           outputs: { timestamp: 'k'.repeat(RAWBOX_KEY_SIZE_MAX + 1) },
@@ -1120,6 +1124,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'drain-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: {
             prev: {
@@ -1204,6 +1209,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'sleep-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'sleep_ms' },
           outputs: { timestamp: 'slept/at' },
@@ -1227,6 +1233,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'drain-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { prev: { key: 'their/key', workflow: 'upstream-workflow' } },
         },
@@ -1254,6 +1261,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'reader',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: key },
         },
@@ -1325,6 +1333,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'drain-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { prev: { key: 'upstream_result', workflow: 'upstream-workflow' } },
         },
@@ -1344,18 +1353,21 @@ describe('validateStorageSizes', () => {
         {
           label: 'read-first',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'accumulator' },
         },
         ...['b', 'c', 'd'].map((label) => ({
           label,
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: {},
         })),
         {
           label: 'write-last',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           outputs: { timestamp: 'accumulator' },
         },
@@ -1375,6 +1387,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'reader',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'last_error' },
           errors: { message: 'last_error' },
@@ -1393,12 +1406,14 @@ describe('validateStorageSizes', () => {
         {
           label: 'first',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'missing' },
         },
         {
           label: 'second',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'missing' },
         },
@@ -1421,6 +1436,7 @@ describe('validateStorageSizes', () => {
       steps: [
         {
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'missing' },
         },
@@ -1492,6 +1508,7 @@ describe('validateWorkflowType — every key in one store', () => {
         {
           label: 'read-upstream',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: {
             ms: 'sleep_ms',
@@ -2162,7 +2179,6 @@ describe('validateSeedData', () => {
         kind: 'Workflow',
         formatVersion: '1.0',
         name: 'test-wf',
-        plugins: { [PLUGIN]: '^1.0.0' },
         storage: {
           defaultStrategy: KV,
           keys: { is_ready: { seed: true }, then_label: { seed: thenLabelSeed } },
@@ -2171,6 +2187,7 @@ describe('validateSeedData', () => {
           {
             label: 'check-ready',
             plugin: PLUGIN,
+            specifier: '^1.0.0',
             operation: 'control-flow/branch',
             inputs: { condition: 'is_ready', thenLabel: 'then_label' },
           },
@@ -2182,7 +2199,7 @@ describe('validateSeedData', () => {
       const result = resolveWorkflow(
         branchDocument(thenLabelSeed),
         contractRegistryCache,
-        { [PLUGIN]: registryHash },
+        { [PLUGIN]: { '^1.0.0': registryHash } },
       );
       expect(result.isErr() ? result._unsafeUnwrapErr() : '').toBe('');
       return result._unsafeUnwrap();
@@ -2221,7 +2238,7 @@ describe('validateSeedData', () => {
       const resolved = resolveWorkflow(
         document as unknown as Workflow,
         contractRegistryCache,
-        { [PLUGIN]: registryHash },
+        { [PLUGIN]: { '^1.0.0': registryHash } },
       )._unsafeUnwrap();
 
       const result = validateSeedData(resolved, contractRegistryCache);

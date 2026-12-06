@@ -320,10 +320,9 @@ describe('bare-specifier fallback', () => {
     // Same package, same empty base the runner just succeeded from. Locking must
     // fail rather than record a version and hash that describe the runner's own
     // installation of the plugin instead of the workspace's.
-    const result = await resolvePluginLockEntries(
-      [RUNNER_VISIBLE_PLUGIN],
-      emptyBaseA,
-    );
+    const result = await resolvePluginLockEntries([
+      { plugin: RUNNER_VISIBLE_PLUGIN, specifier: '*', resolveFrom: emptyBaseA },
+    ]);
 
     expect(result.isErr()).toBe(true);
     const message = result._unsafeUnwrapErr();

@@ -180,7 +180,6 @@ describe('CLI store & status commands against PostgreSQL backends', () => {
         'kind: Workflow',
         'formatVersion: "1.0"',
         'name: pg_wf',
-        'plugins: {}',
         'storage:',
         '  defaultStrategy:',
         '    name: pg-kv',

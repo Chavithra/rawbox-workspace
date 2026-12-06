@@ -8,17 +8,26 @@ import {
   loadAndValidateWorkflows,
   loadAndValidateWorkspace,
   resolveWorkspaceTargetFolder,
-  setupNpmPackage,
+  setupDependencyEnv,
   setupWorkspace,
 } from '../../src/tool/setup-workspace.js';
+import {
+  DEPENDENCY_ENV_READY_FILENAME,
+  DEPENDENCY_ENV_SETUP_LOCK_FILENAME,
+  PLUGINS_SETUP_LOCK_DIRNAME,
+  dependencyEnvHash,
+  resolveDependencyEnvDir,
+  type PluginDependency,
+} from '../../src/workflow/dependency-env.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Scratch space inside the repo, following the convention in
-// `machine-instance.test.ts` — each test gets its own subdirectory, cleaned
-// up in `afterAll`.
-const sandboxRoot = path.join(__dirname, 'sandbox', `setup-workspace-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+const sandboxRoot = path.join(
+  __dirname,
+  'sandbox',
+  `setup-workspace-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+);
 
 function uniqueDir(label: string): string {
   return path.join(sandboxRoot, `${label}-${Math.floor(Math.random() * 1e6)}`);
@@ -29,82 +38,153 @@ async function mkdir(dir: string): Promise<string> {
   return dir;
 }
 
+async function exists(target: string): Promise<boolean> {
+  return fs.access(target).then(
+    () => true,
+    () => false,
+  );
+}
+
 /** Writes a minimal, installable local plugin package.json into `dir`. */
 async function writeFakePlugin(
   dir: string,
   name = 'fake-plugin-package',
   version = '1.0.0',
+  extra: Record<string, unknown> = {},
 ): Promise<void> {
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(
     path.join(dir, 'package.json'),
-    JSON.stringify({ name, version }, null, 2),
+    JSON.stringify({ name, version, ...extra }, null, 2),
   );
 }
 
+/** Writes a fake package into a fresh directory and `npm pack`s it, returning the tarball path. */
+async function packFakePackage(
+  label: string,
+  name: string,
+  version: string,
+  extra: Record<string, unknown> = {},
+): Promise<string> {
+  const dir = await mkdir(uniqueDir(label));
+  await writeFakePlugin(dir, name, version, extra);
+  const tarballName = execSync('npm pack --quiet', { cwd: dir, encoding: 'utf-8' })
+    .trim()
+    .split(/\r?\n/)
+    .pop()!;
+  return path.join(dir, tarballName);
+}
+
 /** Resolves what `node_modules/<key>` points at after an npm install, or `undefined` if absent. */
-async function realpathOfInstalled(targetDir: string, key: string): Promise<string | undefined> {
+async function realpathOfInstalled(rootDir: string, key: string): Promise<string | undefined> {
   try {
-    return await fs.realpath(path.join(targetDir, 'node_modules', key));
+    return await fs.realpath(path.join(rootDir, 'node_modules', key));
   } catch {
     return undefined;
   }
+}
+
+/** `version` of the package installed at `<rootDir>/node_modules/<key>`. */
+async function installedVersion(rootDir: string, key: string): Promise<string | undefined> {
+  return fs
+    .readFile(path.join(rootDir, 'node_modules', ...key.split('/'), 'package.json'), 'utf-8')
+    .then((content) => (JSON.parse(content) as { version?: string }).version)
+    .catch(() => undefined);
+}
+
+/** The env `setupDependencyEnv` installs `dependency` into. */
+function envDirOf(
+  targetDir: string,
+  dependency: PluginDependency,
+  workspaceDir: string,
+): string {
+  return resolveDependencyEnvDir(targetDir, dependency, workspaceDir);
+}
+
+/**
+ * Writes `<workspaceDir>/workspace.json` plus one workflow per entry of
+ * `workflows` under `<workspaceDir>/workflows/`, returning the workspace path.
+ */
+async function writeWorkspace(
+  workspaceDir: string,
+  workflows: Record<string, readonly PluginDependency[]>,
+  extra: Record<string, unknown> = {},
+): Promise<string> {
+  const workflowsDir = await mkdir(path.join(workspaceDir, 'workflows'));
+  const workflowPathList: string[] = [];
+
+  for (const [name, deps] of Object.entries(workflows)) {
+    await fs.writeFile(
+      path.join(workflowsDir, `${name}.workflow.json`),
+      JSON.stringify(
+        {
+          kind: 'Workflow',
+          formatVersion: '1.0',
+          name,
+          storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
+          steps: deps.map((dep, index) => ({
+            label: `step-${index}`,
+            plugin: dep.plugin,
+            specifier: dep.specifier,
+            operation: 'op/test',
+          })),
+        },
+        null,
+        2,
+      ),
+    );
+    workflowPathList.push(`./workflows/${name}.workflow.json`);
+  }
+
+  const workspacePath = path.join(workspaceDir, 'workspace.json');
+  await fs.writeFile(
+    workspacePath,
+    JSON.stringify(
+      { kind: 'Workspace', name: path.basename(workspaceDir), workflowPathList, ...extra },
+      null,
+      2,
+    ),
+  );
+  return workspacePath;
 }
 
 afterAll(async () => {
   await fs.rm(sandboxRoot, { recursive: true, force: true }).catch(() => {});
 });
 
-describe('setupNpmPackage', () => {
-  it('skips npm install and writes an empty dependencies map when there are no plugins', async () => {
-    const targetDir = await mkdir(uniqueDir('empty-target'));
-    const workspaceDir = await mkdir(uniqueDir('empty-workspace'));
-
-    const result = await setupNpmPackage(targetDir, {}, workspaceDir);
-    expect(result.isOk()).toBe(true);
-
-    const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
-    expect(pkg.dependencies).toEqual({});
-
-    // No install ever ran, so there is nothing in node_modules.
-    const nodeModulesExists = await fs.access(path.join(targetDir, 'node_modules')).then(() => true).catch(() => false);
-    expect(nodeModulesExists).toBe(false);
-  });
-
+describe('setupDependencyEnv', () => {
   it(
-    'passes a non-file: specifier through unchanged and installs it via npm',
+    'passes a non-file: specifier through unchanged and installs it via npm into its own env',
     async () => {
       const targetDir = await mkdir(uniqueDir('tarball-target'));
       const workspaceDir = await mkdir(uniqueDir('tarball-workspace'));
-      const pluginDir = await mkdir(uniqueDir('tarball-plugin'));
 
-      // Pack a minimal `@rawbox/rawbox-plugin-default@0.1.0` tarball locally so
-      // `npm install` exercises a real non-`file:` specifier offline without
-      // requiring an external Verdaccio container.
-      await writeFakePlugin(pluginDir, '@rawbox/rawbox-plugin-default', '0.1.0');
-      const tarballName = execSync('npm pack --quiet', {
-        cwd: pluginDir,
-        encoding: 'utf-8',
-      })
-        .trim()
-        .split(/\r?\n/)
-        .pop()!;
-      const tarballPath = path.join(pluginDir, tarballName);
+      const tarballPath = await packFakePackage(
+        'tarball-plugin',
+        '@rawbox/rawbox-plugin-default',
+        '0.1.0',
+      );
 
-      const plugins = { '@rawbox/rawbox-plugin-default': tarballPath };
-      const result = await setupNpmPackage(targetDir, plugins, workspaceDir);
+      const dep: PluginDependency = {
+        plugin: '@rawbox/rawbox-plugin-default',
+        specifier: tarballPath,
+      };
+      const result = await setupDependencyEnv(targetDir, dep, workspaceDir);
       expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
 
-      const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
-      // A non-`file:` specifier is spliced verbatim into `dependencies`.
-      expect(pkg.dependencies).toEqual(plugins);
+      const envDir = envDirOf(targetDir, dep, workspaceDir);
+      expect(result._unsafeUnwrap()).toBe(envDir);
 
-      const installedPkgJson = await fs
-        .readFile(path.join(targetDir, 'node_modules', '@rawbox', 'rawbox-plugin-default', 'package.json'), 'utf-8')
-        .then((content) => JSON.parse(content))
-        .catch(() => undefined);
-      expect(installedPkgJson?.name).toBe('@rawbox/rawbox-plugin-default');
-      expect(installedPkgJson?.version).toBe('0.1.0');
+      const pkg = JSON.parse(await fs.readFile(path.join(envDir, 'package.json'), 'utf-8'));
+      expect(pkg).toEqual({
+        name: `rawbox-env-${path.basename(envDir)}`,
+        version: '1.0.0',
+        type: 'module',
+        private: true,
+        dependencies: { [dep.plugin]: dep.specifier },
+      });
+
+      expect(await installedVersion(envDir, '@rawbox/rawbox-plugin-default')).toBe('0.1.0');
     },
     60_000,
   );
@@ -113,33 +193,26 @@ describe('setupNpmPackage', () => {
     const workspaceDir = await mkdir(uniqueDir('rel-workspace'));
     const targetDir = await mkdir(uniqueDir('rel-target'));
 
-    // The local plugin lives outside workspaceDir, so the specifier must
-    // traverse upward — this is the case that breaks if the rewrite resolves
-    // against the wrong base directory.
     const pluginDir = await mkdir(uniqueDir('rel-plugin'));
     await writeFakePlugin(pluginDir, 'local-plugin');
 
     const relativeSpecPath = path.relative(workspaceDir, pluginDir);
-    const plugins = { 'local-plugin': `file:${relativeSpecPath}` };
+    const dep: PluginDependency = {
+      plugin: 'local-plugin',
+      specifier: `file:${relativeSpecPath}`,
+    };
 
-    const result = await setupNpmPackage(targetDir, plugins, workspaceDir);
-    expect(result.isOk()).toBe(true);
+    const result = await setupDependencyEnv(targetDir, dep, workspaceDir);
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const envDir = result._unsafeUnwrap();
 
-    const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
-    // The written package.json must carry the *absolute* rewrite, resolved
-    // against workspaceDir (where the workflow declaring it lives) — not
-    // targetDir (where npm would otherwise resolve a relative file: spec).
-    expect(pkg.dependencies['local-plugin']).toBe(`file:${path.resolve(workspaceDir, relativeSpecPath)}`);
+    const pkg = JSON.parse(await fs.readFile(path.join(envDir, 'package.json'), 'utf-8'));
     expect(pkg.dependencies['local-plugin']).toBe(`file:${pluginDir}`);
 
-    // Prove the rewrite was also functionally correct: npm actually linked it.
-    const realpath = await realpathOfInstalled(targetDir, 'local-plugin');
-    expect(realpath).toBe(await fs.realpath(pluginDir));
+    expect(await realpathOfInstalled(envDir, 'local-plugin')).toBe(await fs.realpath(pluginDir));
   });
 
   it('passes an absolute file: specifier through unchanged', async () => {
-    // Use a workspaceDir unrelated to the plugin location, to prove an
-    // absolute specifier is never re-resolved against it.
     const workspaceDir = await mkdir(uniqueDir('abs-workspace'));
     const targetDir = await mkdir(uniqueDir('abs-target'));
 
@@ -147,16 +220,17 @@ describe('setupNpmPackage', () => {
     await writeFakePlugin(pluginDir, 'local-plugin-abs');
 
     const absoluteSpec = `file:${pluginDir}`;
-    const plugins = { 'local-plugin-abs': absoluteSpec };
+    const result = await setupDependencyEnv(
+      targetDir,
+      { plugin: 'local-plugin-abs', specifier: absoluteSpec },
+      workspaceDir,
+    );
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const envDir = result._unsafeUnwrap();
 
-    const result = await setupNpmPackage(targetDir, plugins, workspaceDir);
-    expect(result.isOk()).toBe(true);
-
-    const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
+    const pkg = JSON.parse(await fs.readFile(path.join(envDir, 'package.json'), 'utf-8'));
     expect(pkg.dependencies['local-plugin-abs']).toBe(absoluteSpec);
-
-    const realpath = await realpathOfInstalled(targetDir, 'local-plugin-abs');
-    expect(realpath).toBe(await fs.realpath(pluginDir));
+    expect(await realpathOfInstalled(envDir, 'local-plugin-abs')).toBe(await fs.realpath(pluginDir));
   });
 
   it('symlinks a file: plugin by default, keeping the local dev loop live', async () => {
@@ -165,428 +239,430 @@ describe('setupNpmPackage', () => {
     const pluginDir = await mkdir(uniqueDir('link-plugin'));
     await writeFakePlugin(pluginDir, 'link-plugin');
 
-    const result = await setupNpmPackage(
+    const result = await setupDependencyEnv(
       targetDir,
-      { 'link-plugin': `file:${pluginDir}` },
+      { plugin: 'link-plugin', specifier: `file:${pluginDir}` },
       workspaceDir,
     );
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
 
-    // A symlink, not a copy: editing and rebuilding the plugin is picked up by
-    // the next run with no second `workspace setup`. That is why linking is the
-    // default even though it leaves the target non-portable.
-    const installed = path.join(targetDir, 'node_modules', 'link-plugin');
+    const installed = path.join(result._unsafeUnwrap(), 'node_modules', 'link-plugin');
     expect((await fs.lstat(installed)).isSymbolicLink()).toBe(true);
   }, 60_000);
 
-  it('copies a file: plugin under --install-links, making the target portable', async () => {
+  it('copies a file: plugin under --install-links, making the env portable', async () => {
     const workspaceDir = await mkdir(uniqueDir('copy-workspace'));
     const targetDir = await mkdir(uniqueDir('copy-target'));
     const pluginDir = await mkdir(uniqueDir('copy-plugin'));
     await writeFakePlugin(pluginDir, 'copy-plugin');
 
-    const result = await setupNpmPackage(
+    const result = await setupDependencyEnv(
       targetDir,
-      { 'copy-plugin': `file:${pluginDir}` },
+      { plugin: 'copy-plugin', specifier: `file:${pluginDir}` },
       workspaceDir,
       { installLinks: true },
     );
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
 
-    // The opposite trade: a real directory in the target, so the folder can be
-    // moved to a machine that never installed the plugin — at the cost of being
-    // a snapshot of the plugin as it was at setup time.
-    const installed = path.join(targetDir, 'node_modules', 'copy-plugin');
+    const installed = path.join(result._unsafeUnwrap(), 'node_modules', 'copy-plugin');
     expect((await fs.lstat(installed)).isSymbolicLink()).toBe(false);
     expect(await fs.realpath(installed)).not.toBe(await fs.realpath(pluginDir));
   }, 60_000);
 
-  it('merges into an existing package.json instead of overwriting it', async () => {
-    // The target folder now defaults to the *workspace* directory, which an
-    // author may already have made an npm package of. Clobbering their manifest
-    // as a side effect of `workspace setup` would be a data-loss bug.
-    const workspaceDir = await mkdir(uniqueDir('merge-manifest-workspace'));
-    const targetDir = await mkdir(uniqueDir('merge-manifest-target'));
+  it('never creates or modifies `<targetFolder>/package.json`', async () => {
+    const workspaceDir = await mkdir(uniqueDir('untouched-manifest-workspace'));
+    const pluginDir = await mkdir(uniqueDir('untouched-manifest-plugin'));
+    await writeFakePlugin(pluginDir, 'untouched-plugin');
+    const dep: PluginDependency = {
+      plugin: 'untouched-plugin',
+      specifier: `file:${pluginDir}`,
+    };
 
-    await fs.writeFile(
-      path.join(targetDir, 'package.json'),
-      JSON.stringify({
+    const bareTarget = await mkdir(uniqueDir('untouched-manifest-bare'));
+    expect((await setupDependencyEnv(bareTarget, dep, workspaceDir)).isOk()).toBe(true);
+    expect(await exists(path.join(bareTarget, 'package.json'))).toBe(false);
+
+    const authoredTarget = await mkdir(uniqueDir('untouched-manifest-authored'));
+    const authored = `${JSON.stringify(
+      {
         name: 'authored-by-hand',
         version: '4.2.0',
         scripts: { test: 'vitest run' },
         dependencies: { 'kept-dependency': '^1.0.0' },
-      }),
-    );
+      },
+      null,
+      4,
+    )}\n`;
+    await fs.writeFile(path.join(authoredTarget, 'package.json'), authored);
 
-    const result = await setupNpmPackage(targetDir, {}, workspaceDir);
+    const result = await setupDependencyEnv(authoredTarget, dep, workspaceDir);
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    expect(await fs.readFile(path.join(authoredTarget, 'package.json'), 'utf-8')).toBe(authored);
+    expect(await exists(path.join(authoredTarget, 'node_modules'))).toBe(false);
+  }, 60_000);
 
-    const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
-    expect(pkg.name).toBe('authored-by-hand');
-    expect(pkg.version).toBe('4.2.0');
-    expect(pkg.scripts).toEqual({ test: 'vitest run' });
-    expect(pkg.dependencies).toEqual({ 'kept-dependency': '^1.0.0' });
-  });
+  it('writes the ready marker only after a successful install, and removes a stale one first', async () => {
+    const workspaceDir = await mkdir(uniqueDir('ready-workspace'));
+    const targetDir = await mkdir(uniqueDir('ready-target'));
+    const pluginDir = await mkdir(uniqueDir('ready-plugin'));
+    await writeFakePlugin(pluginDir, 'ready-plugin');
+
+    const dep: PluginDependency = {
+      plugin: 'ready-plugin',
+      specifier: `file:${pluginDir}`,
+    };
+    const envDir = (await setupDependencyEnv(targetDir, dep, workspaceDir))._unsafeUnwrap();
+    const marker = JSON.parse(
+      await fs.readFile(path.join(envDir, DEPENDENCY_ENV_READY_FILENAME), 'utf-8'),
+    );
+    expect(marker).toMatchObject({
+      hash: path.basename(envDir),
+      plugin: dep.plugin,
+      specifier: dep.specifier,
+      installLinks: false,
+    });
+    expect(typeof marker.installedAt).toBe('string');
+
+    const failing: PluginDependency = { plugin: 'missing-plugin', specifier: '@@invalid spec@@' };
+    const failingEnvDir = envDirOf(targetDir, failing, workspaceDir);
+    await mkdir(failingEnvDir);
+    await fs.writeFile(path.join(failingEnvDir, DEPENDENCY_ENV_READY_FILENAME), '{}');
+
+    const failed = await setupDependencyEnv(targetDir, failing, workspaceDir);
+    expect(failed.isErr()).toBe(true);
+    expect(await exists(path.join(failingEnvDir, DEPENDENCY_ENV_READY_FILENAME))).toBe(false);
+  }, 120_000);
 });
 
 describe('setupWorkspace', () => {
-  it('merges plugins declared across every workflow in the workspace', async () => {
-    const workspaceDir = await mkdir(uniqueDir('merge-workspace'));
-    const workflowsDir = await mkdir(path.join(workspaceDir, 'workflows'));
-    const targetDir = await mkdir(uniqueDir('merge-target'));
+  it('installs distinct `(plugin, specifier)` pairs into one env each and deduplicates overlaps across workflows', async () => {
+    const workspaceDir = await mkdir(uniqueDir('split-workspace'));
+    const targetDir = await mkdir(uniqueDir('split-target'));
 
-    const pluginADir = await mkdir(uniqueDir('merge-plugin-a'));
+    const pluginADir = await mkdir(uniqueDir('split-plugin-a'));
     await writeFakePlugin(pluginADir, 'plugin-a');
-    const pluginBDir = await mkdir(uniqueDir('merge-plugin-b'));
+    const pluginBDir = await mkdir(uniqueDir('split-plugin-b'));
     await writeFakePlugin(pluginBDir, 'plugin-b');
 
-    const relA = path.relative(workspaceDir, pluginADir);
-    const relB = path.relative(workspaceDir, pluginBDir);
-
-    const workflowA = {
-      kind: 'Workflow',
-      formatVersion: '1.0',
-      name: 'workflow-a',
-      plugins: { 'plugin-a': `file:${relA}` },
-      storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-      steps: [],
+    const depA: PluginDependency = {
+      plugin: 'plugin-a',
+      specifier: `file:${path.relative(workspaceDir, pluginADir)}`,
     };
-    const workflowB = {
-      kind: 'Workflow',
-      formatVersion: '1.0',
-      name: 'workflow-b',
-      plugins: { 'plugin-b': `file:${relB}` },
-      storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-      steps: [],
+    const depB: PluginDependency = {
+      plugin: 'plugin-b',
+      specifier: `file:${path.relative(workspaceDir, pluginBDir)}`,
     };
-
-    await fs.writeFile(path.join(workflowsDir, 'a.workflow.json'), JSON.stringify(workflowA, null, 2));
-    await fs.writeFile(path.join(workflowsDir, 'b.workflow.json'), JSON.stringify(workflowB, null, 2));
-
-    const workspacePath = path.join(workspaceDir, 'workspace.json');
-    await fs.writeFile(
-      workspacePath,
-      JSON.stringify(
-        {
-          kind: 'Workspace' as const,
-          name: 'merge-workspace',
-          workflowPathList: ['./workflows/a.workflow.json', './workflows/b.workflow.json'],
-        },
-        null,
-        2,
-      ),
-    );
-
-    const result = await setupWorkspace(workspacePath, targetDir);
-    expect(result.isOk()).toBe(true);
-
-    const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
-    expect(pkg.dependencies).toEqual({
-      'plugin-a': `file:${pluginADir}`,
-      'plugin-b': `file:${pluginBDir}`,
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-a': [depA],
+      'workflow-b': [depA, depB],
     });
 
-    const realpathA = await realpathOfInstalled(targetDir, 'plugin-a');
-    const realpathB = await realpathOfInstalled(targetDir, 'plugin-b');
-    expect(realpathA).toBe(await fs.realpath(pluginADir));
-    expect(realpathB).toBe(await fs.realpath(pluginBDir));
-  });
-
-  it('installs into `<workspace directory>/.rawbox` when no target folder is given anywhere', async () => {
-    // The default that makes `workspace setup` and `workflow run` agree with no
-    // configuration at all: the runner already resolves plugins from
-    // `resolveTargetFolder`'s default, `.rawbox` under the workspace directory.
-    const workspaceDir = await mkdir(uniqueDir('default-target-workspace'));
-    const workflowsDir = await mkdir(path.join(workspaceDir, 'workflows'));
-
-    const pluginDir = await mkdir(uniqueDir('default-target-plugin'));
-    await writeFakePlugin(pluginDir, 'default-target-plugin');
-
-    await fs.writeFile(
-      path.join(workflowsDir, 'a.workflow.json'),
-      JSON.stringify({
-        kind: 'Workflow',
-        formatVersion: '1.0',
-        name: 'workflow-a',
-        plugins: { 'default-target-plugin': `file:${pluginDir}` },
-        storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-        steps: [],
-      }),
-    );
-
-    const workspacePath = path.join(workspaceDir, 'workspace.json');
-    await fs.writeFile(
-      workspacePath,
-      JSON.stringify({
-        kind: 'Workspace',
-        name: 'default-target-workspace',
-        workflowPathList: ['./workflows/a.workflow.json'],
-      }),
-    );
-
-    const result = await setupWorkspace(workspacePath);
+    const result = await setupWorkspace(workspacePath, targetDir);
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
-    const expectedTargetFolder = path.join(workspaceDir, '.rawbox');
-    expect(result._unsafeUnwrap()).toBe(path.resolve(expectedTargetFolder));
+    const { envs, targetFolder } = result._unsafeUnwrap();
 
-    const realpath = await realpathOfInstalled(expectedTargetFolder, 'default-target-plugin');
-    expect(realpath).toBe(await fs.realpath(pluginDir));
+    expect(targetFolder).toBe(path.resolve(targetDir));
+    expect(envs.map((env) => env.envDir)).toEqual([
+      envDirOf(targetDir, depA, workspaceDir),
+      envDirOf(targetDir, depB, workspaceDir),
+    ]);
+    expect(envs.map((env) => env.workflowPathList)).toEqual([
+      ['./workflows/workflow-a.workflow.json', './workflows/workflow-b.workflow.json'],
+      ['./workflows/workflow-b.workflow.json'],
+    ]);
+
+    expect(await realpathOfInstalled(envs[0]!.envDir, 'plugin-a')).toBe(await fs.realpath(pluginADir));
+    expect(await realpathOfInstalled(envs[0]!.envDir, 'plugin-b')).toBeUndefined();
+    expect(await realpathOfInstalled(envs[1]!.envDir, 'plugin-b')).toBe(await fs.realpath(pluginBDir));
   }, 60_000);
 
-  it('installs once, silently, when two workflows declare the same package with the identical specifier', async () => {
+  it('installs two specifiers of one package side by side, even inside one workflow', async () => {
+    const workspaceDir = await mkdir(uniqueDir('two-versions-workspace'));
+    const targetDir = await mkdir(uniqueDir('two-versions-target'));
+
+    const v1Dir = await mkdir(path.join(workspaceDir, 'plugins', 'v1'));
+    await writeFakePlugin(v1Dir, 'shared-plugin', '1.0.0');
+    const v2Dir = await mkdir(path.join(workspaceDir, 'plugins', 'v2'));
+    await writeFakePlugin(v2Dir, 'shared-plugin', '2.0.0');
+
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-both': [
+        { plugin: 'shared-plugin', specifier: 'file:./plugins/v1' },
+        { plugin: 'shared-plugin', specifier: 'file:./plugins/v2' },
+      ],
+    });
+
+    const result = await setupWorkspace(workspacePath, targetDir);
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const { envs } = result._unsafeUnwrap();
+
+    expect(envs).toHaveLength(2);
+    expect(envs[0]!.hash).not.toBe(envs[1]!.hash);
+    expect(await installedVersion(envs[0]!.envDir, 'shared-plugin')).toBe('1.0.0');
+    expect(await installedVersion(envs[1]!.envDir, 'shared-plugin')).toBe('2.0.0');
+  }, 60_000);
+
+  it('installs once when two workflows declare equivalently spelled `file:` specifiers', async () => {
     const workspaceDir = await mkdir(uniqueDir('identical-spec-workspace'));
-    const workflowsDir = await mkdir(path.join(workspaceDir, 'workflows'));
     const targetDir = await mkdir(uniqueDir('identical-spec-target'));
 
     const pluginDir = await mkdir(uniqueDir('identical-spec-plugin'));
     await writeFakePlugin(pluginDir, 'shared-plugin');
     const relPlugin = path.relative(workspaceDir, pluginDir);
 
-    const makeWorkflow = (name: string) => ({
-      kind: 'Workflow',
-      formatVersion: '1.0',
-      name,
-      // Both workflows declare the exact same package name and specifier
-      // string — the harmless, common case that must keep merging silently.
-      plugins: { 'shared-plugin': `file:${relPlugin}` },
-      storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-      steps: [],
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-a': [{ plugin: 'shared-plugin', specifier: `file:${relPlugin}` }],
+      'workflow-b': [{ plugin: 'shared-plugin', specifier: `file:./${relPlugin}/` }],
     });
-
-    await fs.writeFile(path.join(workflowsDir, 'a.workflow.json'), JSON.stringify(makeWorkflow('workflow-a'), null, 2));
-    await fs.writeFile(path.join(workflowsDir, 'b.workflow.json'), JSON.stringify(makeWorkflow('workflow-b'), null, 2));
-
-    const workspacePath = path.join(workspaceDir, 'workspace.json');
-    await fs.writeFile(
-      workspacePath,
-      JSON.stringify(
-        {
-          kind: 'Workspace',
-          name: 'identical-spec-workspace',
-          workflowPathList: ['./workflows/a.workflow.json', './workflows/b.workflow.json'],
-        },
-        null,
-        2,
-      ),
-    );
 
     const result = await setupWorkspace(workspacePath, targetDir);
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const { envs } = result._unsafeUnwrap();
 
-    const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
-    // One entry, not an error and not a duplicate — the two identical
-    // declarations collapse into the single dependency npm actually needs.
-    expect(pkg.dependencies).toEqual({ 'shared-plugin': `file:${pluginDir}` });
-
-    const realpath = await realpathOfInstalled(targetDir, 'shared-plugin');
-    expect(realpath).toBe(await fs.realpath(pluginDir));
+    expect(envs).toHaveLength(1);
+    expect(envs[0]!.workflowPathList).toEqual([
+      './workflows/workflow-a.workflow.json',
+      './workflows/workflow-b.workflow.json',
+    ]);
+    expect(await fs.readdir(path.join(targetDir, 'envs'))).toEqual([envs[0]!.hash]);
+    expect(await realpathOfInstalled(envs[0]!.envDir, 'shared-plugin')).toBe(await fs.realpath(pluginDir));
   }, 60_000);
 
-  it('fails before npm runs when two workflows declare the same package with different specifiers, naming both workflow files', async () => {
-    const workspaceDir = await mkdir(uniqueDir('conflict-workspace'));
-    const workflowsDir = await mkdir(path.join(workspaceDir, 'workflows'));
-    const targetDir = await mkdir(uniqueDir('conflict-target'));
-
-    const workflowA = {
-      kind: 'Workflow',
-      formatVersion: '1.0',
-      name: 'workflow-a',
-      plugins: { '@scope/pkg': '^1.0.0' },
-      storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-      steps: [],
-    };
-    const workflowB = {
-      kind: 'Workflow',
-      formatVersion: '1.0',
-      name: 'workflow-b',
-      plugins: { '@scope/pkg': 'file:../x' },
-      storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-      steps: [],
-    };
-
-    await fs.writeFile(path.join(workflowsDir, 'a.workflow.json'), JSON.stringify(workflowA, null, 2));
-    await fs.writeFile(path.join(workflowsDir, 'b.workflow.json'), JSON.stringify(workflowB, null, 2));
-
-    const workspacePath = path.join(workspaceDir, 'workspace.json');
-    await fs.writeFile(
-      workspacePath,
-      JSON.stringify(
-        {
-          kind: 'Workspace',
-          name: 'conflict-workspace',
-          workflowPathList: ['./workflows/a.workflow.json', './workflows/b.workflow.json'],
-        },
-        null,
-        2,
-      ),
-    );
+  it('creates no env for a workflow with empty steps', async () => {
+    const workspaceDir = await mkdir(uniqueDir('no-deps-workspace'));
+    const targetDir = await mkdir(uniqueDir('no-deps-target'));
+    const workspacePath = await writeWorkspace(workspaceDir, { 'workflow-empty': [] });
 
     const result = await setupWorkspace(workspacePath, targetDir);
-    expect(result.isErr()).toBe(true);
-    const message = result.isErr() ? result.error : '';
-
-    expect(message).toContain('Conflicting specifiers for "@scope/pkg"');
-    expect(message).toContain('"^1.0.0" (./workflows/a.workflow.json)');
-    expect(message).toContain('"file:../x" (./workflows/b.workflow.json)');
-    expect(message).toContain(
-      'Workflows in one workspace share one install; align the specifiers or split the workspaces.',
-    );
-
-    // The conflict is caught before npm is ever invoked — no package.json was
-    // written into the target folder, let alone an install attempted.
-    const packageJsonExists = await fs
-      .access(path.join(targetDir, 'package.json'))
-      .then(() => true)
-      .catch(() => false);
-    expect(packageJsonExists).toBe(false);
+    expect(result._unsafeUnwrap().envs).toEqual([]);
+    expect(await exists(path.join(targetDir, 'envs'))).toBe(false);
+    expect(await exists(path.join(targetDir, 'package.json'))).toBe(false);
   });
 
-  it('reports every conflicting package in one error, not just the first', async () => {
-    const workspaceDir = await mkdir(uniqueDir('multi-conflict-workspace'));
-    const workflowsDir = await mkdir(path.join(workspaceDir, 'workflows'));
-    const targetDir = await mkdir(uniqueDir('multi-conflict-target'));
+  it('installs into `<workspace directory>/.rawbox/envs/` when no target folder is given anywhere', async () => {
+    const workspaceDir = await mkdir(uniqueDir('default-target-workspace'));
+    const pluginDir = await mkdir(uniqueDir('default-target-plugin'));
+    await writeFakePlugin(pluginDir, 'default-target-plugin');
 
-    const workflowA = {
-      kind: 'Workflow',
-      formatVersion: '1.0',
-      name: 'workflow-a',
-      plugins: {
-        'pkg-one': '^1.0.0',
-        'pkg-two': '^2.0.0',
-        // Declared identically in both workflows — must not be reported.
-        'pkg-shared': '^3.0.0',
-      },
-      storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-      steps: [],
+    const dep: PluginDependency = {
+      plugin: 'default-target-plugin',
+      specifier: `file:${pluginDir}`,
     };
-    const workflowB = {
-      kind: 'Workflow',
-      formatVersion: '1.0',
-      name: 'workflow-b',
-      plugins: {
-        'pkg-one': '^1.1.0',
-        'pkg-two': '^2.1.0',
-        'pkg-shared': '^3.0.0',
-      },
-      storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-      steps: [],
-    };
+    const workspacePath = await writeWorkspace(workspaceDir, { 'workflow-a': [dep] });
 
-    await fs.writeFile(path.join(workflowsDir, 'a.workflow.json'), JSON.stringify(workflowA, null, 2));
-    await fs.writeFile(path.join(workflowsDir, 'b.workflow.json'), JSON.stringify(workflowB, null, 2));
+    const result = await setupWorkspace(workspacePath);
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const expectedTargetFolder = path.join(workspaceDir, '.rawbox');
+    expect(result._unsafeUnwrap().targetFolder).toBe(path.resolve(expectedTargetFolder));
 
-    const workspacePath = path.join(workspaceDir, 'workspace.json');
-    await fs.writeFile(
-      workspacePath,
-      JSON.stringify(
-        {
-          kind: 'Workspace',
-          name: 'multi-conflict-workspace',
-          workflowPathList: ['./workflows/a.workflow.json', './workflows/b.workflow.json'],
-        },
-        null,
-        2,
-      ),
-    );
-
-    const result = await setupWorkspace(workspacePath, targetDir);
-    expect(result.isErr()).toBe(true);
-    const message = result.isErr() ? result.error : '';
-
-    expect(message).toContain('Conflicting specifiers for "pkg-one"');
-    expect(message).toContain('Conflicting specifiers for "pkg-two"');
-    expect(message).not.toContain('pkg-shared');
-  });
+    const envDir = envDirOf(expectedTargetFolder, dep, workspaceDir);
+    expect(await realpathOfInstalled(envDir, 'default-target-plugin')).toBe(await fs.realpath(pluginDir));
+  }, 60_000);
 
   it('honours `targetFolder:` from the workspace document, relative to it', async () => {
     const workspaceDir = await mkdir(uniqueDir('declared-target-workspace'));
-    const workflowsDir = await mkdir(path.join(workspaceDir, 'workflows'));
-
     const pluginDir = await mkdir(uniqueDir('declared-target-plugin'));
     await writeFakePlugin(pluginDir, 'declared-target-plugin');
 
-    await fs.writeFile(
-      path.join(workflowsDir, 'a.workflow.json'),
-      JSON.stringify({
-        kind: 'Workflow',
-        formatVersion: '1.0',
-        name: 'workflow-a',
-        plugins: { 'declared-target-plugin': `file:${pluginDir}` },
-        storage: { defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900 } },
-        steps: [],
-      }),
-    );
-
-    const workspacePath = path.join(workspaceDir, 'workspace.json');
-    await fs.writeFile(
-      workspacePath,
-      JSON.stringify({
-        kind: 'Workspace',
-        name: 'declared-target-workspace',
-        targetFolder: './run-target',
-        workflowPathList: ['./workflows/a.workflow.json'],
-      }),
+    const workspacePath = await writeWorkspace(
+      workspaceDir,
+      { 'workflow-a': [{ plugin: 'declared-target-plugin', specifier: `file:${pluginDir}` }] },
+      { targetFolder: './run-target' },
     );
 
     const result = await setupWorkspace(workspacePath);
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
-    expect(result._unsafeUnwrap()).toBe(path.join(workspaceDir, 'run-target'));
+    expect(result._unsafeUnwrap().targetFolder).toBe(path.join(workspaceDir, 'run-target'));
 
-    // An explicit argument still wins over the declaration.
     const overrideDir = uniqueDir('declared-target-override');
     const override = await setupWorkspace(workspacePath, overrideDir);
     expect(override.isOk(), override.isErr() ? override.error : '').toBe(true);
-    expect(override._unsafeUnwrap()).toBe(path.resolve(overrideDir));
+    expect(override._unsafeUnwrap().targetFolder).toBe(path.resolve(overrideDir));
+  }, 60_000);
+
+  it('reports a failed install by env hash and the workflows using it, after attempting every env', async () => {
+    const workspaceDir = await mkdir(uniqueDir('failing-env-workspace'));
+    const targetDir = await mkdir(uniqueDir('failing-env-target'));
+    const pluginDir = await mkdir(uniqueDir('failing-env-plugin'));
+    await writeFakePlugin(pluginDir, 'good-plugin');
+
+    const good: PluginDependency = { plugin: 'good-plugin', specifier: `file:${pluginDir}` };
+    const broken: PluginDependency = { plugin: 'missing-plugin', specifier: '@@invalid spec@@' };
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-good': [good],
+      'workflow-broken': [broken],
+      'workflow-broken-too': [broken],
+    });
+
+    const result = await setupWorkspace(workspacePath, targetDir);
+    const message = result._unsafeUnwrapErr();
+
+    expect(message).toContain(`Env ${dependencyEnvHash(broken, workspaceDir)}`);
+    expect(message).toContain(
+      'used by ./workflows/workflow-broken.workflow.json, ./workflows/workflow-broken-too.workflow.json',
+    );
+    expect(message).toContain('EINVALIDTAGNAME');
+    expect(message).not.toContain(dependencyEnvHash(good, workspaceDir));
+
+    expect(
+      await realpathOfInstalled(envDirOf(targetDir, good, workspaceDir), 'good-plugin'),
+    ).toBe(await fs.realpath(pluginDir));
+  }, 120_000);
+
+  it('runs every install through `withEnvLock`, bounded by `concurrency`', async () => {
+    const workspaceDir = await mkdir(uniqueDir('with-lock-workspace'));
+    const targetDir = await mkdir(uniqueDir('with-lock-target'));
+    const pluginADir = await mkdir(uniqueDir('with-lock-plugin-a'));
+    await writeFakePlugin(pluginADir, 'lock-plugin-a');
+    const pluginBDir = await mkdir(uniqueDir('with-lock-plugin-b'));
+    await writeFakePlugin(pluginBDir, 'lock-plugin-b');
+
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-a': [{ plugin: 'lock-plugin-a', specifier: `file:${pluginADir}` }],
+      'workflow-b': [{ plugin: 'lock-plugin-b', specifier: `file:${pluginBDir}` }],
+    });
+
+    const lockedEnvDirs: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const result = await setupWorkspace(workspacePath, targetDir, {
+      concurrency: 1,
+      withEnvLock: async <T>(envDir: string, fn: () => Promise<T>): Promise<T> => {
+        lockedEnvDirs.push(envDir);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          return await fn();
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    expect(lockedEnvDirs).toEqual(result._unsafeUnwrap().envs.map((env) => env.envDir));
+    expect(maxInFlight).toBe(1);
   }, 60_000);
 });
 
-describe('setupNpmPackage — workspace .npmrc propagation', () => {
-  it('copies the workspace `.npmrc` into the target folder, overwriting a stale copy', async () => {
+describe('setupWorkspace — pruning unreferenced envs', () => {
+  const STALE = 'aaaaaaaaaaaaaaaa';
+  const LOCKED = 'bbbbbbbbbbbbbbbb';
+
+  async function workspaceWithStaleEnvs(label: string) {
+    const workspaceDir = await mkdir(uniqueDir(`${label}-workspace`));
+    const targetDir = await mkdir(uniqueDir(`${label}-target`));
+    const pluginDir = await mkdir(uniqueDir(`${label}-plugin`));
+    await writeFakePlugin(pluginDir, 'prune-plugin');
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-a': [{ plugin: 'prune-plugin', specifier: `file:${pluginDir}` }],
+    });
+
+    const envsDir = path.join(targetDir, 'envs');
+    await mkdir(path.join(envsDir, STALE, 'node_modules'));
+    await mkdir(path.join(envsDir, LOCKED));
+    await fs.writeFile(path.join(envsDir, LOCKED, DEPENDENCY_ENV_SETUP_LOCK_FILENAME), '{}');
+    await mkdir(path.join(envsDir, 'not-an-env'));
+    await fs.writeFile(path.join(envsDir, 'cccccccccccccccc'), 'a file, not an env');
+
+    return { workspacePath, targetDir, envsDir };
+  }
+
+  it('removes unreferenced hash dirs, skipping locked ones and leaving other entries alone', async () => {
+    const { workspacePath, targetDir, envsDir } = await workspaceWithStaleEnvs('prune');
+
+    const result = await setupWorkspace(workspacePath, targetDir);
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const { envs, prunedEnvs } = result._unsafeUnwrap();
+
+    expect(prunedEnvs).toEqual([path.join(envsDir, STALE)]);
+    expect((await fs.readdir(envsDir)).sort()).toEqual(
+      [envs[0]!.hash, LOCKED, 'cccccccccccccccc', 'not-an-env'].sort(),
+    );
+  }, 60_000);
+
+  it('keeps every env with `pruneStaleEnvs: false`', async () => {
+    const { workspacePath, targetDir, envsDir } = await workspaceWithStaleEnvs('no-prune');
+
+    const result = await setupWorkspace(workspacePath, targetDir, { pruneStaleEnvs: false });
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    expect(result._unsafeUnwrap().prunedEnvs).toEqual([]);
+    expect(await exists(path.join(envsDir, STALE))).toBe(true);
+  }, 60_000);
+});
+
+describe('setupWorkspace — transitive dependency isolation', () => {
+  it('installs plugins needing conflicting versions of one dependency cleanly into separate envs', async () => {
+    const workspaceDir = await mkdir(uniqueDir('peer-workspace'));
+    const targetDir = await mkdir(uniqueDir('peer-target'));
+
+    const depV1 = await packFakePackage('dep-v1', 'shared-dep', '1.0.0');
+    const depV2 = await packFakePackage('dep-v2', 'shared-dep', '2.0.0');
+    const pluginOld = await packFakePackage('plugin-old', 'plugin-old', '1.0.0', {
+      dependencies: { 'shared-dep': `file:${depV1}` },
+    });
+    const pluginNew = await packFakePackage('plugin-new', 'plugin-new', '1.0.0', {
+      dependencies: { 'shared-dep': `file:${depV2}` },
+    });
+
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-old': [{ plugin: 'plugin-old', specifier: pluginOld }],
+      'workflow-new': [{ plugin: 'plugin-new', specifier: pluginNew }],
+    });
+
+    const result = await setupWorkspace(workspacePath, targetDir, { pruneStaleEnvs: false });
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const [oldEnv, newEnv] = result._unsafeUnwrap().envs;
+
+    expect(await installedVersion(oldEnv!.envDir, 'plugin-old')).toBe('1.0.0');
+    expect(await installedVersion(oldEnv!.envDir, 'shared-dep')).toBe('1.0.0');
+    expect(await installedVersion(newEnv!.envDir, 'plugin-new')).toBe('1.0.0');
+    expect(await installedVersion(newEnv!.envDir, 'shared-dep')).toBe('2.0.0');
+  }, 120_000);
+});
+
+describe('setupDependencyEnv — workspace .npmrc propagation', () => {
+  const dependency: PluginDependency = { plugin: 'npmrc-plugin', specifier: '^1.0.0' };
+
+  it('copies the workspace `.npmrc` into the env, overwriting a stale copy', async () => {
     const workspaceDir = await mkdir(uniqueDir('npmrc-workspace'));
     const targetDir = await mkdir(uniqueDir('npmrc-target'));
 
-    // The workspace's file is authoritative and must arrive byte-for-byte —
-    // comment line included — over whatever an earlier setup left behind.
     const npmrc =
       '# scaffolded by --registry; scoped, so third-party packages still come from npmjs\n' +
-      '@rawbox:registry=http://localhost:4873\n';
+      '@rawbox:registry=http://127.0.0.1:9\n' +
+      'registry=http://127.0.0.1:9\n' +
+      'fetch-retries=0\n';
     await fs.writeFile(path.join(workspaceDir, '.npmrc'), npmrc);
-    await fs.writeFile(
-      path.join(targetDir, '.npmrc'),
-      '@rawbox:registry=http://stale.invalid\n',
-    );
+    const envDir = envDirOf(targetDir, dependency, workspaceDir);
+    await mkdir(envDir);
+    await fs.writeFile(path.join(envDir, '.npmrc'), '@rawbox:registry=http://stale.invalid\n');
 
-    const result = await setupNpmPackage(targetDir, {}, workspaceDir);
-    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    await setupDependencyEnv(targetDir, dependency, workspaceDir);
 
-    expect(await fs.readFile(path.join(targetDir, '.npmrc'), 'utf-8')).toBe(npmrc);
-  });
+    expect(await fs.readFile(path.join(envDir, '.npmrc'), 'utf-8')).toBe(npmrc);
+    expect(await exists(path.join(targetDir, '.npmrc'))).toBe(false);
+  }, 120_000);
 
-  it('writes no target `.npmrc` when the workspace has none', async () => {
+  it('writes no env `.npmrc` when the workspace has none', async () => {
     const workspaceDir = await mkdir(uniqueDir('no-npmrc-workspace'));
     const targetDir = await mkdir(uniqueDir('no-npmrc-target'));
+    const pluginDir = await mkdir(uniqueDir('no-npmrc-plugin'));
+    await writeFakePlugin(pluginDir, 'no-npmrc-plugin');
 
-    const result = await setupNpmPackage(targetDir, {}, workspaceDir);
+    const result = await setupDependencyEnv(
+      targetDir,
+      { plugin: 'no-npmrc-plugin', specifier: `file:${pluginDir}` },
+      workspaceDir,
+    );
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
-
-    const npmrcExists = await fs
-      .access(path.join(targetDir, '.npmrc'))
-      .then(() => true)
-      .catch(() => false);
-    expect(npmrcExists).toBe(false);
+    expect(await exists(path.join(result._unsafeUnwrap(), '.npmrc'))).toBe(false);
   });
 
   it('fails the install when the copied `.npmrc` routes @rawbox to a dead port — proof the setting reached npm', async () => {
     const workspaceDir = await mkdir(uniqueDir('dead-port-workspace'));
     const targetDir = await mkdir(uniqueDir('dead-port-target'));
 
-    // Port 9 (discard) on loopback: nothing listens there, so npm gets an
-    // immediate connection refusal with no network dependency. The retry caps
-    // are test-fixture-only settings that keep the failure fast; a scaffolded
-    // `.npmrc` carries none of them. The plugin name is chosen so it cannot
-    // resolve from anywhere else either — if the `.npmrc` copy were forgotten,
-    // this install would fail with an npmjs 404 instead, and the dead-port
-    // assertion below would catch the difference.
     await fs.writeFile(
       path.join(workspaceDir, '.npmrc'),
       '@rawbox:registry=http://127.0.0.1:9\n' +
@@ -595,46 +671,37 @@ describe('setupNpmPackage — workspace .npmrc propagation', () => {
         'fetch-retry-maxtimeout=1\n',
     );
 
-    const result = await setupNpmPackage(
-      targetDir,
-      { '@rawbox/rawbox-plugin-nonexistent-zz9': '^1.0.0' },
-      workspaceDir,
-    );
+    const failing: PluginDependency = {
+      plugin: '@rawbox/rawbox-plugin-nonexistent-zz9',
+      specifier: '^1.0.0',
+    };
+    const result = await setupDependencyEnv(targetDir, failing, workspaceDir);
 
     expect(result.isErr()).toBe(true);
-    const pkg = JSON.parse(await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'));
-    expect(pkg.dependencies).toEqual({ '@rawbox/rawbox-plugin-nonexistent-zz9': '^1.0.0' });
+    const envDir = envDirOf(targetDir, failing, workspaceDir);
+    const pkg = JSON.parse(await fs.readFile(path.join(envDir, 'package.json'), 'utf-8'));
+    expect(pkg.dependencies).toEqual({ [failing.plugin]: failing.specifier });
     const message = result.isErr() ? result.error : '';
 
-    // Not just "the install failed" — the failure must name the dead
-    // registry, proving npm actually consulted the propagated `.npmrc`.
     expect(message).toContain('npm reported:');
     expect(message).toMatch(/127\.0\.0\.1:9|ECONNREFUSED/);
   }, 120_000);
 });
 
-describe('setupNpmPackage — install failure diagnostics', () => {
+describe('setupDependencyEnv — install failure diagnostics', () => {
   it("surfaces npm's own error instead of a bare 'Command failed'", async () => {
     const targetDir = await mkdir(uniqueDir('failing-target'));
     const workspaceDir = await mkdir(uniqueDir('failing-workspace'));
 
-    // An invalid specifier: npm rejects it locally with EINVALIDTAGNAME, no
-    // network involved, which keeps this test honest about *why* the install
-    // failed rather than merely that it did. (A `file:` pointing at a missing
-    // directory is not usable here — npm creates a dangling link and exits 0.)
-    const result = await setupNpmPackage(
+    const result = await setupDependencyEnv(
       targetDir,
-      { 'missing-plugin': '@@invalid spec@@' },
+      { plugin: 'missing-plugin', specifier: '@@invalid spec@@' },
       workspaceDir,
     );
 
     expect(result.isErr()).toBe(true);
     const message = result.isErr() ? result.error : '';
 
-    // The regression this guards: the install ran with stdio 'ignore', so the
-    // only thing a caller ever saw was "Command failed: npm install" — naming no
-    // cause, no package, and no next step. npm's stderr is the sole explanation
-    // of an install failure, so it must reach the caller.
     expect(message).toContain('npm reported:');
     expect(message).toContain('EINVALIDTAGNAME');
     expect(message).toContain(targetDir);
@@ -644,18 +711,8 @@ describe('setupNpmPackage — install failure diagnostics', () => {
   }, 120_000);
 });
 
-// ---------------------------------------------------------------------------
-// Document validation on the setup path
-// pins FORMAT.md, "Validation"
-//
-// `workspace setup` reads both documents, so it is one of the doors an
-// unrecognised field has to be reported at. It used to run the bare `Workflow`
-// schema, which made it the one path that could still answer a mistyped
-// strategy with a union branch dump.
-// ---------------------------------------------------------------------------
-
 describe('loadAndValidateWorkspace / loadAndValidateWorkflows', () => {
-  async function writeWorkspace(document: unknown): Promise<string> {
+  async function writeWorkspaceDoc(document: unknown): Promise<string> {
     const workspaceDir = await mkdir(uniqueDir('strict-workspace'));
     const workspacePath = path.join(workspaceDir, 'workspace.json');
     await fs.writeFile(workspacePath, JSON.stringify(document, null, 2));
@@ -663,7 +720,7 @@ describe('loadAndValidateWorkspace / loadAndValidateWorkflows', () => {
   }
 
   it('rejects an unknown field on the workspace document, naming it', async () => {
-    const workspacePath = await writeWorkspace({
+    const workspacePath = await writeWorkspaceDoc({
       kind: 'Workspace',
       name: 'strict',
       workflowPathList: [],
@@ -679,7 +736,7 @@ describe('loadAndValidateWorkspace / loadAndValidateWorkflows', () => {
   });
 
   it('accepts the same document without it', async () => {
-    const workspacePath = await writeWorkspace({
+    const workspacePath = await writeWorkspaceDoc({
       kind: 'Workspace',
       name: 'strict',
       workflowPathList: [],
@@ -697,7 +754,6 @@ describe('loadAndValidateWorkspace / loadAndValidateWorkflows', () => {
         kind: 'Workflow',
         formatVersion: '1.0',
         name: 'strict',
-        plugins: {},
         storage: {
           defaultStrategy: { name: 'lmdb-kv', valueSizeMax: 1900, queueSizeMax: 4 },
         },
@@ -730,16 +786,6 @@ describe('loadAndValidateWorkspace / loadAndValidateWorkflows', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// The target-folder fallback is named, never silent
-//
-// A document that cannot be loaded resolves to the workspace directory, which
-// is the right answer for a path lookup that must not fail — but a workspace
-// declaring `targetFolder:` with one schema error would then resolve plugins
-// and state from a place its author never wrote. `fallbackReason` is what
-// lets a caller say so.
-// ---------------------------------------------------------------------------
-
 describe('resolveWorkspaceTargetFolder', () => {
   it('applies a declared targetFolder with no fallback reason', async () => {
     const dir = await mkdir(uniqueDir('target-declared'));
@@ -758,7 +804,6 @@ describe('resolveWorkspaceTargetFolder', () => {
   it('falls back to the workspace directory and says why when the document cannot be loaded', async () => {
     const dir = await mkdir(uniqueDir('target-fallback'));
     const workspacePath = path.join(dir, 'workspace.yaml');
-    // Malformed YAML: the tab is the mistake an author actually makes.
     await fs.writeFile(workspacePath, 'kind: Workspace\n\tname: broken\ntargetFolder: custom-target\n');
 
     const resolved = await resolveWorkspaceTargetFolder(workspacePath);
@@ -767,4 +812,257 @@ describe('resolveWorkspaceTargetFolder', () => {
     expect(resolved.fallbackReason).toBeDefined();
     expect(resolved.fallbackReason).toContain(workspacePath);
   });
+});
+
+describe('local workspace plugin auto-install', () => {
+  it('installs missing node_modules and copies .npmrc for plugins under `<workspaceDir>/plugins/`', async () => {
+    const workspaceDir = await mkdir(uniqueDir('local-plugin-ws'));
+    const targetDir = await mkdir(uniqueDir('local-plugin-target'));
+
+    const depTarball = await packFakePackage('local-plugin-dep', 'fake-local-dep', '1.2.3');
+    const pluginDir = path.join(workspaceDir, 'plugins', 'rawbox-plugin-local');
+    await writeFakePlugin(pluginDir, 'rawbox-plugin-local', '1.0.0', {
+      dependencies: {
+        'fake-local-dep': depTarball,
+      },
+    });
+    const npmrcContent = '# custom registry\n@rawbox:registry=http://localhost:4873\n';
+    await fs.writeFile(path.join(workspaceDir, '.npmrc'), npmrcContent, 'utf-8');
+
+    const result = await setupDependencyEnv(
+      targetDir,
+      { plugin: 'rawbox-plugin-local', specifier: 'file:./plugins/rawbox-plugin-local' },
+      workspaceDir,
+    );
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+
+    expect(await installedVersion(pluginDir, 'fake-local-dep')).toBe('1.2.3');
+    expect(await fs.readFile(path.join(pluginDir, '.npmrc'), 'utf-8')).toBe(npmrcContent);
+    expect(await realpathOfInstalled(result._unsafeUnwrap(), 'rawbox-plugin-local')).toBe(
+      await fs.realpath(pluginDir),
+    );
+  }, 60_000);
+
+  it('does not auto-install a `file:` plugin outside `<workspaceDir>/plugins/`', async () => {
+    const workspaceDir = await mkdir(uniqueDir('external-plugin-ws'));
+    const targetDir = await mkdir(uniqueDir('external-plugin-target'));
+    const externalPluginDir = await mkdir(uniqueDir('external-plugin-dir'));
+    const depTarball = await packFakePackage('external-plugin-dep', 'fake-ext-dep', '1.0.0');
+    await writeFakePlugin(externalPluginDir, 'external-plugin', '1.0.0', {
+      dependencies: {
+        'fake-ext-dep': depTarball,
+      },
+    });
+
+    const result = await setupDependencyEnv(
+      targetDir,
+      {
+        plugin: 'external-plugin',
+        specifier: `file:${path.relative(workspaceDir, externalPluginDir)}`,
+      },
+      workspaceDir,
+    );
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    expect(await exists(path.join(externalPluginDir, 'node_modules'))).toBe(false);
+  }, 60_000);
+
+  async function writePluginsWorkspaceManifest(pluginsDir: string): Promise<void> {
+    await fs.mkdir(pluginsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(pluginsDir, 'package.json'),
+      JSON.stringify(
+        {
+          name: 'rawbox-workspace-plugins',
+          version: '1.0.0',
+          private: true,
+          workspaces: ['rawbox-plugin-*', '@*/rawbox-plugin-*'],
+        },
+        null,
+        2,
+      ),
+    );
+  }
+
+  it('installs hoisted deps concurrently for unscoped and scoped plugins under `plugins/package.json`', async () => {
+    const workspaceDir = await mkdir(uniqueDir('npm-ws-plugins'));
+    const targetDir = await mkdir(uniqueDir('npm-ws-target'));
+    const pluginsDir = path.join(workspaceDir, 'plugins');
+    await writePluginsWorkspaceManifest(pluginsDir);
+
+    const depATarball = await packFakePackage('npm-ws-dep-a', 'fake-hoisted-dep-a', '1.0.0');
+    const depBTarball = await packFakePackage('npm-ws-dep-b', 'fake-hoisted-dep-b', '2.0.0');
+
+    const pluginADir = path.join(pluginsDir, 'rawbox-plugin-a');
+    await writeFakePlugin(pluginADir, 'rawbox-plugin-a', '1.0.0', {
+      dependencies: { 'fake-hoisted-dep-a': depATarball },
+    });
+
+    const pluginBDir = path.join(pluginsDir, '@acme', 'rawbox-plugin-b');
+    await writeFakePlugin(pluginBDir, '@acme/rawbox-plugin-b', '1.0.0', {
+      dependencies: { 'fake-hoisted-dep-b': depBTarball },
+    });
+
+    const npmrcContent = '# custom registry\n@rawbox:registry=http://localhost:4873\n';
+    await fs.writeFile(path.join(workspaceDir, '.npmrc'), npmrcContent, 'utf-8');
+
+    const depA: PluginDependency = {
+      plugin: 'rawbox-plugin-a',
+      specifier: 'file:./plugins/rawbox-plugin-a',
+    };
+    const depB: PluginDependency = {
+      plugin: '@acme/rawbox-plugin-b',
+      specifier: 'file:./plugins/@acme/rawbox-plugin-b',
+    };
+    const workspacePath = await writeWorkspace(workspaceDir, {
+      'workflow-a': [depA],
+      'workflow-b': [depB],
+    });
+
+    const result = await setupWorkspace(workspacePath, targetDir, { concurrency: 2 });
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+
+    expect(await installedVersion(pluginsDir, 'fake-hoisted-dep-a')).toBe('1.0.0');
+    expect(await installedVersion(pluginsDir, 'fake-hoisted-dep-b')).toBe('2.0.0');
+    expect(await fs.realpath(path.join(pluginsDir, 'node_modules', 'rawbox-plugin-a'))).toBe(
+      await fs.realpath(pluginADir),
+    );
+    expect(await fs.realpath(path.join(pluginsDir, 'node_modules', '@acme', 'rawbox-plugin-b'))).toBe(
+      await fs.realpath(pluginBDir),
+    );
+
+    expect(await fs.readFile(path.join(pluginsDir, '.npmrc'), 'utf-8')).toBe(npmrcContent);
+    expect(await exists(path.join(pluginADir, '.npmrc'))).toBe(false);
+    expect(await exists(path.join(pluginBDir, '.npmrc'))).toBe(false);
+
+    expect(await realpathOfInstalled(envDirOf(targetDir, depA, workspaceDir), 'rawbox-plugin-a')).toBe(
+      await fs.realpath(pluginADir),
+    );
+    expect(
+      await fs.realpath(
+        path.join(envDirOf(targetDir, depB, workspaceDir), 'node_modules', '@acme', 'rawbox-plugin-b'),
+      ),
+    ).toBe(await fs.realpath(pluginBDir));
+  }, 60_000);
+
+  it('installs a newly added workspace plugin even when `plugins/node_modules/` already exists', async () => {
+    const workspaceDir = await mkdir(uniqueDir('npm-ws-inc'));
+    const targetDir = await mkdir(uniqueDir('npm-ws-inc-target'));
+    const pluginsDir = path.join(workspaceDir, 'plugins');
+    await writePluginsWorkspaceManifest(pluginsDir);
+
+    const depATarball = await packFakePackage('npm-ws-inc-dep-a', 'fake-inc-dep-a', '1.0.0');
+    const pluginADir = path.join(pluginsDir, 'rawbox-plugin-first');
+    await writeFakePlugin(pluginADir, 'rawbox-plugin-first', '1.0.0', {
+      dependencies: { 'fake-inc-dep-a': depATarball },
+    });
+
+    const firstResult = await setupDependencyEnv(
+      targetDir,
+      { plugin: 'rawbox-plugin-first', specifier: 'file:./plugins/rawbox-plugin-first' },
+      workspaceDir,
+    );
+    expect(firstResult.isOk(), firstResult.isErr() ? firstResult.error : '').toBe(true);
+    expect(await installedVersion(pluginsDir, 'fake-inc-dep-a')).toBe('1.0.0');
+
+    const depBTarball = await packFakePackage('npm-ws-inc-dep-b', 'fake-inc-dep-b', '2.1.0');
+    const pluginBDir = path.join(pluginsDir, 'rawbox-plugin-second');
+    await writeFakePlugin(pluginBDir, 'rawbox-plugin-second', '1.0.0', {
+      dependencies: { 'fake-inc-dep-b': depBTarball },
+    });
+
+    const secondResult = await setupDependencyEnv(
+      targetDir,
+      { plugin: 'rawbox-plugin-second', specifier: 'file:./plugins/rawbox-plugin-second' },
+      workspaceDir,
+    );
+    expect(secondResult.isOk(), secondResult.isErr() ? secondResult.error : '').toBe(true);
+    expect(await installedVersion(pluginsDir, 'fake-inc-dep-b')).toBe('2.1.0');
+    expect(await fs.realpath(path.join(pluginsDir, 'node_modules', 'rawbox-plugin-second'))).toBe(
+      await fs.realpath(pluginBDir),
+    );
+  }, 60_000);
+
+  it('skips re-locking when plugin link exists and refreshes `plugins/.npmrc` from `<workspaceDir>/.npmrc`', async () => {
+    const workspaceDir = await mkdir(uniqueDir('npm-ws-idem'));
+    const targetDir = await mkdir(uniqueDir('npm-ws-idem-target'));
+    const pluginsDir = path.join(workspaceDir, 'plugins');
+    await writePluginsWorkspaceManifest(pluginsDir);
+
+    const depTarball = await packFakePackage('npm-ws-idem-dep', 'fake-idem-dep', '1.0.0');
+    const pluginDir = path.join(pluginsDir, 'rawbox-plugin-idem');
+    await writeFakePlugin(pluginDir, 'rawbox-plugin-idem', '1.0.0', {
+      dependencies: { 'fake-idem-dep': depTarball },
+    });
+
+    await fs.writeFile(path.join(workspaceDir, '.npmrc'), '@rawbox:registry=http://localhost:4873\n');
+
+    let lockCalls = 0;
+    const first = await setupDependencyEnv(
+      targetDir,
+      { plugin: 'rawbox-plugin-idem', specifier: 'file:./plugins/rawbox-plugin-idem' },
+      workspaceDir,
+      {
+        withPluginsLock: async (_dir, fn) => {
+          lockCalls += 1;
+          return fn();
+        },
+      },
+    );
+    expect(first.isOk(), first.isErr() ? first.error : '').toBe(true);
+    expect(lockCalls).toBe(1);
+
+    const updatedNpmrc = '# updated\n@rawbox:registry=https://registry.example.com\n';
+    await fs.writeFile(path.join(workspaceDir, '.npmrc'), updatedNpmrc, 'utf-8');
+
+    const second = await setupDependencyEnv(
+      targetDir,
+      { plugin: 'rawbox-plugin-idem', specifier: 'file:./plugins/rawbox-plugin-idem' },
+      workspaceDir,
+      {
+        withPluginsLock: async (_dir, fn) => {
+          lockCalls += 1;
+          return fn();
+        },
+      },
+    );
+    expect(second.isOk(), second.isErr() ? second.error : '').toBe(true);
+    expect(lockCalls).toBe(1);
+    expect(await fs.readFile(path.join(pluginsDir, '.npmrc'), 'utf-8')).toBe(updatedNpmrc);
+  }, 60_000);
+
+  it('passes `<targetFolder>/.plugins-setup` to `withPluginsLock` while keeping `withEnvLock` per-env', async () => {
+    const workspaceDir = await mkdir(uniqueDir('npm-ws-locks'));
+    const targetDir = await mkdir(uniqueDir('npm-ws-locks-target'));
+    const pluginsDir = path.join(workspaceDir, 'plugins');
+    await writePluginsWorkspaceManifest(pluginsDir);
+
+    const depTarball = await packFakePackage('npm-ws-locks-dep', 'fake-locks-dep', '1.0.0');
+    const pluginDir = path.join(pluginsDir, 'rawbox-plugin-locked');
+    await writeFakePlugin(pluginDir, 'rawbox-plugin-locked', '1.0.0', {
+      dependencies: { 'fake-locks-dep': depTarball },
+    });
+
+    const dep: PluginDependency = {
+      plugin: 'rawbox-plugin-locked',
+      specifier: 'file:./plugins/rawbox-plugin-locked',
+    };
+    const workspacePath = await writeWorkspace(workspaceDir, { 'workflow-a': [dep] });
+
+    const envLockDirs: string[] = [];
+    const pluginsLockDirs: string[] = [];
+    const result = await setupWorkspace(workspacePath, targetDir, {
+      withEnvLock: async (envDir, fn) => {
+        envLockDirs.push(envDir);
+        return fn();
+      },
+      withPluginsLock: async (lockDir, fn) => {
+        pluginsLockDirs.push(lockDir);
+        return fn();
+      },
+    });
+
+    expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    expect(envLockDirs).toEqual(result._unsafeUnwrap().envs.map((e) => e.envDir));
+    expect(pluginsLockDirs).toEqual([path.join(path.resolve(targetDir), PLUGINS_SETUP_LOCK_DIRNAME)]);
+  }, 60_000);
 });

@@ -93,6 +93,7 @@ async function runScenario(name: string, workflowBody: string): Promise<Scenario
 const haltStep = [
   '  - label: halt-step',
   `    plugin: "${DEFAULT_PLUGIN}"`,
+  '    specifier: "*"',
   '    operation: control-flow/halt',
   '    inputs:',
   '      reason: halt_reason',
@@ -120,9 +121,6 @@ describe('the run-event stream — a successful two-step run', () => {
         'formatVersion: "1.0"',
         'name: events-ok-workflow',
         '',
-        'plugins:',
-        `  "${DEFAULT_PLUGIN}": "*"`,
-        '',
         'storage:',
         '  defaultStrategy:',
         '    name: lmdb-kv',
@@ -136,6 +134,7 @@ describe('the run-event stream — a successful two-step run', () => {
         'steps:',
         '  - label: sleep-step',
         `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "*"',
         '    operation: time/sleep',
         '    inputs:',
         '      ms: sleep_ms',
@@ -288,9 +287,6 @@ describe('the run-event stream — a failing step', () => {
         'formatVersion: "1.0"',
         'name: events-error-workflow',
         '',
-        'plugins:',
-        `  "${DEFAULT_PLUGIN}": "*"`,
-        '',
         'storage:',
         '  defaultStrategy:',
         '    name: lmdb-kv',
@@ -304,6 +300,7 @@ describe('the run-event stream — a failing step', () => {
         'steps:',
         '  - label: assert-step',
         `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "*"',
         '    operation: value-ops/assert',
         '    inputs:',
         '      condition: never',
@@ -315,6 +312,7 @@ describe('the run-event stream — a failing step', () => {
         '',
         '  - label: echo-step',
         `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "*"',
         '    operation: value-ops/echo',
         '    inputs:',
         '      value: assert_passed',
@@ -430,9 +428,6 @@ describe('the run-event stream — loop iterations', () => {
         'formatVersion: "1.0"',
         'name: events-loop-workflow',
         '',
-        'plugins:',
-        `  "${DEFAULT_PLUGIN}": "*"`,
-        '',
         'storage:',
         '  defaultStrategy:',
         '    name: lmdb-kv',
@@ -452,6 +447,7 @@ describe('the run-event stream — loop iterations', () => {
         'steps:',
         '  - label: inc-step',
         `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "*"',
         '    operation: value-ops/increment',
         '    inputs:',
         '      value: counter',
@@ -460,6 +456,7 @@ describe('the run-event stream — loop iterations', () => {
         '',
         '  - label: gate-step',
         `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "*"',
         '    operation: control-flow/loop-gate',
         '    inputs:',
         '      counter: counter',
@@ -510,9 +507,6 @@ describe('the run-event stream — workflow-authored log lines', () => {
         'formatVersion: "1.0"',
         'name: events-log-workflow',
         '',
-        'plugins:',
-        `  "${DEFAULT_PLUGIN}": "*"`,
-        '',
         'storage:',
         '  defaultStrategy:',
         '    name: lmdb-kv',
@@ -531,6 +525,7 @@ describe('the run-event stream — workflow-authored log lines', () => {
         'steps:',
         '  - label: log-step',
         `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "*"',
         '    operation: observability/log',
         '    inputs:',
         '      level: log_level',
@@ -580,21 +575,15 @@ describe('the run-event stream — workflow-authored log lines', () => {
     expect(kinds.indexOf('log')).toBeGreaterThan(kinds.indexOf('step.start'));
     expect(kinds.indexOf('log')).toBeLessThan(kinds.indexOf('step.end'));
   }, 60_000);
-
-  it('leaves no channel installed once the run is over', async () => {
-    // The channel is ambient, so a run that failed to uninstall it would make
-    // the *next* process-wide `observability/log` call write into a dead sink.
-    const { getRunEventChannel } = await import('@rawbox/plugin/core');
-    expect(getRunEventChannel()).toBeUndefined();
-  });
 });
 
 // ---------------------------------------------------------------------------
 // `step.progress` — opt-in mid-step progress (OBSERVABILITY.md,
 // "Event kinds"). Driven directly against `RunEventProducer`, the same technique
-// `heartbeat.test.ts` uses: an operation reaching `emitRunEvent` is exactly
-// what's being exercised here, and a hand-built snapshot is what puts a step
-// "in flight" without needing a real built-in operation that calls it.
+// `heartbeat.test.ts` uses: acquiring a handle via `createStepHandlerContext()`
+// exercises the exact `HandlerContext` seam `runActor` passes to handlers, and
+// a hand-built snapshot is what puts a step "in flight" without needing a real
+// built-in operation that calls it.
 // ---------------------------------------------------------------------------
 
 /** A snapshot where the machine has just entered `running.running` for `index`. */
@@ -614,20 +603,18 @@ function doneSnapshot(index: number): RunSnapshotView {
 }
 
 describe('the run-event stream — step.progress (opt-in mid-step progress)', () => {
-  it('lands between step.start and step.end, correlated to the step in flight', async () => {
-    const { emitRunEvent } = await import('@rawbox/plugin');
-
+  it('lands between step.start and step.end, correlated to the step in flight', () => {
     const sink = new MemoryRunEventSink();
     const producer = new RunEventProducer({ runId: 'run-progress-1', sinkList: [sink] });
     producer.setStepDescriptorList([
       { index: 0, label: 'long-step', plugin: DEFAULT_PLUGIN, operation: 'time/sleep', registry_hash: 'hash-abc' },
     ]);
     producer.start('ws-progress', 'wf-progress');
-    producer.installLogChannel();
 
+    producer.observe(runningSnapshot(0));
+    const handle = producer.createStepHandlerContext();
     try {
-      producer.observe(runningSnapshot(0));
-      const routed = emitRunEvent({
+      const routed = handle.context.emitRunEvent({
         event: 'step.progress',
         message: 'halfway there',
         data: { processed: 5, total: 10 },
@@ -636,7 +623,7 @@ describe('the run-event stream — step.progress (opt-in mid-step progress)', ()
       producer.observe(doneSnapshot(0));
       producer.end('ok');
     } finally {
-      producer.uninstallLogChannel();
+      handle.revoke();
     }
 
     expect(sink.eventList.map((event) => event.event)).toEqual([
@@ -660,21 +647,19 @@ describe('the run-event stream — step.progress (opt-in mid-step progress)', ()
     expect(progress).not.toHaveProperty('severity');
   });
 
-  it('accepts data with no message, since progress may have nothing to say in words', async () => {
-    const { emitRunEvent } = await import('@rawbox/plugin');
-
+  it('accepts data with no message, since progress may have nothing to say in words', () => {
     const sink = new MemoryRunEventSink();
     const producer = new RunEventProducer({ runId: 'run-progress-2', sinkList: [sink] });
     producer.start('ws-progress', 'wf-progress');
-    producer.installLogChannel();
 
+    producer.observe(runningSnapshot(0));
+    const handle = producer.createStepHandlerContext();
     try {
-      producer.observe(runningSnapshot(0));
-      emitRunEvent({ event: 'step.progress', data: { processed: 4200 } });
+      handle.context.emitRunEvent({ event: 'step.progress', data: { processed: 4200 } });
       producer.observe(doneSnapshot(0));
       producer.end('ok');
     } finally {
-      producer.uninstallLogChannel();
+      handle.revoke();
     }
 
     const progress = sink.ofKind('step.progress')[0]!;
@@ -683,24 +668,119 @@ describe('the run-event stream — step.progress (opt-in mid-step progress)', ()
     expect(RunEventValidator.Check(progress)).toBe(true);
   });
 
-  it('drops a malformed payload — a non-string message — rather than writing it', async () => {
-    const { emitRunEvent } = await import('@rawbox/plugin');
-
+  it('drops a malformed payload — a non-string message — rather than writing it', () => {
     const sink = new MemoryRunEventSink();
     const producer = new RunEventProducer({ runId: 'run-progress-3', sinkList: [sink] });
     producer.start('ws-progress', 'wf-progress');
-    producer.installLogChannel();
 
+    producer.observe(runningSnapshot(0));
+    const handle = producer.createStepHandlerContext();
     try {
-      producer.observe(runningSnapshot(0));
-      emitRunEvent({ event: 'step.progress', message: 12345 as unknown as string });
+      handle.context.emitRunEvent({ event: 'step.progress', message: 12345 as unknown as string });
       producer.observe(doneSnapshot(0));
       producer.end('ok');
     } finally {
-      producer.uninstallLogChannel();
+      handle.revoke();
     }
 
     expect(sink.ofKind('step.progress')).toHaveLength(0);
+  });
+});
+
+describe('the run-event stream — step-scoped HandlerContext revocation & isolation', () => {
+  it('returns false and writes nothing once revoked, after step change, or after interrupt', () => {
+    const sink = new MemoryRunEventSink();
+    const producer = new RunEventProducer({ runId: 'run-revoke-1', sinkList: [sink] });
+    producer.setStepDescriptorList([
+      { index: 0, label: 'step-zero', plugin: DEFAULT_PLUGIN, operation: 'time/sleep', registry_hash: 'h0' },
+      { index: 1, label: 'step-one', plugin: DEFAULT_PLUGIN, operation: 'time/sleep', registry_hash: 'h1' },
+    ]);
+    producer.start('ws-revoke', 'wf-revoke');
+
+    // 1. Explicit revoke()
+    producer.observe(runningSnapshot(0));
+    const step0 = producer.createStepHandlerContext();
+    step0.revoke();
+    expect(
+      step0.context.emitRunEvent({ event: 'log', level: 'info', message: 'after revoke' }),
+    ).toBe(false);
+    producer.observe(doneSnapshot(0));
+
+    // 2. Un-revoked handle from step 0 cannot write once step 1 starts (even without revoke())
+    producer.observe(runningSnapshot(0));
+    const orphanStep0 = producer.createStepHandlerContext();
+    producer.observe(doneSnapshot(0));
+    producer.observe(runningSnapshot(1));
+    expect(
+      orphanStep0.context.emitRunEvent({ event: 'log', level: 'info', message: 'late from step 0' }),
+    ).toBe(false);
+
+    // 3. Interrupt abandons the in-flight step 1 -> un-revoked step 1 handle is rejected too
+    const step1 = producer.createStepHandlerContext();
+    producer.markInterrupted();
+    producer.observe({
+      value: 'stopping',
+      context: { execution: { todoStep: null, doneStep: null } },
+    } as unknown as RunSnapshotView);
+    expect(
+      step1.context.emitRunEvent({ event: 'log', level: 'info', message: 'after interrupt' }),
+    ).toBe(false);
+
+    // 4. After end()
+    producer.end('interrupted');
+    expect(
+      step1.context.emitRunEvent({ event: 'log', level: 'info', message: 'after end' }),
+    ).toBe(false);
+
+    expect(sink.ofKind('log')).toHaveLength(0);
+  });
+
+  it('isolates concurrent in-process RunEventProducer instances with zero cross-talk', () => {
+    const sinkA = new MemoryRunEventSink();
+    const sinkB = new MemoryRunEventSink();
+    const producerA = new RunEventProducer({ runId: 'run-concurrent-a', sinkList: [sinkA] });
+    const producerB = new RunEventProducer({ runId: 'run-concurrent-b', sinkList: [sinkB] });
+
+    producerA.setStepDescriptorList([
+      { index: 0, label: 'step-a', plugin: DEFAULT_PLUGIN, operation: 'observability/log', registry_hash: 'ha' },
+    ]);
+    producerB.setStepDescriptorList([
+      { index: 0, label: 'step-b', plugin: DEFAULT_PLUGIN, operation: 'observability/log', registry_hash: 'hb' },
+    ]);
+
+    producerA.start('ws-a', 'wf-a');
+    producerB.start('ws-b', 'wf-b');
+
+    producerA.observe(runningSnapshot(0));
+    producerB.observe(runningSnapshot(0));
+
+    const handleA = producerA.createStepHandlerContext();
+    const handleB = producerB.createStepHandlerContext();
+
+    expect(
+      handleA.context.emitRunEvent({ event: 'log', level: 'info', message: 'from A' }),
+    ).toBe(true);
+    expect(
+      handleB.context.emitRunEvent({ event: 'log', level: 'warn', message: 'from B' }),
+    ).toBe(true);
+    expect(
+      handleA.context.emitRunEvent({ event: 'step.progress', message: 'progress A' }),
+    ).toBe(true);
+
+    handleA.revoke();
+    handleB.revoke();
+    producerA.observe(doneSnapshot(0));
+    producerB.observe(doneSnapshot(0));
+    producerA.end('ok');
+    producerB.end('ok');
+
+    expect(sinkA.ofKind('log').map((e) => e.message)).toEqual(['from A']);
+    expect(sinkA.ofKind('step.progress').map((e) => e.message)).toEqual(['progress A']);
+    expect(sinkA.ofKind('log')[0]!.step?.label).toBe('step-a');
+
+    expect(sinkB.ofKind('log').map((e) => e.message)).toEqual(['from B']);
+    expect(sinkB.ofKind('step.progress')).toHaveLength(0);
+    expect(sinkB.ofKind('log')[0]!.step?.label).toBe('step-b');
   });
 });
 

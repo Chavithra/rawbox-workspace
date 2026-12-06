@@ -13,22 +13,24 @@ import {
   rawboxLockPath,
   readRawboxLock,
   resolvePluginLockEntries,
-  toRegistryHashByPlugin,
+  toRegistryHashByDependency,
   verifyRawboxLock,
   writeRawboxLock,
+  type PluginLockResolveTarget,
 } from '../../src/workflow/lock.js';
 import {
   RAWBOX_LOCK_FILENAME,
   RAWBOX_LOCK_VERSION,
   type RawboxLock,
 } from '../../src/workflow/lock-types.js';
+import {
+  resolveDependencyEnvDir,
+  type PluginDependency,
+} from '../../src/workflow/dependency-env.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Scratch space inside the repo, following the convention in
-// `setup-workspace.test.ts` — each run gets its own subdirectory, removed in
-// `afterAll`.
 const sandboxRoot = path.join(
   __dirname,
   'sandbox',
@@ -40,16 +42,6 @@ const CLI_ENTRY = path.resolve(__dirname, '..', '..', '..', 'rawbox-cli', 'dist'
 afterAll(async () => {
   await fs.rm(sandboxRoot, { recursive: true, force: true }).catch(() => {});
 });
-
-// ---------------------------------------------------------------------------
-// Fixtures
-//
-// A "plugin" here is a hand-written package directory: a `package.json` whose
-// `exports` map lists `./contract-registry`, plus a plain ESM module default-
-// exporting `{ contractRecord }`. Nothing more is needed — `computeHash` reads
-// only `contractRecord`, and resolution reads only `exports`. Keeping the
-// fixture build-free is what lets these tests run without an npm install.
-// ---------------------------------------------------------------------------
 
 interface FakePlugin {
   name: string;
@@ -83,12 +75,12 @@ function contractRecordFor(operation: string): Record<string, unknown> {
   };
 }
 
-/** Installs a fake plugin into `<workspaceDir>/node_modules/<name>`. */
+/** Installs a fake plugin into `<rootDir>/node_modules/<name>`. */
 async function installFakePlugin(
-  workspaceDir: string,
+  rootDir: string,
   plugin: FakePlugin,
-): Promise<void> {
-  const dir = path.join(workspaceDir, 'node_modules', ...plugin.name.split('/'));
+): Promise<string> {
+  const dir = path.join(rootDir, 'node_modules', ...plugin.name.split('/'));
   await fs.mkdir(dir, { recursive: true });
 
   await fs.writeFile(
@@ -106,18 +98,20 @@ async function installFakePlugin(
     ),
   );
 
+  const registryPath = path.join(dir, 'contract-registry.js');
   const record = contractRecordFor(plugin.operation);
   await fs.writeFile(
-    path.join(dir, 'contract-registry.js'),
+    registryPath,
     `export default ${JSON.stringify(
       {
         contractRecord: record,
-        contractRegistryPath: path.join(dir, 'contract-registry.js'),
+        contractRegistryPath: registryPath,
       },
       null,
       2,
     )};\n`,
   );
+  return registryPath;
 }
 
 /** The hash `resolvePluginLockEntries` must produce for a given fake plugin. */
@@ -128,18 +122,32 @@ function expectedHash(plugin: FakePlugin): string {
   } as any);
 }
 
-function workflowYaml(name: string, plugins: readonly FakePlugin[]): string {
-  const pluginLines = plugins
-    .map((plugin) => `  "${plugin.name}": "^1.0.0"`)
+function workflowYaml(
+  name: string,
+  plugins: ReadonlyArray<{ plugin: FakePlugin; specifier?: string }>,
+): string {
+  const stepLines = plugins
+    .map(
+      ({ plugin, specifier = '^1.0.0' }, index) =>
+        [
+          `  - label: step-${index}`,
+          `    plugin: "${plugin.name}"`,
+          `    specifier: "${specifier}"`,
+          `    operation: ${plugin.operation}`,
+          '    inputs:',
+          '      ms: sleep_ms',
+          '    outputs:',
+          '      at: sleep_done_at',
+          '    errors:',
+          '      message: sleep_error',
+        ].join('\n'),
+    )
     .join('\n');
-  const step = plugins[0];
+
   return [
     'kind: Workflow',
     'formatVersion: "1.0"',
     `name: ${name}`,
-    '',
-    'plugins:',
-    pluginLines,
     '',
     'storage:',
     '  defaultStrategy:',
@@ -150,17 +158,35 @@ function workflowYaml(name: string, plugins: readonly FakePlugin[]): string {
     '      seed: 500',
     '',
     'steps:',
-    '  - label: only-step',
-    `    plugin: "${step?.name ?? 'missing'}"`,
-    `    operation: ${step?.operation ?? 'missing'}`,
-    '    inputs:',
-    '      ms: sleep_ms',
-    '    outputs:',
-    '      at: sleep_done_at',
-    '    errors:',
-    '      message: sleep_error',
+    stepLines,
     '',
   ].join('\n');
+}
+
+function dependenciesFor(
+  plugins: readonly FakePlugin[],
+  specifier = '^1.0.0',
+): PluginDependency[] {
+  return plugins.map((plugin) => ({ plugin: plugin.name, specifier }));
+}
+
+function envDirFor(workspaceDir: string, dependency: PluginDependency): string {
+  return resolveDependencyEnvDir(
+    path.join(workspaceDir, '.rawbox'),
+    dependency,
+    workspaceDir,
+  );
+}
+
+function targetsFor(
+  workspaceDir: string,
+  dependencies: readonly PluginDependency[],
+): PluginLockResolveTarget[] {
+  return dependencies.map((dep) => ({
+    plugin: dep.plugin,
+    specifier: dep.specifier,
+    resolveFrom: envDirFor(workspaceDir, dep),
+  }));
 }
 
 interface Fixture {
@@ -168,15 +194,13 @@ interface Fixture {
   workspaceFile: string;
   workflowFile: string;
   packageNames: string[];
+  dependencies: PluginDependency[];
+  targets: PluginLockResolveTarget[];
+  envDirs: string[];
 }
 
 let fixtureCounter = 0;
 
-/**
- * Builds `<sandbox>/<label>/workspaces/<label>/` holding a `workspace.yaml`, a
- * `workflows/<label>.workflow.yaml`, and a `node_modules` containing the given
- * plugins — the layout `workspace create` scaffolds.
- */
 async function makeFixture(
   label: string,
   plugins: readonly FakePlugin[] = [SLEEP_PLUGIN],
@@ -187,7 +211,14 @@ async function makeFixture(
   await fs.mkdir(workflowsDir, { recursive: true });
 
   const workflowFile = path.join(workflowsDir, `${unique}.workflow.yaml`);
-  await fs.writeFile(workflowFile, workflowYaml(unique, plugins), 'utf-8');
+  await fs.writeFile(
+    workflowFile,
+    workflowYaml(
+      unique,
+      plugins.map((plugin) => ({ plugin })),
+    ),
+    'utf-8',
+  );
 
   const workspaceFile = path.join(workspaceDir, 'workspace.yaml');
   await fs.writeFile(
@@ -200,8 +231,13 @@ async function makeFixture(
     'utf-8',
   );
 
-  for (const plugin of plugins) {
-    await installFakePlugin(workspaceDir, plugin);
+  const dependencies = dependenciesFor(plugins);
+  const envDirs: string[] = [];
+  for (let i = 0; i < plugins.length; i++) {
+    const dep = dependencies[i]!;
+    const envDir = envDirFor(workspaceDir, dep);
+    envDirs.push(envDir);
+    await installFakePlugin(envDir, plugins[i]!);
   }
 
   return {
@@ -209,6 +245,9 @@ async function makeFixture(
     workspaceFile,
     workflowFile,
     packageNames: plugins.map((plugin) => plugin.name),
+    dependencies,
+    targets: targetsFor(workspaceDir, dependencies),
+    envDirs,
   };
 }
 
@@ -225,13 +264,10 @@ async function exists(filePath: string): Promise<boolean> {
 }
 
 describe('resolvePluginLockEntries', () => {
-  it('resolves each declared package from the workspace directory', async () => {
+  it('resolves each declared `(plugin, specifier)` from its own env', async () => {
     const fixture = await makeFixture('resolve', [SLEEP_PLUGIN, QUEUE_PLUGIN]);
 
-    const result = await resolvePluginLockEntries(
-      fixture.packageNames,
-      fixture.workspaceDir,
-    );
+    const result = await resolvePluginLockEntries(fixture.targets);
 
     const entries = result._unsafeUnwrap();
     expect(entries.map((entry) => entry.name)).toEqual(fixture.packageNames);
@@ -240,41 +276,33 @@ describe('resolvePluginLockEntries', () => {
     expect(entries[1]?.resolved).toBe(QUEUE_PLUGIN.version);
     expect(entries[1]?.registryHash).toBe(expectedHash(QUEUE_PLUGIN));
 
-    // Two plugins with different contracts must not collide.
     expect(entries[0]?.registryHash).not.toBe(entries[1]?.registryHash);
   });
 
   it('resolves against the workspace, not against @rawbox/runner', async () => {
-    // The fixture plugin exists only in the workspace's own node_modules. A
-    // bare `import('<pkg>/contract-registry')` from inside the runner would
-    // resolve against the runner's dependency tree and fail here, which is the
-    // bug `createRequire(workspaceDir)` exists to prevent.
     const fixture = await makeFixture('scoped-resolution');
 
-    const fromWorkspace = await resolvePluginLockEntries(
-      fixture.packageNames,
-      fixture.workspaceDir,
-    );
+    const fromWorkspace = await resolvePluginLockEntries(fixture.targets);
     expect(fromWorkspace.isOk()).toBe(true);
 
-    // The same package name resolved from a sibling directory with no
-    // node_modules of its own — and no ancestor providing it — must fail.
     const strangerDir = path.join(sandboxRoot, 'stranger');
     await fs.mkdir(strangerDir, { recursive: true });
-    const fromElsewhere = await resolvePluginLockEntries(
-      fixture.packageNames,
-      strangerDir,
-    );
+    const fromElsewhere = await resolvePluginLockEntries([
+      { plugin: SLEEP_PLUGIN.name, specifier: '^1.0.0', resolveFrom: strangerDir },
+    ]);
     expect(fromElsewhere.isErr()).toBe(true);
   });
 
   it('names the package and the remedy when a plugin is not installed', async () => {
     const fixture = await makeFixture('missing');
 
-    const result = await resolvePluginLockEntries(
-      ['@fixture/rawbox-plugin-absent'],
-      fixture.workspaceDir,
-    );
+    const result = await resolvePluginLockEntries([
+      {
+        plugin: '@fixture/rawbox-plugin-absent',
+        specifier: '^1.0.0',
+        resolveFrom: fixture.envDirs[0]!,
+      },
+    ]);
 
     const message = result._unsafeUnwrapErr();
     expect(message).toContain('@fixture/rawbox-plugin-absent');
@@ -286,14 +314,20 @@ describe('resolvePluginLockEntries', () => {
     const cache = new ContractRegistryCache();
 
     const entries = (
-      await resolvePluginLockEntries(fixture.packageNames, fixture.workspaceDir, cache)
+      await resolvePluginLockEntries(fixture.targets, cache)
     )._unsafeUnwrap();
 
     const hash = entries[0]?.registryHash as string;
     expect(cache.getContractRegistry(hash)).toBeDefined();
 
-    // The mapping `resolveWorkflow` takes as its third argument.
-    expect(toRegistryHashByPlugin(entries)).toEqual({ [SLEEP_PLUGIN.name]: hash });
+    expect(toRegistryHashByDependency(entries)).toEqual({
+      [SLEEP_PLUGIN.name]: {
+        '^1.0.0': {
+          registryHash: hash,
+          registryPath: entries[0]?.registryPath,
+        },
+      },
+    });
   });
 });
 
@@ -301,11 +335,10 @@ describe('rawbox.lock round-trip', () => {
   it('writes, reads back, and verifies against what is installed', async () => {
     const fixture = await makeFixture('round-trip', [SLEEP_PLUGIN, QUEUE_PLUGIN]);
 
-    // -- write ------------------------------------------------------------
     const locked = (
       await lockWorkspacePlugins({
         workspaceDir: fixture.workspaceDir,
-        packageNames: fixture.packageNames,
+        dependencies: fixture.dependencies,
       })
     )._unsafeUnwrap();
 
@@ -313,23 +346,19 @@ describe('rawbox.lock round-trip', () => {
     expect(path.basename(locked.lockPath)).toBe(RAWBOX_LOCK_FILENAME);
     expect(locked.changed.sort()).toEqual([...fixture.packageNames].sort());
 
-    // -- read -------------------------------------------------------------
     const readBack = (await readRawboxLock(fixture.workspaceDir))._unsafeUnwrap();
     expect(readBack).toBeDefined();
     expect(readBack).toEqual(locked.lock);
     expect(readBack?.version).toBe(RAWBOX_LOCK_VERSION);
-    expect(readBack?.plugins[SLEEP_PLUGIN.name]).toEqual({
+    expect(readBack?.dependencies[SLEEP_PLUGIN.name]?.['^1.0.0']).toEqual({
       resolved: SLEEP_PLUGIN.version,
       registryHash: expectedHash(SLEEP_PLUGIN),
     });
 
-    // -- verify -----------------------------------------------------------
-    const installed = toRegistryHashByPlugin(
-      (
-        await resolvePluginLockEntries(fixture.packageNames, fixture.workspaceDir)
-      )._unsafeUnwrap(),
+    const installed = toRegistryHashByDependency(
+      (await resolvePluginLockEntries(fixture.targets))._unsafeUnwrap(),
     );
-    expect(verifyRawboxLock(readBack, installed).isOk()).toBe(true);
+    expect(verifyRawboxLock(readBack, installed, fixture.dependencies).isOk()).toBe(true);
   });
 
   it('is written as a commented, key-sorted YAML document', async () => {
@@ -337,15 +366,13 @@ describe('rawbox.lock round-trip', () => {
 
     await lockWorkspacePlugins({
       workspaceDir: fixture.workspaceDir,
-      packageNames: fixture.packageNames,
+      dependencies: fixture.dependencies,
     });
 
     const raw = await fs.readFile(rawboxLockPath(fixture.workspaceDir), 'utf-8');
     expect(raw).toContain('Do not hand-edit');
 
-    // Sorted regardless of declaration order, so re-locking produces no diff
-    // noise and "did anything change?" stays answerable.
-    const keys = Object.keys(YAML.parse(raw).plugins);
+    const keys = Object.keys(YAML.parse(raw).dependencies);
     expect(keys).toEqual([...keys].sort());
   });
 
@@ -355,13 +382,13 @@ describe('rawbox.lock round-trip', () => {
 
     await lockWorkspacePlugins({
       workspaceDir: fixture.workspaceDir,
-      packageNames: fixture.packageNames,
+      dependencies: fixture.dependencies,
     });
     const first = await sha256OfFile(lockPath);
 
     const second = await lockWorkspacePlugins({
       workspaceDir: fixture.workspaceDir,
-      packageNames: fixture.packageNames,
+      dependencies: fixture.dependencies,
     });
 
     expect(await sha256OfFile(lockPath)).toBe(first);
@@ -369,23 +396,182 @@ describe('rawbox.lock round-trip', () => {
   });
 
   it('merges into the existing lock instead of replacing it', async () => {
-    // The lock is keyed at the *workspace* level but the command takes
-    // one workflow, so locking a workflow must never unlock its siblings.
     const fixture = await makeFixture('merge', [SLEEP_PLUGIN, QUEUE_PLUGIN]);
 
     await lockWorkspacePlugins({
       workspaceDir: fixture.workspaceDir,
-      packageNames: [QUEUE_PLUGIN.name],
+      dependencies: dependenciesFor([QUEUE_PLUGIN]),
     });
     await lockWorkspacePlugins({
       workspaceDir: fixture.workspaceDir,
-      packageNames: [SLEEP_PLUGIN.name],
+      dependencies: dependenciesFor([SLEEP_PLUGIN]),
     });
 
     const lock = (await readRawboxLock(fixture.workspaceDir))._unsafeUnwrap();
-    expect(Object.keys(lock?.plugins ?? {}).sort()).toEqual(
+    expect(Object.keys(lock?.dependencies ?? {}).sort()).toEqual(
       [SLEEP_PLUGIN.name, QUEUE_PLUGIN.name].sort(),
     );
+  });
+});
+
+describe('rawbox.lock per-specifier entries', () => {
+  const SLEEP_V2: FakePlugin = { ...SLEEP_PLUGIN, version: '2.0.0', operation: 'time/sleep-v2' };
+
+  async function lockAt(fixture: Fixture, plugin: FakePlugin, specifier: string) {
+    const dependencies = dependenciesFor([plugin], specifier);
+    await installFakePlugin(envDirFor(fixture.workspaceDir, dependencies[0]!), plugin);
+    return (
+      await lockWorkspacePlugins({ workspaceDir: fixture.workspaceDir, dependencies })
+    )._unsafeUnwrap();
+  }
+
+  it('keeps one entry per specifier when two sets pin one package differently', async () => {
+    const fixture = await makeFixture('two-specifiers');
+
+    const first = await lockAt(fixture, SLEEP_PLUGIN, '^1.0.0');
+    const second = await lockAt(fixture, SLEEP_V2, '^2.0.0');
+    expect(first.envDirList).not.toEqual(second.envDirList);
+    expect(second.entries[0]?.specifier).toBe('^2.0.0');
+
+    const lock = (await readRawboxLock(fixture.workspaceDir))._unsafeUnwrap();
+    expect(lock?.version).toBe(RAWBOX_LOCK_VERSION);
+    expect(lock?.dependencies[SLEEP_PLUGIN.name]).toEqual({
+      '^1.0.0': { resolved: SLEEP_PLUGIN.version, registryHash: expectedHash(SLEEP_PLUGIN) },
+      '^2.0.0': { resolved: SLEEP_V2.version, registryHash: expectedHash(SLEEP_V2) },
+    });
+  });
+
+  it('locks multiple specifiers of the same plugin from one workflow', async () => {
+    const fixture = await makeFixture('multi-spec-same-workflow');
+    const depV1: PluginDependency = { plugin: SLEEP_PLUGIN.name, specifier: '^1.0.0' };
+    const depV2: PluginDependency = { plugin: SLEEP_PLUGIN.name, specifier: '^2.0.0' };
+    await installFakePlugin(envDirFor(fixture.workspaceDir, depV1), SLEEP_PLUGIN);
+    await installFakePlugin(envDirFor(fixture.workspaceDir, depV2), SLEEP_V2);
+
+    await fs.writeFile(
+      fixture.workflowFile,
+      workflowYaml('multi-spec', [
+        { plugin: SLEEP_PLUGIN, specifier: '^1.0.0' },
+        { plugin: SLEEP_V2, specifier: '^2.0.0' },
+      ]),
+      'utf-8',
+    );
+
+    execFileSync(
+      process.execPath,
+      [CLI_ENTRY, 'workflow', 'lock', fixture.workflowFile, '--workspace', fixture.workspaceFile],
+      { cwd: fixture.workspaceDir, encoding: 'utf-8', stdio: 'pipe' },
+    );
+
+    const lock = (await readRawboxLock(fixture.workspaceDir))._unsafeUnwrap();
+    expect(lock?.dependencies[SLEEP_PLUGIN.name]).toEqual({
+      '^1.0.0': { resolved: SLEEP_PLUGIN.version, registryHash: expectedHash(SLEEP_PLUGIN) },
+      '^2.0.0': { resolved: SLEEP_V2.version, registryHash: expectedHash(SLEEP_V2) },
+    });
+  });
+
+  it('re-locking one specifier leaves sibling specifiers and packages untouched', async () => {
+    const fixture = await makeFixture('sibling-entries');
+    const sibling = { resolved: '9.9.9', registryHash: 'sibling-hash' };
+    await writeRawboxLock(fixture.workspaceDir, {
+      version: RAWBOX_LOCK_VERSION,
+      dependencies: {
+        [SLEEP_PLUGIN.name]: { '^0.1.0': sibling },
+        [QUEUE_PLUGIN.name]: { '^0.4.0': sibling },
+      },
+    });
+
+    const result = await lockAt(fixture, SLEEP_PLUGIN, '^1.0.0');
+    expect(result.changed).toEqual([SLEEP_PLUGIN.name]);
+
+    const lock = (await readRawboxLock(fixture.workspaceDir))._unsafeUnwrap();
+    expect(lock?.dependencies[SLEEP_PLUGIN.name]?.['^0.1.0']).toEqual(sibling);
+    expect(lock?.dependencies[SLEEP_PLUGIN.name]?.['^1.0.0']?.registryHash).toBe(
+      expectedHash(SLEEP_PLUGIN),
+    );
+    expect(lock?.dependencies[QUEUE_PLUGIN.name]).toEqual({ '^0.4.0': sibling });
+  });
+
+  it('sorts package names, then specifiers, so the file is byte-stable', async () => {
+    const fixture = await makeFixture('sorted');
+    const entry = { resolved: '1.0.0', registryHash: 'h' };
+    const unsorted: RawboxLock = {
+      version: RAWBOX_LOCK_VERSION,
+      dependencies: {
+        'zeta-plugin': { '^2.0.0': entry, '^1.0.0': entry },
+        'alpha-plugin': { 'file:b': entry, 'file:a': entry, '^3.0.0': entry },
+      },
+    };
+    const reordered: RawboxLock = {
+      version: RAWBOX_LOCK_VERSION,
+      dependencies: {
+        'alpha-plugin': { '^3.0.0': entry, 'file:a': entry, 'file:b': entry },
+        'zeta-plugin': { '^1.0.0': entry, '^2.0.0': entry },
+      },
+    };
+
+    const lockPath = rawboxLockPath(fixture.workspaceDir);
+    await writeRawboxLock(fixture.workspaceDir, unsorted);
+    const first = await fs.readFile(lockPath, 'utf-8');
+    await writeRawboxLock(fixture.workspaceDir, reordered);
+    expect(await fs.readFile(lockPath, 'utf-8')).toBe(first);
+
+    const parsed = YAML.parse(first) as RawboxLock;
+    expect(Object.keys(parsed.dependencies)).toEqual(['alpha-plugin', 'zeta-plugin']);
+    expect(Object.keys(parsed.dependencies['alpha-plugin'] ?? {})).toEqual([
+      '^3.0.0',
+      'file:a',
+      'file:b',
+    ]);
+    expect(Object.keys(parsed.dependencies['zeta-plugin'] ?? {})).toEqual(['^1.0.0', '^2.0.0']);
+  });
+
+  it('verifies against the entry matching the declared specifier only', () => {
+    const lock: RawboxLock = {
+      version: RAWBOX_LOCK_VERSION,
+      dependencies: {
+        [SLEEP_PLUGIN.name]: {
+          '^1.0.0': { resolved: '1.2.3', registryHash: 'hash-v1' },
+          '^2.0.0': { resolved: '2.0.0', registryHash: 'hash-v2' },
+        },
+      },
+    };
+
+    const installed = {
+      [SLEEP_PLUGIN.name]: {
+        '^1.0.0': 'hash-v2',
+        '^2.0.0': 'hash-v2',
+        '^3.0.0': 'hash-v2',
+      },
+    };
+    expect(
+      verifyRawboxLock(lock, installed, [{ plugin: SLEEP_PLUGIN.name, specifier: '^2.0.0' }]).isOk(),
+    ).toBe(true);
+
+    const mismatch = verifyRawboxLock(lock, installed, [
+      { plugin: SLEEP_PLUGIN.name, specifier: '^1.0.0' },
+    ]);
+    expect(mismatch._unsafeUnwrapErr()).toContain('hash-v1');
+
+    expect(
+      verifyRawboxLock(lock, installed, [{ plugin: SLEEP_PLUGIN.name, specifier: '^3.0.0' }]).isOk(),
+    ).toBe(true);
+  });
+
+  it('looks `file:` specifiers up by their canonical, relative form', () => {
+    const lock: RawboxLock = {
+      version: RAWBOX_LOCK_VERSION,
+      dependencies: {
+        [SLEEP_PLUGIN.name]: { 'file:plugins/alpha': { resolved: '1.0.0', registryHash: 'locked' } },
+      },
+    };
+
+    const result = verifyRawboxLock(
+      lock,
+      { [SLEEP_PLUGIN.name]: { 'file:plugins/alpha': 'different' } },
+      [{ plugin: SLEEP_PLUGIN.name, specifier: 'file:./plugins/alpha/' }],
+    );
+    expect(result._unsafeUnwrapErr()).toContain('specifier: file:plugins/alpha');
   });
 });
 
@@ -399,12 +585,10 @@ describe('readRawboxLock', () => {
   });
 
   it('rejects a lock that exists but does not validate', async () => {
-    // A corrupt lock must not degrade to "unlocked": that would turn an
-    // integrity failure into a successful run.
     const fixture = await makeFixture('corrupt-lock');
     await fs.writeFile(
       rawboxLockPath(fixture.workspaceDir),
-      YAML.stringify({ version: '99', plugins: {} }),
+      YAML.stringify({ version: '99', dependencies: {} }),
       'utf-8',
     );
 
@@ -417,7 +601,9 @@ describe('readRawboxLock', () => {
     const fixture = await makeFixture('json-lock');
     const lock: RawboxLock = {
       version: RAWBOX_LOCK_VERSION,
-      plugins: { [SLEEP_PLUGIN.name]: { resolved: '1.0.0', registryHash: 'abc' } },
+      dependencies: {
+        [SLEEP_PLUGIN.name]: { '^1.0.0': { resolved: '1.0.0', registryHash: 'abc' } },
+      },
     };
     await fs.writeFile(
       rawboxLockPath(fixture.workspaceDir),
@@ -432,9 +618,9 @@ describe('readRawboxLock', () => {
     const fixture = await makeFixture('direct-write');
     const lock: RawboxLock = {
       version: RAWBOX_LOCK_VERSION,
-      plugins: {
-        [QUEUE_PLUGIN.name]: { resolved: '0.4.0', registryHash: 'ffff' },
-        [SLEEP_PLUGIN.name]: { resolved: '1.2.3', registryHash: 'aaaa' },
+      dependencies: {
+        [QUEUE_PLUGIN.name]: { '^0.4.0': { resolved: '0.4.0', registryHash: 'ffff' } },
+        [SLEEP_PLUGIN.name]: { '^1.2.0': { resolved: '1.2.3', registryHash: 'aaaa' } },
       },
     };
 
@@ -446,10 +632,6 @@ describe('readRawboxLock', () => {
 
 describe('verifyRawboxLock', () => {
   it('is a hard error naming the package and the remedy when a hash moved', async () => {
-    // Realistic shape of the failure: the workspace was locked, then the
-    // installed plugin's contracts changed. Two workspaces stand in for
-    // "before" and "after" so each registry is a distinct module URL — an
-    // in-place edit would be masked by the ESM module cache.
     const before = await makeFixture('mismatch-before', [SLEEP_PLUGIN]);
     const after = await makeFixture('mismatch-after', [
       { ...SLEEP_PLUGIN, version: '2.0.0', operation: 'time/sleep-v2' },
@@ -458,61 +640,70 @@ describe('verifyRawboxLock', () => {
     const lock = (
       await lockWorkspacePlugins({
         workspaceDir: before.workspaceDir,
-        packageNames: before.packageNames,
+        dependencies: before.dependencies,
       })
     )._unsafeUnwrap().lock;
 
-    const installed = toRegistryHashByPlugin(
-      (
-        await resolvePluginLockEntries(after.packageNames, after.workspaceDir)
-      )._unsafeUnwrap(),
+    const installed = toRegistryHashByDependency(
+      (await resolvePluginLockEntries(after.targets))._unsafeUnwrap(),
     );
 
-    const result = verifyRawboxLock(lock, installed);
+    const result = verifyRawboxLock(lock, installed, after.dependencies);
     expect(result.isErr()).toBe(true);
 
     const message = result._unsafeUnwrapErr();
-    // Names the package...
     expect(message).toContain(SLEEP_PLUGIN.name);
-    // ...shows both sides of the disagreement...
     expect(message).toContain(expectedHash(SLEEP_PLUGIN));
-    expect(message).toContain(installed[SLEEP_PLUGIN.name] as string);
-    // ...and states the remedy.
+    expect(message).toContain(installed[SLEEP_PLUGIN.name]!['^1.0.0']!.registryHash);
     expect(message).toContain('npx rawbox-cli workflow lock');
   });
 
   it('reports every mismatched package, not just the first', () => {
     const lock: RawboxLock = {
       version: RAWBOX_LOCK_VERSION,
-      plugins: {
-        [SLEEP_PLUGIN.name]: { resolved: '1.0.0', registryHash: 'aaaa' },
-        [QUEUE_PLUGIN.name]: { resolved: '1.0.0', registryHash: 'bbbb' },
+      dependencies: {
+        [SLEEP_PLUGIN.name]: { '^1.0.0': { resolved: '1.0.0', registryHash: 'aaaa' } },
+        [QUEUE_PLUGIN.name]: { '^1.0.0': { resolved: '1.0.0', registryHash: 'bbbb' } },
       },
     };
 
-    const message = verifyRawboxLock(lock, {
-      [SLEEP_PLUGIN.name]: 'zzzz',
-      [QUEUE_PLUGIN.name]: 'yyyy',
-    })._unsafeUnwrapErr();
+    const message = verifyRawboxLock(
+      lock,
+      {
+        [SLEEP_PLUGIN.name]: { '^1.0.0': 'zzzz' },
+        [QUEUE_PLUGIN.name]: { '^1.0.0': 'yyyy' },
+      },
+      dependenciesFor([SLEEP_PLUGIN, QUEUE_PLUGIN]),
+    )._unsafeUnwrapErr();
 
     expect(message).toContain(SLEEP_PLUGIN.name);
     expect(message).toContain(QUEUE_PLUGIN.name);
   });
 
   it('treats an absent lock, and an absent entry, as unlocked', () => {
-    expect(verifyRawboxLock(undefined, { [SLEEP_PLUGIN.name]: 'aaaa' }).isOk()).toBe(true);
+    expect(
+      verifyRawboxLock(
+        undefined,
+        { [SLEEP_PLUGIN.name]: { '^1.0.0': 'aaaa' } },
+        dependenciesFor([SLEEP_PLUGIN]),
+      ).isOk(),
+    ).toBe(true);
 
     const partial: RawboxLock = {
       version: RAWBOX_LOCK_VERSION,
-      plugins: { [SLEEP_PLUGIN.name]: { resolved: '1.0.0', registryHash: 'aaaa' } },
+      dependencies: {
+        [SLEEP_PLUGIN.name]: { '^1.0.0': { resolved: '1.0.0', registryHash: 'aaaa' } },
+      },
     };
-    // A partially locked workspace stays usable: the unlocked package is not
-    // an error, and the locked one still has to agree.
     expect(
-      verifyRawboxLock(partial, {
-        [SLEEP_PLUGIN.name]: 'aaaa',
-        [QUEUE_PLUGIN.name]: 'anything',
-      }).isOk(),
+      verifyRawboxLock(
+        partial,
+        {
+          [SLEEP_PLUGIN.name]: { '^1.0.0': 'aaaa' },
+          [QUEUE_PLUGIN.name]: { '^1.0.0': 'anything' },
+        },
+        dependenciesFor([SLEEP_PLUGIN, QUEUE_PLUGIN]),
+      ).isOk(),
     ).toBe(true);
   });
 });
@@ -527,29 +718,19 @@ describe('locking never touches the workflow file', () => {
 
     const result = await lockWorkspacePlugins({
       workspaceDir: fixture.workspaceDir,
-      packageNames: fixture.packageNames,
+      dependencies: fixture.dependencies,
     });
     expect(result.isOk()).toBe(true);
 
     const after = await fs.readFile(fixture.workflowFile);
     expect(await sha256OfFile(fixture.workflowFile)).toBe(beforeHash);
     expect(after.equals(before)).toBe(true);
-    // Not even rewritten with identical bytes.
     expect((await fs.stat(fixture.workflowFile)).mtimeMs).toBe(beforeStat.mtimeMs);
 
-    // The lock is the only thing that appeared next to it.
     expect(await exists(rawboxLockPath(fixture.workspaceDir))).toBe(true);
   });
 
   it('leaves the workflow byte-identical after `rawbox-cli workflow lock`', async () => {
-    // End-to-end through the real command, because "never modify the workflow"
-    // is a property of the CLI entry point, not only of the runner helper.
-    //
-    // An unbuilt dist fails rather than skips. `build:all` precedes `test:all`,
-    // so this always holds; the point is that a warn-and-return would let the
-    // guarantee stop being checked without anything going red — the same way
-    // the `validateStorageBoundaries` no-op and the unsatisfiable workspace
-    // heuristic both survived for so long.
     expect(
       await exists(CLI_ENTRY),
       `${CLI_ENTRY} is not built — run \`npm run build:all\` before \`test:all\`.`,
@@ -575,10 +756,9 @@ describe('locking never touches the workflow file', () => {
     expect(await sha256OfFile(fixture.workflowFile)).toBe(beforeHash);
     expect((await fs.stat(fixture.workflowFile)).mtimeMs).toBe(beforeStat.mtimeMs);
 
-    // ...and the lock it was supposed to write is there, with the right hashes.
     const lock = (await readRawboxLock(fixture.workspaceDir))._unsafeUnwrap();
-    expect(lock?.plugins[SLEEP_PLUGIN.name]?.registryHash).toBe(expectedHash(SLEEP_PLUGIN));
-    expect(lock?.plugins[QUEUE_PLUGIN.name]?.registryHash).toBe(expectedHash(QUEUE_PLUGIN));
+    expect(lock?.dependencies[SLEEP_PLUGIN.name]?.['^1.0.0']?.registryHash).toBe(expectedHash(SLEEP_PLUGIN));
+    expect(lock?.dependencies[QUEUE_PLUGIN.name]?.['^1.0.0']?.registryHash).toBe(expectedHash(QUEUE_PLUGIN));
   });
 
   it('discovers the workspace without --workspace', async () => {
@@ -596,6 +776,6 @@ describe('locking never touches the workflow file', () => {
     );
 
     const lock = (await readRawboxLock(fixture.workspaceDir))._unsafeUnwrap();
-    expect(lock?.plugins[SLEEP_PLUGIN.name]?.registryHash).toBe(expectedHash(SLEEP_PLUGIN));
+    expect(lock?.dependencies[SLEEP_PLUGIN.name]?.['^1.0.0']?.registryHash).toBe(expectedHash(SLEEP_PLUGIN));
   });
 });

@@ -8,10 +8,13 @@ import {
   RAWBOX_LOCK_FILENAME,
   RawboxLock,
   applySeedOverrides,
+  canonicalLockSpecifier,
+  collectWorkflowDependencies,
   summarizeAppliedSeedOverrides,
   discoverWorkspace,
   loadPluginContractRegistry,
   parseConfig,
+  resolveDependencyEnvDir,
   resolveTargetFolder,
   resolveWorkflow,
   collectBackendEnvProblems,
@@ -28,6 +31,8 @@ import {
   validateStorageBoundaries,
   validateWorkflowType,
   type BackendMap,
+  type LoadedPluginRef,
+  type PluginDependency,
   type PluginRegistryLoadFailure,
   type SeedOverrideLayer,
   type Workflow,
@@ -67,12 +72,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 interface PluginLoadFailure {
   packageName: string;
+  specifier: string;
   reason: string;
 }
 
 interface PluginLoadResult {
   registryCache: ContractRegistryCache;
-  registryHashByPlugin: Record<string, string>;
+  registryHashByDependency: Record<string, Record<string, LoadedPluginRef>>;
   failureList: PluginLoadFailure[];
 }
 
@@ -122,31 +128,39 @@ function describeLoadFailure(failure: PluginRegistryLoadFailure): string {
  *     plugins at all must still verify.
  */
 async function loadPluginRegistries(
-  packageNameList: readonly string[],
-  searchDirectoryList: readonly string[],
+  dependencyList: readonly PluginDependency[],
+  searchDirectoryFor: (dependency: PluginDependency) => readonly string[],
 ): Promise<PluginLoadResult> {
   const registryCache = new ContractRegistryCache();
-  const registryHashByPlugin: Record<string, string> = {};
+  const registryHashByDependency: Record<string, Record<string, LoadedPluginRef>> = {};
   const failureList: PluginLoadFailure[] = [];
 
-  for (const packageName of packageNameList) {
-    const result = await loadPluginContractRegistry(packageName, {
-      resolveFrom: searchDirectoryList,
+  for (const dep of dependencyList) {
+    const result = await loadPluginContractRegistry(dep.plugin, {
+      resolveFrom: searchDirectoryFor(dep),
       registryCache,
     });
 
     if (result.isErr()) {
       failureList.push({
-        packageName,
+        packageName: dep.plugin,
+        specifier: dep.specifier,
         reason: describeLoadFailure(result.error),
       });
       continue;
     }
 
-    registryHashByPlugin[packageName] = result.value.registryHash;
+    const canonicalSpec = canonicalLockSpecifier(dep.specifier);
+    const bySpecifier = (registryHashByDependency[dep.plugin] ??= {});
+    bySpecifier[canonicalSpec] = {
+      registryHash: result.value.registryHash,
+      ...(result.value.registryPath === undefined
+        ? {}
+        : { registryPath: result.value.registryPath }),
+    };
   }
 
-  return { registryCache, registryHashByPlugin, failureList };
+  return { registryCache, registryHashByDependency, failureList };
 }
 
 // ---------------------------------------------------------------------------
@@ -794,33 +808,38 @@ export async function verifyWorkflow(
     }
 
     // -- 3. Plugin registries ----------------------------------------------
-    // The workspace's target folder leads, for the same reason it leads in
-    // `runWorkflowInstance`: it is where `workspace setup` installed the
-    // packages this workflow declared. It defaults to the workspace directory,
-    // so for a workspace that declares no `targetFolder:` this list is
-    // unchanged apart from the duplicate the dedup below removes.
+    // Each `(plugin, specifier)` dependency's own env under the workspace's
+    // target folder leads, then the target folder itself, for the same reason
+    // they lead in `runWorkflowInstance`: the env is where `workspace setup`
+    // installed the exact version this step declared.
     const targetFolder =
       scratchWorkspaceName !== undefined
         ? resolveTargetFolder(workspaceDirectory!, {})
         : workspaceFile
           ? await resolveWorkspaceTargetFolderOrWarn(path.resolve(process.cwd(), workspaceFile))
           : undefined;
-    const searchDirectoryList = [
-      ...new Set([
-        ...(targetFolder ? [targetFolder] : []),
-        ...(workspaceDirectory ? [workspaceDirectory] : []),
-        workflowDirectory,
-        process.cwd(),
-      ]),
-    ];
+    const baseDirForSpecs = workspaceDirectory ?? workflowDirectory;
 
-    const declaredPackageList = Object.keys(workflow.plugins);
-    const { registryCache, registryHashByPlugin, failureList } =
-      await loadPluginRegistries(declaredPackageList, searchDirectoryList);
+    const declaredDependencyList = collectWorkflowDependencies(mergedWorkflow);
+    const { registryCache, registryHashByDependency, failureList } =
+      await loadPluginRegistries(declaredDependencyList, (dep) => {
+        const envDir = targetFolder
+          ? resolveDependencyEnvDir(targetFolder, dep, baseDirForSpecs)
+          : undefined;
+        return [
+          ...new Set([
+            ...(envDir ? [envDir] : []),
+            ...(targetFolder ? [targetFolder] : []),
+            ...(workspaceDirectory ? [workspaceDirectory] : []),
+            workflowDirectory,
+            process.cwd(),
+          ]),
+        ];
+      });
 
     for (const failure of failureList) {
       p.log.warn(
-        `Plugin "${failure.packageName}" could not be loaded: ${failure.reason}\n` +
+        `Plugin "${failure.packageName}" (${failure.specifier}) could not be loaded: ${failure.reason}\n` +
           `Install the workspace's plugins first: npx rawbox-cli workspace setup ` +
           `<workspace file> [target folder]`,
       );
@@ -850,7 +869,7 @@ export async function verifyWorkflow(
     const resolveResult = resolveWorkflow(
       mergedWorkflow,
       registryCache,
-      registryHashByPlugin,
+      registryHashByDependency,
       lock,
     );
 
@@ -898,10 +917,12 @@ export async function verifyWorkflow(
     }
 
     // -- 8. Report ----------------------------------------------------------
-    for (const [packageName, hash] of Object.entries(registryHashByPlugin)) {
-      p.log.step(
-        `Plugin ${pc.cyan(packageName)} → registry ${pc.dim(hash.slice(0, 12))}…`,
-      );
+    for (const [packageName, bySpecifier] of Object.entries(registryHashByDependency)) {
+      for (const [specifier, ref] of Object.entries(bySpecifier)) {
+        p.log.step(
+          `Plugin ${pc.cyan(packageName)} (${specifier}) → registry ${pc.dim(ref.registryHash.slice(0, 12))}…`,
+        );
+      }
     }
 
     workflow.steps.forEach((step, index) => {

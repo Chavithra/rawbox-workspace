@@ -15,8 +15,8 @@ rawbox-cli workspace create --name my-workspace
 rawbox-cli run my-workspace/workflows/launch.workflow.yaml
 ```
 
-Nothing to set up in between: the scaffolded workspace is runnable, and its missing plugins
-are installed on the first run.
+Nothing to set up in between: the scaffolded workspace is runnable, and the workflow's
+dependency environment (`.rawbox/envs/<hash>/`) is installed on the first run.
 
 ```text
 WORKFLOW launch (workspace my-workspace) ·······································
@@ -47,7 +47,8 @@ Two ideas carry the whole framework:
 - **Workspaces** group workflows that cooperate: they share one storage environment, so
   one workflow can read what another wrote — that is how multi-process systems are built.
 
-The generated example, abridged — plugins are declared like npm dependencies, every key is
+The generated example, abridged — every step declares its `plugin` and npm `specifier`
+(each distinct `(plugin, specifier)` pair gets its own installed environment), every key is
 declared once in `storage.keys` with everything it needs, and every step maps its fields to
 those keys:
 
@@ -55,9 +56,6 @@ those keys:
 kind: Workflow
 formatVersion: "1.0"
 name: launch
-
-plugins:
-  "@rawbox/rawbox-plugin-default": "^0.1.0"
 
 storage:
   defaultStrategy: { name: lmdb-kv, valueSizeMax: 1900 }
@@ -76,6 +74,7 @@ storage:
 steps:
   - label: tick
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: observability/log
     inputs:
       level: level
@@ -88,6 +87,7 @@ steps:
   # value-ops/compare writing its result to still_counting
 
   - plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: control-flow/branch
     inputs:
       condition: still_counting
@@ -98,6 +98,7 @@ steps:
 
   - label: liftoff
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: control-flow/halt
     inputs:
       reason: liftoff_reason
@@ -143,26 +144,29 @@ OpenTelemetry export: [cli README §1.4–1.6](packages/rawbox-cli/README.md#14-
 
 ---
 
-## 6. Your Own Project
+## 6. Custom Plugins & Workspaces
 
-For real automations, scaffold a project monorepo — it separates your **code**
-(`packages/`, your plugins) from your **config** (`workspaces/`, the YAML), and ships
-skill files that teach AI code assistants how to extend it:
+Each Rawbox workspace is self-contained: declarative YAML under `workflows/`, optional
+workspace-local custom plugins under `plugins/`, and bundled assistant skills under
+`.agents/skills/` (teaching AI code assistants how to extend it).
 
 ```bash
-rawbox-cli project create --name my-rawbox-project
-cd my-rawbox-project
-npm run build:all
+rawbox-cli workspace create --name my-workspace
+cd my-workspace
+rawbox-cli plugin create --name rawbox-plugin-custom
 ```
 
-Ask your assistant for a plugin, an operation, or a workflow — the bundled skills in
-`.agents/skills/` guide it through creating, testing and verifying each one. The
-development loop is always the same:
+`plugin create` detects `workspace.yaml`, scaffolds into `./plugins/rawbox-plugin-custom/`,
+and lazily initializes `./plugins/package.json` as an npm workspace (hoisting shared
+devDependencies across multiple local plugins and syncing `.npmrc` from the workspace
+root). Reference it from any workflow step with
+`specifier: "file:./plugins/rawbox-plugin-custom"`. The development loop stays inside the
+workspace:
 
 ```bash
-npm run build:all && npm run test:all
-rawbox-cli workflow verify <workflow.yaml>
-rawbox-cli run <workflow.yaml>
+npm --prefix plugins run build && npm --prefix plugins run test
+rawbox-cli workflow verify ./workflows/example.workflow.yaml
+rawbox-cli run ./workflows/example.workflow.yaml
 ```
 
 ---

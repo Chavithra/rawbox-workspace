@@ -4,6 +4,7 @@ import type { Result } from 'neverthrow';
 import type { BoxStore } from '@rawbox/store';
 import type { ContractRegistryCache } from '@rawbox/plugin/core';
 
+import type { StepHandlerContextHandle } from '../events/producer.js';
 import { MachineContext, MachineInput, MachineEvent } from './machine-types.js';
 import type { MachineExecution, MachineParams } from './machine-types.js';
 
@@ -157,18 +158,29 @@ const runDoneAssigner = ({ context, event }: AssignerArgs) => {
   };
 };
 
-/**
- * @param preflightTimeoutMs - The bound on the definition-preload pass, carried
- *   in the closure beside `contractRegistryCache` rather than in the machine's
- *   context: it is a *runner* option (`RunWorkflowOptions.preflightTimeoutMs`),
- *   not part of the run's identity, and nothing but `startActor` reads it.
- *   `undefined` takes `DEFAULT_PREFLIGHT_TIMEOUT_MS`; `0` disables the bound.
- */
+export interface WorkflowMachineOptions {
+  /**
+   * The bound on the definition-preload pass, carried in the closure beside
+   * `contractRegistryCache` rather than in the machine's context: it is a
+   * *runner* option (`RunWorkflowOptions.preflightTimeoutMs`), not part of the
+   * run's identity, and nothing but `startActor` reads it. `undefined` takes
+   * `DEFAULT_PREFLIGHT_TIMEOUT_MS`; `0` disables the bound.
+   */
+  preflightTimeoutMs?: number | undefined;
+  /**
+   * Optional factory invoked right before each step's handler runs to create a
+   * step-scoped, revocable `HandlerContext`.
+   */
+  createStepHandlerContext?: (() => StepHandlerContextHandle) | undefined;
+}
+
 export const createWorkflowMachine = (
   boxStore: BoxStore,
   contractRegistryCache: ContractRegistryCache,
-  preflightTimeoutMs?: number | undefined,
+  options?: WorkflowMachineOptions,
 ) => {
+  const preflightTimeoutMs = options?.preflightTimeoutMs;
+  const createStepHandlerContext = options?.createStepHandlerContext;
   return machineSetup.createMachine({
     context: ({ input }): MachineContext => {
       // The flat and `{ params, execution }` shapes are disjoint, so
@@ -291,6 +303,7 @@ export const createWorkflowMachine = (
                 contractRegistryCache: contractRegistryCache,
                 execution: context.execution,
                 workflow: context.params.workflow,
+                createStepHandlerContext,
               }),
               onDone: [
                 {

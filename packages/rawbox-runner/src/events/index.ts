@@ -81,4 +81,5 @@ export {
   type RunEventProducerInput,
   type RunEventStepDescriptor,
   type RunSnapshotView,
+  type StepHandlerContextHandle,
 } from './producer.js';

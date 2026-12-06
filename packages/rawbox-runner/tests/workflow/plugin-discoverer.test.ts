@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ContractRegistryCache } from '@rawbox/plugin/core';
 import { PluginDiscoverer } from '../../src/workflow/plugin-discoverer.js';
+import { resolveDependencyEnvDir } from '../../src/workflow/dependency-env.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -337,6 +338,31 @@ describe('PluginDiscoverer resolution fallback (resolveFrom)', () => {
     expect(registry?.contractRecord).toHaveProperty('from-base-b');
   });
 
+  it('prefers the env copy at `<targetFolder>/envs/<hash>/node_modules` over `<targetFolder>/node_modules`', async () => {
+    // The base order `runWorkflowInstance` uses: the workflow's env first,
+    // then its target folder. The env sits *inside* the target folder, so
+    // Node's upward walk from it would reach the target's copy too — what
+    // matters is that the env's own `node_modules` is checked first.
+    const pluginName = 'rawbox-plugin-resolve-env-first';
+    const targetFolder = path.join(root, 'env-precedence-target');
+    const envDir = resolveDependencyEnvDir(targetFolder, {
+      plugin: pluginName,
+      specifier: '^2.0.0',
+    });
+    expect(envDir).toBe(path.join(targetFolder, 'envs', path.basename(envDir)));
+    await writeFakeRegistryPackage(envDir, pluginName, 'from-env');
+    await writeFakeRegistryPackage(targetFolder, pluginName, 'from-target-node-modules');
+
+    const cache = new ContractRegistryCache();
+    const result = await PluginDiscoverer.loadPlugin(pluginName, cache, {
+      resolveFrom: [envDir, targetFolder],
+    });
+
+    const registry = cache.getContractRegistry(result._unsafeUnwrap());
+    expect(registry?.contractRecord).toHaveProperty('from-env');
+    expect(registry?.contractRecord).not.toHaveProperty('from-target-node-modules');
+  });
+
   it('falls back to the bare specifier when no supplied base can resolve it', async () => {
     // Neither base has the package installed, so resolution must fall through
     // to the bare specifier, resolved relative to plugin-discoverer.ts's own
@@ -456,5 +482,50 @@ describe('PluginDiscoverer.findUnresolvedPlugins', () => {
       resolveFrom: [base],
     });
     expect(loadResult.isErr()).toBe(true);
+  });
+});
+
+describe('PluginDiscoverer.loadPluginDependencies', () => {
+  let root: string;
+
+  beforeAll(async () => {
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'rawbox-load-deps-'));
+  });
+
+  afterAll(async () => {
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('loads distinct (plugin, specifier) entries from separate env directories', async () => {
+    const targetFolder = path.join(root, 'target');
+    const pluginName = 'rawbox-plugin-dep-versions';
+    const depV1 = { plugin: pluginName, specifier: '^1.0.0' };
+    const depV2 = { plugin: pluginName, specifier: '^2.0.0' };
+    const envV1 = resolveDependencyEnvDir(targetFolder, depV1);
+    const envV2 = resolveDependencyEnvDir(targetFolder, depV2);
+
+    await writeFakeRegistryPackage(envV1, pluginName, 'op-v1');
+    await writeFakeRegistryPackage(envV2, pluginName, 'op-v2');
+
+    const cache = new ContractRegistryCache();
+    const result = await PluginDiscoverer.loadPluginDependencies(
+      [depV1, depV2],
+      cache,
+      {
+        resolveFromFor: (dep) => [resolveDependencyEnvDir(targetFolder, dep), targetFolder],
+      },
+    );
+
+    expect(result.skipped).toEqual([]);
+    expect(result.loaded).toEqual([depV1, depV2]);
+    const refV1 = result.registryHashByDependency[pluginName]?.['^1.0.0'];
+    const refV2 = result.registryHashByDependency[pluginName]?.['^2.0.0'];
+    expect(refV1).toBeDefined();
+    expect(refV2).toBeDefined();
+    expect(refV1?.registryHash).not.toBe(refV2?.registryHash);
+    expect(refV1?.registryPath).toContain(envV1);
+    expect(refV2?.registryPath).toContain(envV2);
+    expect(cache.getContractRegistry(refV1!.registryHash)?.contractRecord).toHaveProperty('op-v1');
+    expect(cache.getContractRegistry(refV2!.registryHash)?.contractRecord).toHaveProperty('op-v2');
   });
 });

@@ -1,27 +1,36 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { setRunEventChannel } from '@rawbox/plugin/core';
-import type { HostRunEvent } from '@rawbox/plugin';
+import type { HandlerContext, HostRunEvent } from '@rawbox/plugin';
 import snapshotDefinition from '../../src/observability/snapshot.definition.js';
 import contractRegistry from '../../src/contract-registry.js';
 import { SNAPSHOT_VALUE_FIELD_LIST } from '../../src/observability/snapshot-fields.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
-  setRunEventChannel(undefined);
 });
+
+function createRecorderContext(emitted: HostRunEvent[]): HandlerContext {
+  return {
+    emitRunEvent: (event) => {
+      emitted.push(event);
+      return true;
+    },
+  };
+}
 
 describe('snapshot.definition', () => {
   it('routes a labelled snapshot through the host run-event channel as one log event', async () => {
     const consoleSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = snapshotDefinition.validatedHandler;
-    const result = await handler({
-      label: 'grid vs reconciler',
-      value1: { position: 42 },
-      value2: 'ok',
-    });
+    const result = await handler(
+      {
+        label: 'grid vs reconciler',
+        value1: { position: 42 },
+        value2: 'ok',
+      },
+      createRecorderContext(emitted),
+    );
 
     expect(consoleSpy).not.toHaveBeenCalled();
     expect(emitted).toHaveLength(1);
@@ -48,10 +57,9 @@ describe('snapshot.definition', () => {
 
   it('uses a default message when no label is given', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = snapshotDefinition.validatedHandler;
-    await handler({ value1: 'a' });
+    await handler({ value1: 'a' }, createRecorderContext(emitted));
 
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
@@ -64,10 +72,9 @@ describe('snapshot.definition', () => {
 
   it('emits an empty snapshot (count 0) when no values are bound', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = snapshotDefinition.validatedHandler;
-    const result = await handler({});
+    const result = await handler({}, createRecorderContext(emitted));
 
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
@@ -87,10 +94,12 @@ describe('snapshot.definition', () => {
 
   it('carries only the value fields that were actually bound, keyed by field name', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = snapshotDefinition.validatedHandler;
-    await handler({ value1: 1, value4: 4, value8: 8 });
+    await handler(
+      { value1: 1, value4: 4, value8: 8 },
+      createRecorderContext(emitted),
+    );
 
     expect(emitted[0]?.data).toEqual({ value1: 1, value4: 4, value8: 8 });
   });
@@ -130,14 +139,13 @@ describe('snapshot.definition', () => {
 
   it('accepts a value bound on every declared value field', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const input = Object.fromEntries(
       SNAPSHOT_VALUE_FIELD_LIST.map((field, index) => [field, index]),
     );
 
     const handler = snapshotDefinition.validatedHandler;
-    const result = await handler(input);
+    const result = await handler(input, createRecorderContext(emitted));
 
     expect(emitted[0]?.data).toEqual(input);
     expect(result.isOk()).toBe(true);

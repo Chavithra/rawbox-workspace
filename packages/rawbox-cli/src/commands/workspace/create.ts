@@ -7,6 +7,7 @@ import pc from 'picocolors';
 import YAML from 'yaml';
 import { DOCUMENT_KIND, FORMAT_VERSION } from '@rawbox/runner';
 import { getErrorMessage } from '../../utils/error.js';
+import { copyTemplateFile } from '../../utils/template.js';
 
 // ---------------------------------------------------------------------------
 // Annotated YAML emission
@@ -205,15 +206,20 @@ export function renderWorkspaceDocument(
       `  npx rawbox-cli workspace verify ./workspace.yaml\n` +
       `  npx rawbox-cli workflow verify ${example}\n` +
       `  npx rawbox-cli workflow lock ${example}\n` +
-      `  npx rawbox-cli workspace setup ./workspace.yaml`,
+      `  npx rawbox-cli workspace setup ./workspace.yaml\n` +
+      `\n` +
+      `Custom workspace-local plugins live under ./plugins/:\n` +
+      `  npx rawbox-cli plugin create --name rawbox-plugin-custom\n` +
+      `Reference them in workflow steps with specifier: "file:./plugins/<name>".`,
     [
       {
         path: ['workflowPathList'],
         before:
-          `Where \`workspace setup\` installs the declared plugins, and where a run\n` +
-          `resolves them from. Optional — it defaults to this directory, which is why\n` +
+          `Where \`workspace setup\` installs the declared plugins — one env per distinct\n` +
+          `\`(plugin, specifier)\` pair, under envs/<hash>/ — and where a run resolves\n` +
+          `them from. Optional — it defaults to ./.rawbox, which is why\n` +
           `\`workspace setup ./workspace.yaml\` needs no second argument. Uncomment to\n` +
-          `keep the installed packages out of the workspace directory:\n` +
+          `put the installed packages somewhere else:\n` +
           `\n` +
           `  targetFolder: ./target\n` +
           `\n` +
@@ -225,9 +231,10 @@ export function renderWorkspaceDocument(
           `--\n` +
           `\n` +
           `The workflows that belong to this workspace, resolved relative to this\n` +
-          `file. \`workspace setup\` installs the plugins all of them declare into one\n` +
-          `target folder, and the \`rawbox.lock\` written beside this file records what\n` +
-          `each package resolved to — one entry per package, shared by every workflow.\n` +
+          `file. \`workspace setup\` installs each distinct \`(plugin, specifier)\` pair\n` +
+          `their steps declare into its own env, .rawbox/envs/<hash>/, so two steps\n` +
+          `or workflows may pin different versions of one package. The \`rawbox.lock\`\n` +
+          `written beside this file records what each package and specifier resolved to.\n` +
           `\n` +
           `--\n` +
           `\n` +
@@ -267,9 +274,9 @@ interface WorkflowExampleOptions {
   name: string;
   /** Path as it appears in `workflowPathList`, used in the header's commands. */
   relativePath: string;
-  /** Package name declared in `plugins:`. */
+  /** Package name declared on each step's `plugin:`. */
   pluginPackage: string;
-  /** npm dependency specifier for that package. */
+  /** npm dependency specifier declared on each step's `specifier:`. */
   pluginSpecifier: string;
 }
 
@@ -296,7 +303,6 @@ export function renderDefaultWorkflowDocument(
       name,
       description:
         'Scaffolded example: a launch countdown — five T-minus ticks, then liftoff.',
-      plugins: { [pluginPackage]: pluginSpecifier },
       storage: {
         defaultStrategy: { ...DEFAULT_STORAGE_STRATEGY },
         keys: {
@@ -316,24 +322,28 @@ export function renderDefaultWorkflowDocument(
         {
           label: 'tick',
           plugin: pluginPackage,
+          specifier: pluginSpecifier,
           operation: 'observability/log',
           inputs: { level: 'level', message: 'tick_msg', data: 't_minus' },
           outputs: { timestamp: 'tick_at' },
         },
         {
           plugin: pluginPackage,
+          specifier: pluginSpecifier,
           operation: 'time/sleep',
           inputs: { ms: 'tick_ms' },
           outputs: { timestamp: 'slept_at' },
         },
         {
           plugin: pluginPackage,
+          specifier: pluginSpecifier,
           operation: 'value-ops/increment',
           inputs: { value: 't_minus', step: 'minus_one' },
           outputs: { value: 't_minus' },
         },
         {
           plugin: pluginPackage,
+          specifier: pluginSpecifier,
           operation: 'value-ops/compare',
           inputs: { a: 't_minus', b: 'zero', operator: 'op_gt' },
           outputs: { result: 'still_counting' },
@@ -341,6 +351,7 @@ export function renderDefaultWorkflowDocument(
         },
         {
           plugin: pluginPackage,
+          specifier: pluginSpecifier,
           operation: 'control-flow/branch',
           inputs: {
             condition: 'still_counting',
@@ -352,6 +363,7 @@ export function renderDefaultWorkflowDocument(
         {
           label: 'liftoff',
           plugin: pluginPackage,
+          specifier: pluginSpecifier,
           operation: 'control-flow/halt',
           inputs: { reason: 'liftoff_reason' },
         },
@@ -369,24 +381,6 @@ export function renderDefaultWorkflowDocument(
       `The errors name the field that is wrong and list the values that would be\n` +
       `right, so verify early rather than at the end.`,
     [
-      {
-        path: ['plugins'],
-        before:
-          `The plugins this workflow uses: package name -> npm dependency specifier,\n` +
-          `exactly the shape of \`dependencies\` in a package.json. The specifier\n` +
-          `carries the source, so there is no separate source or path field:\n` +
-          `\n` +
-          `  "^0.1.0"                         from the npm registry\n` +
-          `  "file:../../packages/my-plugin"  a local directory, resolved against the\n` +
-          `                                   workspace directory — not against this file\n` +
-          `  "git+https://host/repo.git#v1.2.3"  a git repository, pinned to a tag\n` +
-          `\n` +
-          `Every \`plugin:\` below must match a key here exactly. Resolved versions and\n` +
-          `contract-registry hashes are deliberately absent: they belong to the\n` +
-          `generated \`rawbox.lock\` beside workspace.yaml, so this file stays pure\n` +
-          `"name: range" and is never rewritten under you.`,
-      },
-      { path: ['plugins', pluginPackage], quote: true },
       {
         path: ['storage'],
         before:
@@ -462,14 +456,30 @@ export function renderDefaultWorkflowDocument(
         path: ['steps'],
         before:
           `Steps run top to bottom until a control-flow step redirects or the list\n` +
-          `ends. \`plugin:\` is a key of \`plugins:\` above, matched exactly;\n` +
-          `\`operation:\` is the contract path inside that plugin, so \`time/sleep\`\n` +
-          `addresses "./time/sleep.definition.js" in its contract registry.\n` +
+          `ends. Each step names \`plugin:\` (npm package name), \`specifier:\` (npm\n` +
+          `dependency specifier), and \`operation:\` (the contract path inside that\n` +
+          `plugin, so \`time/sleep\` addresses "./time/sleep.definition.js" in its\n` +
+          `contract registry).\n` +
+          `\n` +
+          `Supported \`specifier:\` forms:\n` +
+          `  "^0.1.0"                            from the npm registry\n` +
+          `  "file:./plugins/my-plugin"          a local directory, resolved against the\n` +
+          `                                      workspace directory — not this file\n` +
+          `  "git+https://host/repo.git#v1.2.3"  a git repository, pinned to a tag\n` +
+          `\n` +
+          `Resolved versions and contract-registry hashes live in the generated\n` +
+          `\`rawbox.lock\` beside workspace.yaml, never here.\n` +
           `\n` +
           `This list is a countdown loop: tick -> sleep -> count down -> compare ->\n` +
           `branch back to \`tick\`, until the count reaches zero and the branch falls\n` +
           `through to \`liftoff\`.`,
       },
+      { path: ['steps', 0, 'specifier'], quote: true },
+      { path: ['steps', 1, 'specifier'], quote: true },
+      { path: ['steps', 2, 'specifier'], quote: true },
+      { path: ['steps', 3, 'specifier'], quote: true },
+      { path: ['steps', 4, 'specifier'], quote: true },
+      { path: ['steps', 5, 'specifier'], quote: true },
       {
         path: ['steps', 0],
         before:
@@ -644,14 +654,38 @@ function toWorkflowTarget(
  * directory>/.rawbox`) — generated, machine-owned, safe to delete. `rawbox.lock`
  * is deliberately not covered: it is committed. See rawbox-cli README, "Workspace Initialization (`workspace setup`)".
  */
+export const WORKSPACE_SKILL_LIST = [
+  'rawbox-workspace-creation',
+  'rawbox-plugin-creation',
+  'rawbox-operation-creation',
+  'rawbox-workflow-creation',
+] as const;
+
+/**
+ * Content of the `.gitignore` written into every scaffolded workspace
+ * directory.
+ *
+ * `.rawbox/` is where `workspace setup` installs plugins and a run writes its
+ * LMDB data by default (`resolveTargetFolder`'s default, `<workspace
+ * directory>/.rawbox`) — generated, machine-owned, safe to delete. `rawbox.lock`
+ * is deliberately not covered: it is committed. See rawbox-cli README, "Workspace Initialization (`workspace setup`)".
+ *
+ * Unrooted `node_modules/`, `dist/`, and `*.tsbuildinfo` ignore build and
+ * install artifacts produced in `plugins/` (both `plugins/node_modules/` when
+ * `plugins/package.json` acts as an npm workspace and any per-plugin dirs).
+ */
 export const WORKSPACE_GITIGNORE =
   `# Generated by \`workspace setup\` / a run's auto-setup. Machine-owned and safe\n` +
   `# to delete — see rawbox-cli README, "Workspace Initialization".\n` +
-  `.rawbox/\n`;
+  `.rawbox/\n\n` +
+  `# Generated in \`plugins/\` (npm workspace \`plugins/node_modules/\` or per-plugin) by \`npm install\` and \`tsc\`.\n` +
+  `node_modules/\n` +
+  `dist/\n` +
+  `*.tsbuildinfo\n`;
 
 /**
  * Content of the `.npmrc` written when `--registry <url>` is passed to
- * `project create` / `workspace create`.
+ * `workspace create`.
  *
  * The line is *scoped* on purpose: only `@rawbox/*` packages are routed to the
  * given registry (a local Verdaccio, a corporate proxy), while every
@@ -698,14 +732,15 @@ export function registryUrlError(rawUrl: string): string | undefined {
  * Everything emitted is YAML. The default plugin is always declared with the
  * published registry range (`DEFAULT_PLUGIN_RANGE`), never a `file:`
  * specifier — including when the workspace is scaffolded inside this
- * monorepo, where `workspace setup`/a run's auto-setup still resolves it with
- * no install and no registry contact, by walking up to the hoisted sibling
- * package (see CONTRIBUTING.md).
+ * monorepo. The first run's auto-setup installs that range into
+ * `.rawbox/envs/<hash>/` from the registry the workspace's `.npmrc` names
+ * (`--registry`), or from the ambient one.
  */
 export async function createWorkspace(options: {
   name?: string | undefined;
   workflows?: string[] | undefined;
   registry?: string | undefined;
+  skills?: boolean | undefined;
 } = {}) {
   // `--registry` is optional and never prompted for: absent, the scaffold is
   // exactly what it always was. Validated before anything else so a typo fails
@@ -767,6 +802,8 @@ export async function createWorkspace(options: {
   try {
     await fs.mkdir(targetDir, { recursive: true });
     await fs.mkdir(path.join(targetDir, 'workflows'), { recursive: true });
+    await fs.mkdir(path.join(targetDir, 'plugins'), { recursive: true });
+    await fs.writeFile(path.join(targetDir, 'plugins', '.gitkeep'), '', 'utf-8');
 
     const workflowPathList = options.workflows !== undefined
       ? options.workflows
@@ -779,9 +816,18 @@ export async function createWorkspace(options: {
     );
     await fs.writeFile(path.join(targetDir, '.gitignore'), WORKSPACE_GITIGNORE, 'utf-8');
 
+    if (options.skills !== false) {
+      for (const skill of WORKSPACE_SKILL_LIST) {
+        await copyTemplateFile(
+          `skills/${skill}/SKILL.md`,
+          path.join(targetDir, '.agents', 'skills', skill, 'SKILL.md'),
+        );
+      }
+    }
+
     // Beside workspace.yaml, so `workspace setup` finds it in the workspace
-    // directory and copies it into the target folder before every install —
-    // see setupNpmPackage in @rawbox/runner.
+    // directory and copies it into each dependency env before every install —
+    // see setupDependencyEnv in @rawbox/runner.
     if (registryUrl !== undefined) {
       await fs.writeFile(
         path.join(targetDir, '.npmrc'),
@@ -791,8 +837,8 @@ export async function createWorkspace(options: {
     }
 
     // Always the published registry range — never a `file:` specifier, even
-    // inside this monorepo. Auto-setup resolves it there with no install by
-    // walking up to the hoisted sibling package (CONTRIBUTING.md).
+    // inside this monorepo: the scaffold must mean the same thing wherever it
+    // is copied to.
     const pluginSpecifier = DEFAULT_PLUGIN_RANGE;
     const pluginLoadable = await isPluginRegistryLoadable(DEFAULT_PLUGIN_PACKAGE, [
       targetDir,
@@ -811,7 +857,7 @@ export async function createWorkspace(options: {
 
       // Always the runnable example — never an empty stub. A fresh consumer
       // has no `@rawbox/rawbox-plugin-default` installed, and does not need
-      // one: the first run's auto-setup installs it.
+      // one: the first run's auto-setup installs it into the workflow's env.
       const content = renderDefaultWorkflowDocument({
         name: target.name,
         relativePath: target.relativePath,

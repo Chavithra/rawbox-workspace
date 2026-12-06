@@ -51,8 +51,6 @@ const WORKFLOW_DOC = `
 kind: Workflow
 formatVersion: "1.0"
 name: example
-plugins:
-  "@rawbox/plugin-fixture": "^0.0.1"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -74,6 +72,7 @@ storage:
 steps:
   - label: sleep-step
     plugin: "@rawbox/plugin-fixture"
+    specifier: "^0.0.1"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -83,6 +82,7 @@ steps:
       message: sleep_error
   - label: done
     plugin: "@rawbox/plugin-fixture"
+    specifier: "^0.0.1"
     operation: control-flow/halt
     inputs:
       reason: halt_reason

@@ -6,6 +6,7 @@ import pc from 'picocolors';
 import { copyTemplateFile } from '../../utils/template.js';
 import { getErrorMessage } from '../../utils/error.js';
 import { resolvePluginSdkFloorVersion } from '../../utils/plugin-sdk-version.js';
+import { findWorkspaceDocumentIn } from '@rawbox/runner';
 
 /**
  * Rawbox plugins are discovered by name, so the convention is enforced up front:
@@ -21,6 +22,58 @@ function validatePluginName(value: string | undefined): string | undefined {
 
   if (!matchesConvention) {
     return `Plugin name must start with 'rawbox-plugin-' (e.g. rawbox-plugin-custom) or '@scope/rawbox-plugin-' (e.g. @acme/rawbox-plugin-custom); got '${name}'`;
+  }
+  return undefined;
+}
+
+/**
+ * Renders the npm workspace root `package.json` placed at `<workspace>/plugins/package.json`.
+ *
+ * Uses strict plugin globs (`rawbox-plugin-*`, `@*\/rawbox-plugin-*`) so only
+ * self-contained Rawbox plugins participate by default, preventing accidental
+ * unpublished sibling libraries that break `--install-links` or alphabetical
+ * workspace builds.
+ */
+export function renderPluginsWorkspacePackageJson(): string {
+  return `${JSON.stringify(
+    {
+      name: 'rawbox-workspace-plugins',
+      version: '1.0.0',
+      private: true,
+      workspaces: ['rawbox-plugin-*', '@*/rawbox-plugin-*'],
+      scripts: {
+        build: 'npm run build --workspaces --if-present',
+        test: 'npm run test --workspaces --if-present',
+        'type-check': 'npm run type-check --workspaces --if-present',
+        lint: 'npm run lint --workspaces --if-present',
+      },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+/**
+ * Resolves whether `cwd` is a Rawbox workspace root (`<workspace>/`) or its
+ * `plugins/` folder (`<workspace>/plugins/`).
+ */
+async function resolveWorkspacePluginsContext(
+  cwd: string,
+): Promise<{ workspaceDir: string; pluginsDir: string } | undefined> {
+  if ((await findWorkspaceDocumentIn(cwd)) !== undefined) {
+    return {
+      workspaceDir: cwd,
+      pluginsDir: path.join(cwd, 'plugins'),
+    };
+  }
+  if (path.basename(cwd) === 'plugins') {
+    const parentDir = path.dirname(cwd);
+    if ((await findWorkspaceDocumentIn(parentDir)) !== undefined) {
+      return {
+        workspaceDir: parentDir,
+        pluginsDir: cwd,
+      };
+    }
   }
   return undefined;
 }
@@ -64,8 +117,13 @@ export async function createPlugin(options: { name?: string | undefined; install
   );
 
   const { pluginName, installDeps } = answers;
-  
-  const targetDir = path.resolve(process.cwd(), pluginName);
+
+  const cwd = process.cwd();
+  const workspaceContext = await resolveWorkspacePluginsContext(cwd);
+  const inWorkspace = workspaceContext !== undefined;
+  const targetDir = workspaceContext
+    ? path.join(workspaceContext.pluginsDir, pluginName)
+    : path.resolve(cwd, pluginName);
 
   const s = p.spinner();
   s.start(`Generating plugin files in ${pc.green(targetDir)}...`);
@@ -80,23 +138,58 @@ export async function createPlugin(options: { name?: string | undefined; install
     
     await copyTemplateFile('plugin/tests/hello-world.test.ts.ejs', path.join(targetDir, 'tests', 'hello-world.test.ts'));
 
+    // In workspace mode, `plugins/` is an npm workspace root (`plugins/package.json`).
+    // Lazily initialize `plugins/package.json` on the first plugin (preserving any
+    // existing edits) and keep `plugins/.npmrc` synced from `<workspace>/.npmrc` so
+    // `npm install` at `plugins/` honours `--registry`.
+    if (workspaceContext) {
+      await fs.mkdir(workspaceContext.pluginsDir, { recursive: true });
+      try {
+        await fs.writeFile(
+          path.join(workspaceContext.pluginsDir, 'package.json'),
+          renderPluginsWorkspacePackageJson(),
+          { encoding: 'utf-8', flag: 'wx' },
+        );
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw e;
+        }
+      }
+
+      try {
+        await fs.copyFile(
+          path.join(workspaceContext.workspaceDir, '.npmrc'),
+          path.join(workspaceContext.pluginsDir, '.npmrc'),
+        );
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw e;
+        }
+      }
+    }
+
     s.stop('Plugin files generated successfully.');
 
     if (installDeps) {
       p.note('Installing dependencies...', 'Install dependencies');
-      let isMonorepo = false;
-      try {
-        const pkg = JSON.parse(await fs.readFile(path.resolve(process.cwd(), 'package.json'), 'utf-8'));
-        if (pkg.workspaces && Array.isArray(pkg.workspaces)) {
-          isMonorepo = true;
+      let installCwd = workspaceContext ? workspaceContext.pluginsDir : targetDir;
+      if (!inWorkspace) {
+        let isMonorepo = false;
+        try {
+          const pkg = JSON.parse(await fs.readFile(path.resolve(cwd, 'package.json'), 'utf-8'));
+          if (pkg.workspaces && Array.isArray(pkg.workspaces)) {
+            isMonorepo = true;
+          }
+        } catch {
+          // No readable package.json here — treat as a standalone (non-monorepo) target.
         }
-      } catch {
-        // No readable package.json here — treat as a standalone (non-monorepo) target.
+        if (isMonorepo) {
+          installCwd = cwd;
+        }
       }
-      const cwd = isMonorepo ? process.cwd() : targetDir;
       
       const installResult = spawnSync('npm', ['install'], {
-        cwd,
+        cwd: installCwd,
         stdio: 'inherit',
       });
 
@@ -106,6 +199,16 @@ export async function createPlugin(options: { name?: string | undefined; install
     }
 
     p.outro(pc.green('✅ Plugin generation complete!'));
+    if (inWorkspace) {
+      const relPluginPath = path.posix.join('plugins', ...pluginName.split('/'));
+      p.log.info(
+        `Build the plugin before verifying or running workflows:\n` +
+          `  npm --prefix plugins run build   # or: cd plugins && npm run build\n\n` +
+          `Reference it in a workflow step:\n` +
+          `  plugin: ${pluginName}\n` +
+          `  specifier: "file:./${relPluginPath}"`,
+      );
+    }
   } catch (error) {
     s.error('Generation failed.');
     p.log.error(pc.red(`Error generating plugin: ${getErrorMessage(error)}`));

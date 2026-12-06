@@ -41,7 +41,7 @@ Before executing the CLI commands within the workspace monorepo, compile the CLI
 ## 3. Step-by-Step Scaffolding Procedure
 
 ### Step 1: Run the Scaffold Command
-To scaffold the plugin non-interactively, execute the `create` command from the root of your project or monorepo, specifying the `--name` (or `-n`) and `--install` (or `--no-install`) options:
+To scaffold a plugin non-interactively, execute the `create` command with `--name` (or `-n`) and `--install` (or `--no-install`):
 
 ```bash
 npx rawbox-cli plugin create --name rawbox-plugin-custom --install
@@ -55,11 +55,13 @@ npx rawbox-cli plugin create
 
 ### Step 2: Parameters and Configurations
 The `plugin create` command supports the following parameters:
-- **`--name` / `-n`** (string): The name of your plugin. It must follow the naming convention `rawbox-plugin-*` (e.g., `rawbox-plugin-custom`).
+- **`--name` / `-n`** (string): The name of your plugin. It must follow the naming convention `rawbox-plugin-*` (e.g., `rawbox-plugin-custom`) or `@scope/rawbox-plugin-*`.
 - **`--install` / `--no-install`** (boolean): Automatically run dependency installation (`npm install`) after scaffolding the files.
 
 > [!NOTE]
-> As implemented in [plugin/create.ts](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/commands/plugin/create.ts), the plugin directory is created directly in the path of command execution (pwd) under the name provided (e.g., `./rawbox-plugin-custom`).
+> As implemented in [plugin/create.ts](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/commands/plugin/create.ts), `plugin create` is workspace-aware:
+> - When run in a workspace root (a directory containing a `kind: Workspace` document) or its `plugins/` directory, it scaffolds into `./plugins/<name>/`, lazily creates `plugins/package.json` as an npm workspace (`"workspaces": ["rawbox-plugin-*", "@*/rawbox-plugin-*"]`), syncs `<workspace>/.npmrc` to `plugins/.npmrc` (if present), and runs `npm install` at `plugins/`.
+> - Otherwise, it scaffolds directly into `./<name>/` in the current working directory.
 
 ---
 
@@ -225,15 +227,15 @@ npm run build
 ```
 This runs `tsc` and outputs build files to the `dist/` directory.
 
-### Local Linking
-To test your plugin locally in a Rawbox project workspace before publishing:
-1. Inside the plugin directory, link it globally:
-   ```bash
-   npm link
+### Local Development in a Workspace
+To use your local plugin in a Rawbox workspace before publishing:
+1. Build your local plugins from the workspace root (`npm --prefix plugins run build`, or `cd plugins && npm run build`; `plugins/package.json` acts as an npm workspace across all `plugins/rawbox-plugin-*` and `plugins/@*/rawbox-plugin-*` packages).
+2. Declare the plugin on a workflow step via `plugin:` and a `file:` `specifier:` pointing at the plugin directory (relative paths resolve against the **workspace directory**, e.g. `specifier: "file:./plugins/rawbox-plugin-custom"` for a workspace-local plugin):
+   ```yaml
+   - label: hello-world
+     plugin: rawbox-plugin-custom
+     specifier: "file:./plugins/rawbox-plugin-custom"
+     operation: operations/hello-world
    ```
-2. Inside your Rawbox project workspace, link the plugin package:
-   ```bash
-   npm link rawbox-plugin-custom
-   ```
-3. Add the plugin dependency to your workspace's `package.json` manually or run `npm install --save-dev ./path-to-plugin`.
+3. Run `npx rawbox-cli workspace setup ./workspace.yaml` (or `npx rawbox-cli run ...`), which symlinks the local plugin into `.rawbox/envs/<hash>/` so future rebuilds take effect immediately. If the workspace defines a `.npmrc` (for `--registry`), `plugin create` and `workspace setup` keep `plugins/.npmrc` and env `.npmrc` synced automatically from `<workspace>/.npmrc`.
 4. Ensure the plugin's `package.json` declares the `"rawbox-plugin"` keyword and exposes the `./contract-registry` subpath under `exports`, so the Runner discovers it correctly.

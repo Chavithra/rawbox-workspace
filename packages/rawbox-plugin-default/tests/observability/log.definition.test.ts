@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { HandlerContext, HostRunEvent } from '@rawbox/plugin';
 import logDefinition from '../../src/observability/log.definition.js';
 
 afterEach(() => {
@@ -71,5 +72,86 @@ describe('log.definition', () => {
     expect(infoSpy).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('routes log events through context.emitRunEvent without calling console.*', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const emitted: HostRunEvent[] = [];
+    const context: HandlerContext = {
+      emitRunEvent: (event) => {
+        emitted.push(event);
+        return true;
+      },
+    };
+
+    const result = await logDefinition.validatedHandler(
+      { level: 'info', message: 'via host', data: { count: 3 } },
+      context,
+    );
+
+    expect(infoSpy).not.toHaveBeenCalled();
+    expect(emitted).toEqual([
+      { event: 'log', level: 'info', message: 'via host', data: { count: 3 } },
+    ]);
+    expect(result.isOk()).toBe(true);
+    if (result.isOk()) {
+      expect(result.value.isOk()).toBe(true);
+    }
+  });
+
+  it('degrades circular data to [unserializable] before passing to context.emitRunEvent', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const emitted: HostRunEvent[] = [];
+    const c: Record<string, unknown> = {};
+    c.self = c;
+
+    await logDefinition.validatedHandler(
+      { level: 'warn', message: 'circular host', data: c },
+      {
+        emitRunEvent: (event) => {
+          emitted.push(event);
+          return true;
+        },
+      },
+    );
+
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(emitted).toEqual([
+      {
+        event: 'log',
+        level: 'warn',
+        message: 'circular host',
+        data: '[unserializable]',
+      },
+    ]);
+  });
+
+  it('falls back to console.<level> when context.emitRunEvent returns false or throws', async () => {
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await logDefinition.validatedHandler(
+      { level: 'debug', message: 'rejected' },
+      { emitRunEvent: () => false },
+    );
+    expect(debugSpy).toHaveBeenCalledOnce();
+    expect(JSON.parse(debugSpy.mock.calls[0]![0] as string)).toMatchObject({
+      level: 'debug',
+      message: 'rejected',
+    });
+
+    await logDefinition.validatedHandler(
+      { level: 'error', message: 'threw' },
+      {
+        emitRunEvent: () => {
+          throw new Error('host failed');
+        },
+      },
+    );
+    expect(errorSpy).toHaveBeenCalledOnce();
+    expect(JSON.parse(errorSpy.mock.calls[0]![0] as string)).toMatchObject({
+      level: 'error',
+      message: 'threw',
+    });
   });
 });

@@ -4,12 +4,15 @@ import sleepDefinition from '../../src/time/sleep.definition.js';
 test('sleep operation should wait for the specified duration', async () => {
   const start = Date.now();
   const ms = 100;
-  const result = await sleepDefinition.handler({ ms });
+  const result = await sleepDefinition.validatedHandler({ ms });
   const duration = Date.now() - start;
 
   expect(result.isOk()).toBe(true);
   if (result.isOk()) {
-    expect(result.value.timestamp).toBeGreaterThanOrEqual(start);
+    expect(result.value.isOk()).toBe(true);
+    if (result.value.isOk()) {
+      expect(result.value.value.timestamp).toBeGreaterThanOrEqual(start);
+    }
   }
   // Allow a small 10ms boundary margin for timer scheduling variances
   expect(duration).toBeGreaterThanOrEqual(ms - 10);
@@ -17,12 +20,15 @@ test('sleep operation should wait for the specified duration', async () => {
 
 test('sleep operation should resolve almost immediately when ms is 0', async () => {
   const start = Date.now();
-  const result = await sleepDefinition.handler({ ms: 0 });
+  const result = await sleepDefinition.validatedHandler({ ms: 0 });
   const duration = Date.now() - start;
 
   expect(result.isOk()).toBe(true);
   if (result.isOk()) {
-    expect(result.value.timestamp).toBeGreaterThanOrEqual(start);
+    expect(result.value.isOk()).toBe(true);
+    if (result.value.isOk()) {
+      expect(result.value.value.timestamp).toBeGreaterThanOrEqual(start);
+    }
   }
   expect(duration).toBeLessThan(25);
 });

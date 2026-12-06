@@ -7,6 +7,7 @@ import type {
   Handler,
   ValidatedHandler,
 } from '../../core/definition/definition-types.js';
+import { resolveHandlerContext } from '../../core/definition/definition-utils.js';
 import type { OperationContract } from '../contract/operation-contract-types.js';
 
 export type HandlerValidator<T extends ObjectSchemaLike> = ReturnType<
@@ -66,7 +67,7 @@ export class OperationDefinition<
     handler: Handler<TError, TInput, TOutput>,
     validatorSet: HandlerValidatorSet<TError, TInput, TOutput>,
   ): ValidatedHandler<TError, TInput, TOutput> {
-    return async (input) => {
+    return async (input, context) => {
       const { inputValidator, outputValidator, errorValidator } = validatorSet;
 
       const inputValidationResult = inputValidator.Check(input);
@@ -79,9 +80,10 @@ export class OperationDefinition<
         );
       }
 
+      const resolvedContext = resolveHandlerContext(context);
       let output;
       try {
-        output = await handler(input);
+        output = await handler(input, resolvedContext);
       } catch (error) {
         return err(new Error('Handler exception: ' + error));
       }

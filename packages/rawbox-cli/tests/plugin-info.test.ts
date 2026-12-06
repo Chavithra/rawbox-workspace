@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as p from '@clack/prompts';
 
-import { resolvePluginLockEntries } from '@rawbox/runner';
+import { resolveDependencyEnvDir, resolvePluginLockEntries } from '@rawbox/runner';
 
 import { pluginInfo } from '../src/commands/plugin/info.js';
 
@@ -215,12 +215,11 @@ function workflowYaml(pluginName: string = FAKE_PLUGIN): string {
 kind: Workflow
 formatVersion: "1.0"
 name: sleep-workflow
-plugins:
-  ${pluginName}: "^1.0.0"
 ${KV_STORAGE}
 steps:
   - label: first-sleep
     plugin: ${pluginName}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -228,6 +227,7 @@ steps:
       timestamp: slept_at
   - label: second-sleep
     plugin: ${pluginName}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -235,6 +235,7 @@ steps:
       timestamp: slept_again_at
   - label: stop
     plugin: ${pluginName}
+    specifier: "^1.0.0"
     operation: control-flow/halt
     inputs:
       reason: halt_reason
@@ -243,10 +244,13 @@ steps:
 
 /** Reads the registry hash the way the command does, for lock fixtures. */
 async function actualRegistryHash(workspaceDirectory: string): Promise<string> {
-  const result = await resolvePluginLockEntries(
-    [FAKE_PLUGIN],
-    path.join(workspaceDirectory, '.rawbox'),
-  );
+  const result = await resolvePluginLockEntries([
+    {
+      plugin: FAKE_PLUGIN,
+      specifier: '^1.0.0',
+      resolveFrom: path.join(workspaceDirectory, '.rawbox'),
+    },
+  ]);
   if (result.isErr()) {
     throw new Error(`fixture could not resolve the fake plugin: ${result.error}`);
   }
@@ -255,13 +259,17 @@ async function actualRegistryHash(workspaceDirectory: string): Promise<string> {
   return entry.registryHash;
 }
 
+/** Writes a lock with one entry per package, at the `^1.0.0` specifier {@link workflowYaml} declares. */
 async function writeLock(
   workspaceDirectory: string,
   plugins: Record<string, { resolved: string; registryHash: string }>,
 ): Promise<void> {
+  const dependencies = Object.fromEntries(
+    Object.entries(plugins).map(([name, entry]) => [name, { '^1.0.0': entry }]),
+  );
   await fs.writeFile(
     path.join(workspaceDirectory, 'rawbox.lock'),
-    JSON.stringify({ version: '1', plugins }, null, 2),
+    JSON.stringify({ version: '1', dependencies }, null, 2),
     'utf-8',
   );
 }
@@ -327,12 +335,11 @@ describe('plugin info — installed package with a matching lock', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: typo-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
 steps:
   - label: typo
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/slep
     inputs:
       ms: sleep_ms
@@ -347,30 +354,10 @@ steps:
     expectFailed();
     const output = reported();
     expect(output).toContain('time/slep ❌ not in registry');
-    expect(output).toContain(`Plugin "${FAKE_PLUGIN}" has no operation "time/slep"`);
+    expect(output).toContain(`Plugin "${FAKE_PLUGIN}" (^1.0.0) has no operation "time/slep"`);
     // The actionable half: the contract keys that do exist.
     expect(output).toContain('./time/sleep.definition.js');
     expect(output).toContain('./control-flow/halt.definition.js');
-  });
-
-  it('flags a package declared in plugins: but referenced by no step', async () => {
-    const scenario = await makeScenario('declared-unused', {
-      workflowYaml: `
-kind: Workflow
-formatVersion: "1.0"
-name: unused-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
-${KV_STORAGE}
-steps: []
-`,
-    });
-    await installFakePlugin(scenario.directory);
-
-    await pluginInfo(scenario.workflowPath);
-
-    expectPassed();
-    expect(reported()).toContain('declared in plugins: but unused');
   });
 });
 
@@ -571,6 +558,92 @@ describe('plugin info — workspace location', () => {
     // Discovery never ran.
     expect(output).not.toContain('Auto-discovered workspace');
   });
+
+  it('prints the env directory computed for each step `(plugin, specifier)`', async () => {
+    const scenario = await makeScenario('env-display', {
+      workflowYaml: workflowYaml(),
+    });
+    await installFakePlugin(scenario.directory);
+
+    await pluginInfo(scenario.workflowPath);
+
+    expectPassed();
+    const envDir = resolveDependencyEnvDir(
+      path.join(scenario.directory, '.rawbox'),
+      { plugin: FAKE_PLUGIN, specifier: '^1.0.0' },
+      scenario.directory,
+    );
+    expect(path.dirname(envDir)).toBe(path.join(scenario.directory, '.rawbox', 'envs'));
+    expect(reported()).toContain(`Env:           ${envDir}`);
+  });
+
+  it('renders two distinct blocks with distinct Env paths when one workflow uses two specifiers of the same plugin', async () => {
+    const scenario = await makeScenario('multi-specifier-display', {
+      workflowYaml: `
+kind: Workflow
+formatVersion: "1.0"
+name: multi-specifier-workflow
+${KV_STORAGE}
+steps:
+  - label: first-sleep
+    plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
+    operation: time/sleep
+    inputs:
+      ms: sleep_ms
+    outputs:
+      timestamp: slept_at
+  - label: stop
+    plugin: ${FAKE_PLUGIN}
+    specifier: "^2.0.0"
+    operation: control-flow/halt
+    inputs:
+      reason: halt_reason
+`,
+    });
+    await installFakePlugin(scenario.directory);
+
+    await pluginInfo(scenario.workflowPath);
+
+    expectPassed();
+    const targetFolder = path.join(scenario.directory, '.rawbox');
+    const envV1 = resolveDependencyEnvDir(
+      targetFolder,
+      { plugin: FAKE_PLUGIN, specifier: '^1.0.0' },
+      scenario.directory,
+    );
+    const envV2 = resolveDependencyEnvDir(
+      targetFolder,
+      { plugin: FAKE_PLUGIN, specifier: '^2.0.0' },
+      scenario.directory,
+    );
+    expect(envV1).not.toBe(envV2);
+
+    const output = reported();
+    expect(output).toContain(`Env:           ${envV1}`);
+    expect(output).toContain(`Env:           ${envV2}`);
+    expect(output).toContain('^1.0.0');
+    expect(output).toContain('^2.0.0');
+    expect(output).toContain('time/sleep ✅');
+    expect(output).toContain('control-flow/halt ✅');
+  });
+
+  it('prints no env directory for a workflow declaring no dependencies', async () => {
+    const scenario = await makeScenario('env-display-empty', {
+      workflowYaml: `
+kind: Workflow
+formatVersion: "1.0"
+name: empty-workflow
+${KV_STORAGE}
+steps: []
+`,
+    });
+
+    await pluginInfo(scenario.workflowPath);
+
+    expect(reported()).toContain('declares no plugins');
+    expect(reported()).not.toContain('Env:');
+  });
 });
 
 describe('plugin info — document faults', () => {
@@ -591,35 +664,22 @@ stepList: []
     expect(reported()).toContain('kind: Workflow');
   });
 
-  it('reports a step naming a plugin the workflow never declares', async () => {
-    const scenario = await makeScenario('undeclared-plugin', {
+  it('rejects a workflow carrying a top-level `dependencies:` field', async () => {
+    const scenario = await makeScenario('rejected-top-level-dependencies', {
       workflowYaml: `
 kind: Workflow
 formatVersion: "1.0"
-name: undeclared-workflow
-plugins:
+name: legacy-dependencies
+dependencies:
   ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
-steps:
-  - label: stray
-    plugin: rawbox-plugin-typo
-    operation: time/sleep
-    inputs:
-      ms: sleep_ms
+steps: []
 `,
     });
-    await installFakePlugin(scenario.directory);
 
     await pluginInfo(scenario.workflowPath);
 
-    // The schema cannot catch this: `plugin:` is just a string.
     expectFailed();
-    const output = reported();
-    expect(output).toContain(
-      'Step(s) reference plugin "rawbox-plugin-typo", which the workflow does not declare',
-    );
-    // The ground rule: an unmatched `plugin:` lists what *was* declared.
-    expect(output).toContain(`"${FAKE_PLUGIN}"`);
-    expect(output).toContain('undeclared plugin reference(s)');
+    expect(reported()).toContain('dependencies');
   });
 });

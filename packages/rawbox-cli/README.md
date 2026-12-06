@@ -1,7 +1,7 @@
 # rawbox-cli
 
 `rawbox-cli` is the command-line utility for the Rawbox Framework. It provides scaffolding
-templates (projects, plugins, operations, workspaces) and workflow runtime commands
+templates (workspaces, plugins, operations) and workflow runtime commands
 (verification, locking, environment setup, execution, registry hashing).
 
 Scaffolded configuration is emitted as annotated **YAML**. The format is defined over the
@@ -17,13 +17,12 @@ actions for a resource.
 
 | Command | Purpose |
 | --- | --- |
-| `project create` | Scaffold a standalone Rawbox monorepo. |
-| `plugin create` | Scaffold a plugin package. |
+| `workspace create` | Scaffold a self-contained workspace with a runnable example workflow, `plugins/`, and `.agents/skills/`. |
+| `plugin create` | Scaffold a plugin package (into `./plugins/<name>/` inside a workspace, or `./<name>/` outside one). |
 | `plugin info <file>` | Report what a workflow's plugins resolved to. |
 | `operation create` | Add an operation to an existing plugin. |
-| `workspace create` | Scaffold a workspace with a runnable example workflow. |
 | `workspace verify <file>` | Validate a workspace document. |
-| `workspace setup <workspace-path> [target-folder]` | Install the declared plugins. |
+| `workspace setup <workspace-path> [target-folder]` | Install each distinct `(plugin, specifier)` pair into its own env. |
 | `workflow verify <file>` | Deep-verify a workflow against its plugin registries. |
 | `workflow lock <file>` | Write/refresh the workspace `rawbox.lock`. |
 | `run <workflow>` | Execute a workflow, auto-installing missing plugins first (alias for `workflow run`). |
@@ -43,25 +42,41 @@ actions for a resource.
 
 ### 1.1. Scaffolding Commands
 
-#### A. Initialize a Project (`project create`)
-Generates a recommended npm-workspaces monorepo. `npm` is enforced as the sole package
-manager. Dependencies are installed by default; pass `--no-install` to skip.
+#### A. Create a Workspace (`workspace create`)
+Scaffolds a self-contained workspace — `workspace.yaml`, a runnable example workflow, a
+`plugins/` directory (`plugins/.gitkeep`), bundled `.agents/skills/` (`--no-skills` to omit),
+and a `.gitignore` covering `.rawbox/` (the gitignored, machine-owned folder
+`workspace setup` installs dependency envs into and a run writes its LMDB data under —
+§1.3.A) along with `node_modules/`, `dist/`, and `*.tsbuildinfo` for local plugins. The
+workspace lands in `workspaces/<name>` when the current directory's `package.json` declares
+npm `workspaces`, and in `<name>` otherwise; the example workflow always gets a published
+registry range as its plugin specifier, never a `file:` one — even when scaffolded inside
+this monorepo, where the first run's auto-setup therefore asks the npm registry for it; a
+workflow inside the monorepo uses a `file:` specifier pointing at the local package instead
+(CONTRIBUTING.md).
 ```bash
-rawbox-cli project create --name rawbox-project-example --package-manager npm
+rawbox-cli workspace create --name live-trading --workflows ./workflows/example.workflow.yaml
 ```
 
-Pass `--registry <url>` to also write an `.npmrc` at the project root routing the
-`@rawbox` scope to that registry — a local Verdaccio, a corporate proxy — while every
-third-party package keeps resolving from npmjs
-([CONTRIBUTING.md §4](../../CONTRIBUTING.md#4-testing-what-a-consumer-gets)). The URL
-must be `http://` or `https://`; without the flag, no `.npmrc` is written.
+Pass `--registry <url>` to also write an `.npmrc` beside the generated `workspace.yaml`,
+routing the `@rawbox` scope to that registry — a local Verdaccio, a corporate proxy — while
+every third-party package keeps resolving from npmjs
+([CONTRIBUTING.md §4](../../CONTRIBUTING.md#4-testing-what-a-consumer-gets)). `workspace setup`
+(and a run's auto-setup) copies that file into each dependency env and syncs it to
+`plugins/.npmrc` (or legacy `plugins/<name>/.npmrc`) before installing, so the scaffolded
+registry governs every install rawbox performs for the workspace. The URL must be
+`http://` or `https://`; without the flag, no `.npmrc` is written.
 ```bash
-rawbox-cli project create --name rawbox-project-example --registry http://localhost:4873
+rawbox-cli workspace create --name live-trading --registry http://localhost:4873
 ```
 
 #### B. Create a Plugin (`plugin create`)
 Scaffolds a new plugin directory with base dependencies, TypeScript config, and contract
-registry boilerplate.
+registry boilerplate. When run in a directory containing a `kind: Workspace` document (or its
+`plugins/` directory), the plugin is placed inside `./plugins/<name>/`, `plugins/package.json`
+is lazily initialized as an npm workspace (`"workspaces": ["rawbox-plugin-*", "@*/rawbox-plugin-*"]`),
+`<workspace>/.npmrc` (if present) is synced to `plugins/.npmrc`, and `npm install` runs at
+`plugins/`; outside a workspace, it lands in `./<name>/`.
 ```bash
 rawbox-cli plugin create --name rawbox-plugin-example --no-install
 ```
@@ -71,27 +86,6 @@ Scaffolds a new type-safe operation handler inside an existing plugin and regist
 contract.
 ```bash
 rawbox-cli operation create --name sum-numbers
-```
-
-#### D. Create a Workspace (`workspace create`)
-Scaffolds a declarative workspace — `workspace.yaml`, a runnable example workflow, a
-`logs/` directory, and a `.gitignore` covering `.rawbox/` (the gitignored, machine-owned
-folder `workspace setup` installs plugins into and a run writes its LMDB data under —
-§1.3.A). The workspace lands in `workspaces/<name>` when the current directory's
-`package.json` declares npm `workspaces`, and in `<name>` otherwise; the example workflow
-always gets a published registry range as its plugin specifier, never a `file:` one — even
-when scaffolded inside this monorepo, where a run's auto-setup still resolves it with no
-install by walking up to the hoisted sibling package (CONTRIBUTING.md).
-```bash
-rawbox-cli workspace create --name live-trading --workflows ./workflows/example.workflow.yaml
-```
-
-Pass `--registry <url>` to also write an `.npmrc` beside the generated `workspace.yaml`,
-routing the `@rawbox` scope to that registry. `workspace setup` (and a run's auto-setup)
-copies that file into the target folder before every install, so the scaffolded registry
-governs every install rawbox performs for the workspace.
-```bash
-rawbox-cli workspace create --name live-trading --registry http://localhost:4873
 ```
 
 ---
@@ -169,7 +163,8 @@ rawbox-cli workflow verify workspaces/live-trading/workflows/example.workflow.ya
 #### C. Plugin Report (`plugin info`)
 Reports each package a workflow declares: its specifier, resolved version, install status,
 contract-registry hash with `rawbox.lock` agreement, and the operations the workflow
-references from it. This is the first command to reach for when a plugin will not resolve.
+references from it, and prints the env directory (`<target folder>/envs/<hash>/`) it
+resolved from. This is the first command to reach for when a plugin will not resolve.
 ```bash
 rawbox-cli plugin info workspaces/live-trading/workflows/example.workflow.yaml
 ```
@@ -186,11 +181,29 @@ rawbox-cli registry hash ./packages/rawbox-plugin-example/dist/contract-registry
 ### 1.3. Runtime Commands
 
 #### A. Workspace Initialization (`workspace setup`)
-Splices every workflow's `plugins:` map into a generated `package.json` and runs one
-`npm install`.
+Collects every step-declared `(plugin, specifier)` pair across the workspace's
+workflows and installs each distinct pair into its own env,
+`<target folder>/envs/<hash>/`: a generated `package.json` holding `{ [plugin]:
+normalizedSpecifier }`, a copy of the workspace's `.npmrc`, and one `npm install`.
+Steps or workflows with identical `(plugin, specifier)` pairs share one env; steps or
+workflows declaring different specifiers for the same package get separate envs, so
+neither versions nor peers collide. `<target folder>/package.json` is never touched. It
+prints one line per env (`envs/<hash>  <plugin>@<specifier>  (<workflow paths>)`) and
+every env it pruned.
 
-`run` / `workflow run` already do this automatically when a declared plugin does not
-resolve (§1.3.C, "Auto-setup"), so this command is no longer a required step before a
+Each env is installed under that env's `.rawbox-setup.lock`, the same lock a run's
+auto-setup takes, so `workspace setup` and concurrent runs never install into one env at the
+same time. An install failure names the env hash and the workflows using it; every env is
+still attempted, so one pass reports every broken declaration.
+
+| Flag | Effect |
+| --- | --- |
+| `--concurrency <n>` | How many env installs run at once (positive integer, default `2`). |
+| `--no-prune` | Keep envs no workflow references. By default, once every install succeeded, such `envs/<hash>/` directories are deleted, skipping any holding a `.rawbox-setup.lock`. |
+| `--install-links` | Copy `file:` plugins instead of linking them — see below. |
+
+`run` / `workflow run` already do this automatically for the envs a workflow needs
+(§1.3.C, "Auto-setup"), so this command is no longer a required step before a
 first run. Reach for it directly when you want explicit control over *when* the install
 happens (e.g. as a separate CI step, ahead of `workflow lock`) or *how* (`--install-links`,
 a non-default `target-folder`) — `run --setup` covers the common "reinstall now" case
@@ -204,10 +217,9 @@ without a second command.
 | 2 | `targetFolder:` in `workspace.yaml`, resolved relative to that file |
 | 3 | `<workspace directory>/.rawbox` (default) |
 
-Whatever it resolves to is the *first* place `workflow run` looks for a plugin, ahead of
-the workspace directory and the process cwd. That is what makes setup and run agree: a
-plugin installed only into a separate target folder used to be unresolvable from any cwd
-but that folder.
+Each `(plugin, specifier)` env under it is the *first* place `workflow run` looks for
+that plugin, ahead of the target folder itself, the workspace directory and the process cwd.
+That is what makes setup and run agree.
 
 `.rawbox/` is gitignored and machine-owned — `workspace create` writes the `.gitignore`
 entry for it — so the default install never lands `package.json`/`node_modules` beside the
@@ -215,21 +227,24 @@ authored `workspace.yaml`. `rawbox.lock` is the one exception: it stays next to
 `workspace.yaml` because it is committed.
 
 ```bash
-# Default: install into <workspace directory>/.rawbox, where a run already resolves plugins from
+# Default: install into <workspace directory>/.rawbox/envs/<hash>/, where a run resolves plugins from
 rawbox-cli workspace setup workspaces/live-trading/workspace.yaml
 
 # Or name a separate folder
 rawbox-cli workspace setup workspaces/live-trading/workspace.yaml ./target-run-dir
+
+# Four installs at once, keeping envs no workflow references any more
+rawbox-cli workspace setup workspaces/live-trading/workspace.yaml --concurrency 4 --no-prune
 
 # Portable, not live — see below
 rawbox-cli workspace setup workspaces/live-trading/workspace.yaml ./target-run-dir --install-links
 ```
 
 npm treats a `file:` dependency as a **link**: it symlinks the package and does not install
-that package's own dependencies into the target. That is the default here on purpose —
+that package's own dependencies into the env. That is the default here on purpose —
 rebuild a locally developed plugin and the next run picks it up, with no second setup. Pass
 `--install-links` to make npm copy the package and install its dependencies instead,
-producing a target folder you can move to a machine that never installed the plugin. The
+producing envs you can move to a machine that never installed the plugin. The
 trade is that the copy is a snapshot: re-run setup after every plugin change.
 
 > [!WARNING]
@@ -247,9 +262,11 @@ trade is that the copy is a snapshot: re-run setup after every plugin change.
 > read. Publishing `@rawbox/plugin` is what would actually change this.
 
 #### B. Lock Plugin Resolution (`workflow lock`)
-Resolves every plugin the workflow declares and writes `rawbox.lock` next to
-`workspace.yaml`. The workflow file is never modified. Re-run it after any contract change,
-which alters a plugin's registry hash.
+Resolves every `(plugin, specifier)` declared by the workflow's steps from its own env and
+writes `rawbox.lock` (version `1`) next to `workspace.yaml`, keyed by package name, then by
+specifier: steps or workflows pinning different specifiers of one package get one entry
+each, and locking one workflow keeps its siblings' entries. The workflow file is never
+modified. Re-run it after any contract change, which alters a plugin's registry hash.
 ```bash
 rawbox-cli workflow lock workspaces/live-trading/workflows/example.workflow.yaml
 ```
@@ -278,34 +295,36 @@ carrying the segment numbers and the bounds in force; the ones that *deleted* hi
 `severity: "warn"` and print one line in the terminal. Both bounds come from the workspace
 document's `logs.rotate:` block (FORMAT.md, "`logs.rotate`").
 
-**Auto-setup.** Before attempting the run, every plugin the workflow declares under
-`plugins:` is checked against the same resolution bases the run itself will use (the
-resolved target folder, the workspace directory, the process cwd). If any do not resolve,
-`run` installs them first — the equivalent of `workspace setup` into the resolved target
-folder — reports where it installed, and then proceeds. A workspace that has never had
-`workspace setup` run against it still executes successfully on the first try. Two flags
-control this:
+**Auto-setup.** Before attempting the run, `run` checks each distinct `(plugin, specifier)`
+pair referenced by the workflow's steps against its own env, `<target folder>/envs/<hash>/`.
+The env needs setup when its `.rawbox-env-ready.json` marker is missing — written only after
+an install succeeded — or when that plugin does not resolve from it. Name resolution alone is
+not enough: after a specifier changes, the package name may still resolve from an older
+install or a hoisted copy, and the run would silently use the wrong version. When setup is
+needed, `run` installs only that `(plugin, specifier)` into its env, reports where, and
+then proceeds — a sibling workflow's broken declaration never blocks it. A workflow with no
+steps has no env and skips this step. A workspace that has never had `workspace setup` run
+against it still executes successfully on the first try. Two flags control this:
 
 | Flag | Effect |
 | --- | --- |
-| *(default)* | Auto-installs only when one or more declared plugins do not already resolve. |
+| *(default)* | Auto-installs only when a required env is not ready. |
 | `--no-setup` | Never auto-installs; a missing plugin fails the run exactly as it always has. |
-| `--setup` | Forces a reinstall unconditionally, even when everything already resolves. |
+| `--setup` | Forces a reinstall unconditionally, even when the env is already ready. |
 
-**Concurrent runs of one workspace never race the install.** Starting several
-workflows of the same workspace at once — the normal way to run a
-multi-workflow system — used to mean every process independently found the
-same plugin missing and called `npm install` into the same target folder at
-the same time, which npm does not tolerate. Auto-setup now takes an exclusive
-lock, `<target folder>/.rawbox-setup.lock`, before checking or installing
-anything: exactly one process ever runs the install, and every other one
-waits for it to finish, re-checks resolution, and proceeds without installing
-a second time unless it still needs a plugin the winner did not install (e.g.
-two workflows declaring different plugin sets). A lock left behind by a
-process that died mid-install is detected as stale (its pid, or that pid's
-start time, no longer matches a live process — the same check `runs list`
-uses for crash detection) and taken over automatically. `--no-setup` never
-touches the lock at all; `--setup` still honors it.
+**Concurrent runs never race the install.** Starting several workflows of the
+same workspace at once — the normal way to run a multi-workflow system — would
+otherwise mean processes sharing a `(plugin, specifier)` pair found the same env
+missing and called `npm install` into it at the same time, which npm does not
+tolerate. Auto-setup takes an exclusive per-env lock,
+`<target folder>/envs/<hash>/.rawbox-setup.lock`, before installing: exactly
+one process runs the install, and every other one waits for it to finish,
+re-checks the env, and proceeds without installing a second time. Different
+`(plugin, specifier)` pairs lock different envs and install in parallel. `workspace setup`
+takes the same lock per env. A lock left behind by a process that died mid-install is
+detected as stale (its pid, or that pid's start time, no longer matches a live process — the
+same check `runs list` uses for crash detection) and taken over automatically. `--no-setup`
+never touches the lock at all; `--setup` still honors it.
 
 ```bash
 # Workspace auto-discovered, logs land under workspaces/live-trading/.rawbox/logs/example/
@@ -946,24 +965,24 @@ while following joins the merge automatically — `--run`'s explicit list never 
 
 ```bash
 rawbox-cli workspace create --name live-trading
-rawbox-cli workspace verify workspaces/live-trading/workspace.yaml
-rawbox-cli workflow verify workspaces/live-trading/workflows/example.workflow.yaml
-rawbox-cli workflow lock workspaces/live-trading/workflows/example.workflow.yaml
-rawbox-cli workflow run workspaces/live-trading/workflows/example.workflow.yaml
+cd live-trading
+rawbox-cli workspace verify ./workspace.yaml
+rawbox-cli workflow verify ./workflows/launch.workflow.yaml
+rawbox-cli workflow lock ./workflows/launch.workflow.yaml
+rawbox-cli workflow run ./workflows/launch.workflow.yaml
 ```
 
-`workspace setup` is not in this list: `workflow run` installs any plugin that does not
-already resolve before running (§1.3.A/C). Add it back explicitly when you want the
+`workspace setup` is not in this list: `workflow run` installs the workflow's env when it is
+not ready before running (§1.3.A/C). Add it back explicitly when you want the
 install to happen as its own step — e.g. before `workflow lock`, or in CI ahead of time.
 
 ---
 
 ## 3. Bundled Assistant Skills
 
-`project create` also writes `.agents/skills/`, teaching AI code assistants this project's
-conventions: plugin creation, operation creation, workflow creation, and how the overall
-layout fits together. The skill sources live in
-[`src/templates/skills/`](src/templates/skills/).
+`workspace create` also writes `.agents/skills/` (pass `--no-skills` to omit), teaching AI
+code assistants Rawbox's conventions: workspace setup, plugin creation, operation creation,
+and workflow creation. The skill sources live in [`src/templates/skills/`](src/templates/skills/).
 
 ---
 
@@ -978,7 +997,7 @@ npm run build
 
 > [!IMPORTANT]
 > The repo-root `npm run build:all` is `tsc --build`, which compiles the TypeScript and
-> **nothing else**. The scaffolding templates `project create`, `plugin create` and
+> **nothing else**. The scaffolding templates `workspace create`, `plugin create` and
 > `operation create` read from `dist/templates/` are copied only by this package's own
 > `build` script, so run it (`npm run build --workspace @rawbox/cli`) after a fresh clone.
 

@@ -101,6 +101,48 @@ afterAll(async () => {
   await fs.rm(tempDir, { recursive: true, force: true });
 });
 
+describe('bundled SKILL.md copies', () => {
+  const ALL_SKILL_LIST = [
+    'rawbox-workspace-creation',
+    'rawbox-plugin-creation',
+    'rawbox-operation-creation',
+    'rawbox-workflow-creation',
+  ] as const;
+
+  it.each(ALL_SKILL_LIST)(
+    'keeps .agents/skills/%s and cli template byte-identical',
+    async (skill) => {
+      const [repoCopy, templateCopy] = await Promise.all([
+        fs.readFile(path.join(repoRoot, '.agents', 'skills', skill, 'SKILL.md'), 'utf-8'),
+        fs.readFile(
+          path.join(repoRoot, 'packages', 'rawbox-cli', 'src', 'templates', 'skills', skill, 'SKILL.md'),
+          'utf-8',
+        ),
+      ]);
+      expect(repoCopy).toBe(templateCopy);
+    },
+  );
+
+  it('does not retain removed rawbox-project-creation skill in either tree', async () => {
+    await expect(
+      fs.access(path.join(repoRoot, '.agents', 'skills', 'rawbox-project-creation')),
+    ).rejects.toThrow();
+    await expect(
+      fs.access(
+        path.join(
+          repoRoot,
+          'packages',
+          'rawbox-cli',
+          'src',
+          'templates',
+          'skills',
+          'rawbox-project-creation',
+        ),
+      ),
+    ).rejects.toThrow();
+  });
+});
+
 describe('rawbox-workflow-creation SKILL.md', () => {
   it('keeps both copies byte-identical', async () => {
     const [first, second] = await Promise.all(

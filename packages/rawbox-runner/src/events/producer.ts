@@ -36,10 +36,9 @@
  * wall-clock time in the step, not about the handler function in isolation.
  */
 
-import {
-  setRunEventChannel,
-  type HostRunEvent,
-  type RunEventChannel,
+import type {
+  HandlerContext,
+  HostRunEvent,
 } from '@rawbox/plugin/core';
 
 import type { MachineContext } from '../machine/machine-types.js';
@@ -181,15 +180,21 @@ export interface RunEventProducerInput {
  *   .seedOverrideApplied(applicationList) // -> seed.override.applied, when non-empty
  *   .setStepDescriptorList(…)          // once the document is resolved
  *   .storageSeed(seedList, durationMs) // -> storage.seed
- *   .installLogChannel()               // workflow-authored log/step.progress lines join the stream
  *   .observe(snapshot)                 // per machine transition -> step.start / step.end
  *                                       //   (also starts/stops the run.heartbeat timer per step)
+ *   .createStepHandlerContext()        // per step execution -> revocable HandlerContext
  *   .logRotate(info)                   // -> log.rotate, whenever the main NDJSON log rolls
  *                                       //   (called by the sink itself, not by run-workflow.ts)
  *   .end(outcome, error?)              // -> run.end
- *   .close()                           // uninstalls the channel, stops the timer, closes sinks
+ *   .close()                           // stops the timer, closes sinks
  * ```
  */
+export interface StepHandlerContextHandle {
+  /** Step-scoped {@link HandlerContext} handed to `validatedHandler`. */
+  readonly context: HandlerContext;
+  /** Revokes this handle so late `emitRunEvent` calls return `false`. */
+  revoke(): void;
+}
 export class RunEventProducer {
   /**
    * The run's correlation id, on every event as `run_id`.
@@ -235,9 +240,6 @@ export class RunEventProducer {
    * with no `step.end`, followed by the interrupted `run.end`.
    */
   private interrupted = false;
-
-  private channelInstalled = false;
-  private previousChannel: RunEventChannel | undefined;
 
   constructor({ runId, sinkList, heartbeatMs }: RunEventProducerInput) {
     this.runId = runId;
@@ -700,12 +702,18 @@ export class RunEventProducer {
     this.emitter.emit(event);
   }
 
-  // -- The plugin channel --------------------------------------------------
+  // -- Per-step HandlerContext ---------------------------------------------
 
   /**
-   * Installs the ambient host channel, so a definition that emits a `log` or
-   * `step.progress` event lands in this stream instead of on `console` (or
-   * nowhere, for `step.progress`, which has no standalone fallback).
+   * Creates a step-scoped, revocable {@link HandlerContext} pinned to the
+   * currently in-flight step execution.
+   *
+   * `runActor` obtains one right before invoking a step's handler and calls
+   * `revoke()` in its `finally` block (covering both normal completion and
+   * `timeoutMs` expiry). Even when an interrupt skips `finally`, the handle also
+   * checks `this.inFlight === capturedInFlight` and `!this.runEndEmitted`, so an
+   * orphaned handler can never misattribute late events to a later step or write
+   * to a closed run.
    *
    * The runner recognises **the event kinds it owns**, never the plugin that
    * sent them: any definition of any package may emit `{ event: "log", … }`
@@ -714,24 +722,28 @@ export class RunEventProducer {
    * emitter — from being special-cased anywhere in the runner
    * (OBSERVABILITY.md, "Event kinds").
    */
-  installLogChannel(): void {
-    if (this.channelInstalled) {
-      return;
-    }
-    this.previousChannel = setRunEventChannel({
-      emit: (hostEvent: HostRunEvent) => this.acceptHostEvent(hostEvent),
-    });
-    this.channelInstalled = true;
-  }
+  createStepHandlerContext(): StepHandlerContextHandle {
+    const capturedInFlight = this.inFlight;
+    let revoked = false;
 
-  /** Restores whatever channel was installed before {@link installLogChannel}. */
-  uninstallLogChannel(): void {
-    if (!this.channelInstalled) {
-      return;
-    }
-    setRunEventChannel(this.previousChannel);
-    this.channelInstalled = false;
-    this.previousChannel = undefined;
+    return {
+      context: {
+        emitRunEvent: (hostEvent: HostRunEvent): boolean => {
+          if (
+            revoked ||
+            this.runEndEmitted ||
+            this.inFlight !== capturedInFlight
+          ) {
+            return false;
+          }
+          this.acceptHostEvent(hostEvent, capturedInFlight?.step);
+          return true;
+        },
+      },
+      revoke: (): void => {
+        revoked = true;
+      },
+    };
   }
 
   /**
@@ -739,13 +751,13 @@ export class RunEventProducer {
    * specific validator, or drops it when the kind is not one this runner
    * owns.
    */
-  private acceptHostEvent(hostEvent: HostRunEvent): void {
+  private acceptHostEvent(hostEvent: HostRunEvent, step?: RunEventStep): void {
     if (hostEvent.event === RUN_EVENT.LOG) {
-      this.acceptLogEvent(hostEvent);
+      this.acceptLogEvent(hostEvent, step);
       return;
     }
     if (hostEvent.event === RUN_EVENT.STEP_PROGRESS) {
-      this.acceptStepProgressEvent(hostEvent);
+      this.acceptStepProgressEvent(hostEvent, step);
       return;
     }
   }
@@ -758,7 +770,7 @@ export class RunEventProducer {
    * rather than written, because a malformed line in an NDJSON file breaks
    * every reader of that file, not just the line.
    */
-  private acceptLogEvent(hostEvent: HostRunEvent): void {
+  private acceptLogEvent(hostEvent: HostRunEvent, step?: RunEventStep): void {
     const level = hostEvent['level'];
     const message = hostEvent['message'];
     if (!isLogLevel(level) || typeof message !== 'string') {
@@ -771,7 +783,7 @@ export class RunEventProducer {
       level,
       message,
       ...('data' in hostEvent ? { data: hostEvent['data'] } : {}),
-      ...(this.inFlight ? { step: this.inFlight.step } : {}),
+      ...(step ? { step } : {}),
       ...(severity === undefined ? {} : { severity }),
     };
     this.emitter.emit(event);
@@ -783,7 +795,7 @@ export class RunEventProducer {
    * unlike `log`, a progress line may carry only `data` and say nothing in
    * words, so an absent `message` is fine and a non-string one is dropped.
    */
-  private acceptStepProgressEvent(hostEvent: HostRunEvent): void {
+  private acceptStepProgressEvent(hostEvent: HostRunEvent, step?: RunEventStep): void {
     const message = hostEvent['message'];
     if (message !== undefined && typeof message !== 'string') {
       return;
@@ -793,7 +805,7 @@ export class RunEventProducer {
       ...this.envelope(RUN_EVENT.STEP_PROGRESS),
       ...(typeof message === 'string' ? { message } : {}),
       ...('data' in hostEvent ? { data: hostEvent['data'] } : {}),
-      ...(this.inFlight ? { step: this.inFlight.step } : {}),
+      ...(step ? { step } : {}),
     };
     this.emitter.emit(event);
   }
@@ -801,14 +813,12 @@ export class RunEventProducer {
   // -- Teardown ------------------------------------------------------------
 
   /**
-   * Uninstalls the channel, stops any running heartbeat, then flushes and
-   * closes every sink.
+   * Stops any running heartbeat, then flushes and closes every sink.
    *
    * Always awaited in a `finally`, so a throw anywhere in the run still leaves
    * the log files complete, the timer cleared, and any exporter shut down.
    */
   async close(): Promise<void> {
-    this.uninstallLogChannel();
     this.stopHeartbeat();
     await this.emitter.close();
   }

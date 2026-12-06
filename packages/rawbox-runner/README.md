@@ -66,8 +66,8 @@ workspace.
 ```yaml
 kind: Workspace
 name: data-processing-workspace
-# Optional. Where `workspace setup` installs plugins and where a run resolves
-# them from, relative to this file. Defaults to <this directory>/.rawbox.
+# Optional. Where `workspace setup` installs dependency envs and where a run
+# resolves plugins from, relative to this file. Defaults to <this directory>/.rawbox.
 # targetFolder: ./target
 workflowPathList:
   - ./workflows/throttle-ops.workflow.yaml
@@ -92,8 +92,10 @@ The install/resolution folder is picked by `resolveTargetFolder`, highest preced
 the `target-folder` CLI argument, then `targetFolder:` in this document (resolved against
 the workspace directory), then `<workspace directory>/.rawbox` — a gitignored, machine-owned
 folder that also holds the LMDB data directory the runner writes to. It is safe to delete:
-`workspace setup` and a run's auto-setup regenerate it. `rawbox.lock` deliberately stays
-outside it, next to `workspace.yaml`, because it is committed rather than ephemeral.
+`workspace setup` and a run's auto-setup regenerate it. Each distinct `(plugin, specifier)`
+pair is installed into its own env, `<target folder>/envs/<hash>/`, and
+`<target folder>/package.json` is never touched. `rawbox.lock` deliberately stays outside it,
+next to `workspace.yaml`, because it is committed rather than ephemeral.
 
 ### 1.1. Implicit (workspace-less) workspaces
 
@@ -295,21 +297,15 @@ every level so a mistyped or misspelt bound is reported as the unknown property 
 
 ## 2. Workflow Definition
 
-A workflow is a **format 1.0** document. Steps name a **package** and an **operation
-path**; they never carry a registry hash. The hash lives in the generated `rawbox.lock`
-(§3), which is why a contract change does not require rewriting workflows.
+A workflow is a **format 1.0** document. Steps name a **package**, its npm **specifier**,
+and an **operation path**; they never carry a registry hash. The hash lives in the generated
+`rawbox.lock` (§3), which is why a contract change does not require rewriting workflows.
 
 ```yaml
 kind: Workflow
 formatVersion: "1.0"
 name: throttle-ops
 description: "Throttle a loop to a fixed rate."
-
-# Package name -> npm dependency specifier, exactly the shape of `dependencies`
-# in a package.json. A relative `file:` specifier resolves against the
-# workspace directory, not against this file.
-plugins:
-  "@rawbox/rawbox-plugin-default": "^0.1.0"
 
 # A strategy describes a box, so it is declared once per key and never repeated
 # on a step. A key resolves as
@@ -330,6 +326,7 @@ storage:
 steps:
   - label: throttle-step
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"                # npm dependency specifier (relative file: resolves against workspace dir)
     operation: time/workflow-throttle    # -> ./time/workflow-throttle.definition.js
     inputs:
       ms: throttle_ms                    # short form: just the storage key
@@ -456,21 +453,26 @@ declares no byte model has its keys **named and excluded** from the totals rathe
 
 ## 3. `rawbox.lock`
 
-`npx rawbox-cli workflow lock <workflow>` resolves every declared package and writes
-`rawbox.lock` next to `workspace.yaml`. It is keyed by package name at the **workspace**
-level, so workflows sharing a plugin share one entry, and the workflow file is never
-modified.
+`npx rawbox-cli workflow lock <workflow>` resolves every `(plugin, specifier)` declared by
+the workflow's steps from its own env and writes `rawbox.lock` next to `workspace.yaml`.
+It is keyed by package name, then by canonical specifier, at the **workspace** level:
+steps or workflows declaring the same specifier share one entry, pinning different
+specifiers of one package gets one entry each, and the workflow file is never modified. A
+relative `file:` specifier is keyed slash-normalized but unresolved, so the committed lock
+matches on every machine.
 
 ```yaml
 version: "1"
-plugins:
+dependencies:
   "@rawbox/rawbox-plugin-default":
-    resolved: "0.1.0"
-    registryHash: "92837f61c312…"
+    "^0.1.0":
+      resolved: "0.1.0"
+      registryHash: "92837f61c312…"
 ```
 
-An absent lock means "resolve whatever is installed". A present entry is enforced at load:
-a hash mismatch fails the run, naming the package and telling you to re-lock.
+An absent lock means "resolve whatever is installed". A present entry is enforced at load,
+matched by package name and canonical specifier: a hash mismatch fails the run, naming the
+package and telling you to re-lock.
 
 ---
 
@@ -592,18 +594,26 @@ and, in buffered mode, the tail of the stream unwritten.
 ### 4.2. Where workflow-authored `log` lines come from
 
 `observability/log` in `@rawbox/rawbox-plugin-default` does not write to
-`console` when it has a host. It calls `emitRunEvent({ event: 'log', … })` from
-`@rawbox/plugin`, which hands the payload to whatever channel the host installed
-— an ambient, process-wide slot addressed by a `Symbol.for` key, so a plugin
-resolved from a workspace's `.rawbox/node_modules` reaches the same slot as the
-runner. `runWorkflowInstance` installs a channel for the duration of a run and
-removes it afterwards.
+`console` when it has a host. It calls `context.emitRunEvent({ event: 'log', … })`
+on the `HandlerContext` (`@rawbox/plugin`) passed as the second argument to every
+handler. In `@rawbox/runner`, `runWorkflowInstance` wires
+`producer.createStepHandlerContext()` through `createWorkflowMachine` into
+`runActor`, which acquires a **step-scoped, revocable** context right before
+invoking `definition.validatedHandler(input, stepContext?.context)` and revokes
+it in `finally` when the step completes or times out (and `RunEventProducer`
+additionally guards against stale `inFlight` steps or closed runs on interrupt).
+Because `context` is passed explicitly across the `validatedHandler` call
+boundary, plugins installed in separate `.rawbox/envs/<hash>/node_modules`
+copies work cleanly alongside concurrent in-process runs without any global
+channel.
 
 The runner recognises **the event kind it owns** (`log`), never the plugin that
 sent it: any definition of any package may emit that kind and be routed
 identically, and kinds the runner does not own are dropped. With no host
-installed — a unit test, a different embedder — the operation falls back to
-`console.<level>` so the line is never simply lost.
+attached — a unit test calling `validatedHandler(input)` with one argument, a
+different embedder — `validatedHandler` supplies a default context whose
+`emitRunEvent` returns `false`, so the operation falls back to `console.<level>`
+and the line is never simply lost.
 
 ### 4.3. `run.heartbeat` — blocked vs. dead
 
@@ -631,23 +641,24 @@ evidence of life, not an alarm.
 ### 4.4. `step.progress` — opt-in mid-step progress
 
 An operation with real work to report partway through a long step — "4200 of
-10000 processed" — can say so through the same ambient channel `log` uses,
+10000 processed" — can say so through the same `HandlerContext` `log` uses,
 without inventing a side channel of its own:
 
 ```typescript
-import { emitRunEvent } from '@rawbox/plugin';
-
-emitRunEvent({
-  event: 'step.progress',
-  message: 'processed 4200 of 10000 rows',
-  data: { processed: 4200, total: 10000 },
-});
+async (input, context) => {
+  context.emitRunEvent({
+    event: 'step.progress',
+    message: 'processed 4200 of 10000 rows',
+    data: { processed: 4200, total: 10000 },
+  });
+  return ok({ ... });
+}
 ```
 
-The runner's channel host validates and stamps this exactly as it does `log`:
+The runner's `HandlerContext` callback validates and stamps this exactly as it does `log`:
 `message` is checked (a non-string one is dropped, an absent one is fine —
 unlike `log`, a progress line may carry only `data`), and the envelope plus the
-current step's correlation are stamped on the way in, so the caller never
+captured step's correlation are stamped on the way in, so the caller never
 constructs those fields itself. It is opt-in — nothing calls it unless an
 operation chooses to — and, like `run.heartbeat`, it never carries `severity`:
 progress is informational by definition.
@@ -883,10 +894,10 @@ by agents iterating against `workflow verify`.
 import { resolveWorkflow } from '@rawbox/runner';
 
 const resolved = resolveWorkflow(
-  authoredWorkflow,      // schema-valid `Workflow`
-  registryCache,         // ContractRegistryCache, already populated
-  registryHashByPlugin,  // package name -> contract-registry hash
-  lock,                  // optional RawboxLock to verify against
+  authoredWorkflow,          // schema-valid `Workflow`
+  registryCache,             // ContractRegistryCache, already populated
+  registryHashByDependency,  // (plugin, specifier) -> { registryHash, registryPath? }
+  lock,                      // optional RawboxLock to verify against
 );
 ```
 
@@ -894,9 +905,11 @@ const resolved = resolveWorkflow(
 
 | Export | Purpose |
 | --- | --- |
-| `setupWorkspace`, `loadAndValidateWorkspace`, `loadAndValidateWorkflows` | Workspace setup: splice every workflow's `plugins:` into a generated `package.json` and install. |
+| `setupWorkspace`, `loadAndValidateWorkspace`, `loadAndValidateWorkflows` | Workspace setup: install each distinct `(plugin, specifier)` pair into its own env, `<targetFolder>/envs/<hash>/`, and prune envs no workflow references. |
+| `setupDependencyEnv` | The single-env install step `setupWorkspace` composes from — installs one `PluginDependency`, as a run's auto-setup and workspace-less ("scratch") runs do. |
+| `collectWorkflowDependencies`, `normalizeDependencySpecifier`, `canonicalLockSpecifier`, `dependencyEnvHash`, `resolveDependencyEnvDir`, `groupDependencyEnvs`, `DependencyEnvGroup`, `PluginDependency`, `DEPENDENCY_ENVS_DIRNAME`, `DEPENDENCY_ENV_READY_FILENAME`, `DEPENDENCY_ENV_SETUP_LOCK_FILENAME`, `DEPENDENCY_ENV_HASH_PATTERN` | Dependency envs (`dependency-env.ts`): step dependency collection, specifier normalization, the portable `rawbox.lock` key, the env hash and directory, and grouping workflows by env. |
 | `resolveTargetFolder`, `RAWBOX_DOT_FOLDER`, `workspaceKindError` | Workspace document helpers. |
-| `lockWorkspacePlugins`, `readRawboxLock`, `writeRawboxLock`, `verifyRawboxLock`, `rawboxLockPath` | Lock file lifecycle. |
+| `lockWorkspacePlugins`, `readRawboxLock`, `writeRawboxLock`, `verifyRawboxLock`, `lookupRawboxLockEntry`, `rawboxLockPath` | Lock file lifecycle; entries are keyed by package name, then canonical specifier. |
 | `PluginDiscoverer`, `loadPluginContractRegistry`, `contractRegistrySpecifier` | Plugin discovery and registry import. |
 | `createWorkflowMachine`, `machineSetup` | The XState machine, for embedding the runner directly. |
 | `collectStorageBindingList`, `collectBoundStorageKeyList`, `collectBoundStorageKeys` | The one traversal behind both the storage-key rules (§2.3) and the budget's key sweep. |
@@ -906,7 +919,7 @@ const resolved = resolveWorkflow(
 | `createOtelSink`, `OTEL_ATTRIBUTE`, `OTEL_METRIC`, `RUN_SPAN_NAME` | The OpenTelemetry bridge (§6) and the `rawbox.*` names it writes. |
 | `parseConfig` | YAML/JSON document parsing. Returns `Result<unknown, string>` — an `Err` naming the file on malformed content, never a throw; validate the value. |
 | `Workflow`, `Workspace`, `Step`, `ResolvedWorkflow`, `ResolvedStep`, `RawboxLock`, `DOCUMENT_KIND`, `FORMAT_VERSION` | Schemas and constants. |
-| `WorkspaceSource`, `setupNpmPackage` | Workspace-less ("scratch") runs (§1.1): the `runWorkflowInstance` seam, and the bare install step `setupWorkspace` composes from — useful directly when the caller has a single workflow's `plugins:` map rather than a workspace document to merge. |
+| `WorkspaceSource` | Workspace-less ("scratch") runs (§1.1): the `runWorkflowInstance` seam. |
 
 ---
 
@@ -1075,12 +1088,12 @@ process is killed mid-flight still exports what the sink can close.
 
 ### 6.5. Not built (yet)
 
-Context propagation *into* plugin handlers is out of scope for this phase:
-an HTTP-calling plugin does not yet join the trace. The hook is
-documented in `otel-sink.ts` on the per-step context map, which already holds
-exactly the `Context` such an extension would need. Dashboards and a bundled
-collector are likewise out of scope — the NDJSON logs plus any OTLP backend
-cover the near-term need.
+OpenTelemetry trace context propagation *into* plugin handlers is out of scope
+for this phase: an HTTP-calling plugin does not yet join the trace. The hook is
+documented in `otel-sink.ts` on the per-step context map (which already holds
+the `Context` such an extension needs) and can be exposed as an additional field
+on `HandlerContext` when needed. Dashboards and a bundled collector are likewise
+out of scope — the NDJSON logs plus any OTLP backend cover the near-term need.
 
 ---
 

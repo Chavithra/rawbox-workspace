@@ -3,14 +3,15 @@
 `@rawbox/rawbox-plugin-default` contains the core set of operations and control-flows
 bundled out-of-the-box with the Rawbox Framework.
 
-A workflow reaches them by declaring the package under `plugins:` and naming an
-**operation path** on a step. The path is the definition path without its `./` prefix and
-`.definition.js` suffix — `operation: time/sleep` addresses
-`./time/sleep.definition.js`.
+A workflow reaches them by naming the package (`plugin:`) and its npm specifier
+(`specifier:`) on a step, along with an **operation path**. The path is the definition
+path without its `./` prefix and `.definition.js` suffix — `operation: time/sleep`
+addresses `./time/sleep.definition.js`.
 
 ```yaml
-plugins:
-  "@rawbox/rawbox-plugin-default": "^0.1.0"
+plugin: "@rawbox/rawbox-plugin-default"
+specifier: "^0.1.0"
+operation: time/sleep
 ```
 
 The document rules the examples below follow — bindings name storage keys and never carry a
@@ -48,15 +49,16 @@ error (`{ message: string }` for every entry below).
 | `observability/log` | `level` (`debug`\|`info`\|`warn`\|`error`), `message` (String), `data?` (Any) | `timestamp` (Number) | Emit one structured line into the host's run-event stream, falling back to `console.<level>` when there is no host. Circular `data` degrades to `"[unserializable]"` without failing the step. |
 | `observability/snapshot` | `label?` (String), `value1`..`value8?` (Any) | `label?` (String), `snapshot` (Record<String, Any>), `count` (Number), `timestamp` (Number) | Emit whatever is bound to `value1`..`value8` as one `info`-level `log` event — the whole of a read-only monitor workflow. See §3.5 below. |
 
-> **Where the line goes.** The operation calls `emitRunEvent({ event: 'log', … })`
-> from `@rawbox/plugin` — the ambient host channel. Under `@rawbox/runner` a
-> host is installed for the duration of a run, so the line joins the run's own
-> NDJSON event stream with the same envelope as `step.start`/`step.end`, and any
-> exporter the run has configured picks it up like any other event
-> ([rawbox-runner README §4](../rawbox-runner/README.md)). Nothing about this
-> plugin is special-cased: the host recognises the `log` **event kind** it owns,
-> so any plugin may emit it. With no host — a unit test, a different embedder —
-> the line still prints to `console.<level>` rather than vanishing.
+> **Where the line goes.** The operation calls `context.emitRunEvent({ event: 'log', … })`
+> via the `HandlerContext` passed to every handler by its host. Under
+> `@rawbox/runner` a step-scoped context is injected for each step execution,
+> so the line joins the run's own NDJSON event stream with the same envelope as
+> `step.start`/`step.end`, and any exporter the run has configured picks it up
+> like any other event ([rawbox-runner README §4](../rawbox-runner/README.md)).
+> Nothing about this plugin is special-cased: the host recognises the `log`
+> **event kind** it owns, so any plugin may emit it. With no host — a unit
+> test, a different embedder — the line still prints to `console.<level>` rather
+> than vanishing.
 >
 > This package itself still ships **no telemetry**. Anything that talks to
 > external systems (StatsD, OTLP, webhooks) belongs in the host or in community
@@ -100,6 +102,7 @@ storage:
 steps:
   - label: refuse
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: control-flow/halt
     inputs:
       reason: refusal_reason    # becomes run.end's error message
@@ -139,9 +142,6 @@ kind: Workflow
 formatVersion: "1.0"
 name: counted-loop
 
-plugins:
-  "@rawbox/rawbox-plugin-default": "^0.1.0"
-
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -161,6 +161,7 @@ storage:
 steps:
   - label: loop-body
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: time/sleep
     inputs:
       ms: loop_sleep_ms
@@ -170,6 +171,7 @@ steps:
   # Input and output point at the same key, so the counter accumulates.
   - label: increment-counter
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: value-ops/increment
     inputs:
       value: loop_counter
@@ -178,6 +180,7 @@ steps:
 
   - label: loop-check
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: control-flow/loop-gate
     inputs:
       counter: loop_counter
@@ -215,9 +218,6 @@ kind: Workflow
 formatVersion: "1.0"
 name: system-monitor
 
-plugins:
-  "@rawbox/rawbox-plugin-default": "^0.1.0"
-
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -233,6 +233,7 @@ storage:
 steps:
   - label: snapshot
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: observability/snapshot
     inputs:
       label: monitor_label
@@ -242,6 +243,7 @@ steps:
 
   - label: throttle
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: time/workflow-throttle
     inputs:
       ms: monitor_interval_ms
@@ -250,6 +252,7 @@ steps:
 
   - label: loop
     plugin: "@rawbox/rawbox-plugin-default"
+    specifier: "^0.1.0"
     operation: control-flow/jump
     inputs:
       label: monitor_loop_label

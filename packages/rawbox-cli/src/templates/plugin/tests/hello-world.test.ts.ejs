@@ -2,9 +2,12 @@ import { expect, test } from 'vitest';
 import helloWorldDefinition from '../src/operations/hello-world.definition.js';
 
 test('hello world operation should format greeting correctly', async () => {
-  const result = await helloWorldDefinition.handler({ name: 'Rawbox Developer' });
+  const result = await helloWorldDefinition.validatedHandler({ name: 'Rawbox Developer' });
   expect(result.isOk()).toBe(true);
   if (result.isOk()) {
-    expect(result.value.greeting).toBe('Hello, Rawbox Developer!');
+    expect(result.value.isOk()).toBe(true);
+    if (result.value.isOk()) {
+      expect(result.value.value.greeting).toBe('Hello, Rawbox Developer!');
+    }
   }
 });

@@ -43,11 +43,18 @@ export const NON_CONTROL_FLOW_OPERATION_PATTERN =
   `^(?!control-flow/)${OPERATION_SEGMENT}(?:/${OPERATION_SEGMENT})*$`;
 
 /**
- * A package name declared as a key of the workflow's `plugins:` map.
- * Cross-referencing is an exact string match, checked by the resolver.
+ * Package name of the Rawbox plugin providing the step's operation.
  */
 export const PluginName = Type.String({ minLength: 1 });
 export type PluginName = Static<typeof PluginName>;
+
+/**
+ * npm dependency specifier for the step's plugin (semver range, `file:...`,
+ * `git+...`, tarball URL). Relative `file:` specifiers resolve against the
+ * workspace directory.
+ */
+export const PluginSpecifier = Type.String({ minLength: 1 });
+export type PluginSpecifier = Static<typeof PluginSpecifier>;
 
 /** An `operation:` value: resolves to `./<operation>.definition.js`. */
 export const OperationPath = Type.String({ pattern: OPERATION_PATH_PATTERN });
@@ -193,6 +200,7 @@ export type StepTimeout = Static<typeof StepTimeout>;
 const stepCommonProperties = {
   label: Type.Optional(Type.String({ minLength: 1 })),
   plugin: PluginName,
+  specifier: PluginSpecifier,
   inputs: Type.Optional(InputRefRecord),
   errors: Type.Optional(ErrorRefRecord),
   /**

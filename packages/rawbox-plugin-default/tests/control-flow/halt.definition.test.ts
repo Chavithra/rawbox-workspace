@@ -1,12 +1,19 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { setRunEventChannel } from '@rawbox/plugin/core';
-import type { HostRunEvent } from '@rawbox/plugin';
+import type { HandlerContext, HostRunEvent } from '@rawbox/plugin';
 import haltDefinition from '../../src/control-flow/halt.definition.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
-  setRunEventChannel(undefined);
 });
+
+function createRecorderContext(emitted: HostRunEvent[]): HandlerContext {
+  return {
+    emitRunEvent: (event) => {
+      emitted.push(event);
+      return true;
+    },
+  };
+}
 
 describe('halt.definition', () => {
   it('should terminate the workflow without logging when no reason is given', async () => {
@@ -60,13 +67,15 @@ describe('halt.definition', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('should route the reason through the host run-event channel when one is installed, without touching console', async () => {
+  it('should route the reason through context.emitRunEvent when a host context is provided, without touching console', async () => {
     const consoleSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = haltDefinition.validatedHandler;
-    const result = await handler({ reason: 'deadline exceeded' });
+    const result = await handler(
+      { reason: 'deadline exceeded' },
+      createRecorderContext(emitted),
+    );
 
     expect(result.isOk()).toBe(true);
     if (result.isOk()) {
@@ -126,10 +135,12 @@ describe('halt.definition', () => {
 
   it('should log a failing halt at error level, so it is classified as an alarm', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = haltDefinition.validatedHandler;
-    await handler({ reason: 'the position is unhedged', fail: true });
+    await handler(
+      { reason: 'the position is unhedged', fail: true },
+      createRecorderContext(emitted),
+    );
 
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
@@ -148,12 +159,11 @@ describe('halt.definition', () => {
     expect(result.isErr()).toBe(true);
   });
 
-  it('should not emit through the channel when no reason is given', async () => {
+  it('should not emit through context.emitRunEvent when no reason is given', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = haltDefinition.validatedHandler;
-    await handler({});
+    await handler({}, createRecorderContext(emitted));
 
     expect(emitted).toHaveLength(0);
   });
