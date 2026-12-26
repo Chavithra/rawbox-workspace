@@ -11,7 +11,7 @@
  *    (README, "The mapping") so the file logs and any exported telemetry can never
  *    diverge.
  *
- * One producer, N sinks. Nothing downstream re-derives run state from XState
+ * One producer, N sinks. Nothing downstream re-derives run state from its phases
  * snapshots.
  *
  * ## The envelope
@@ -46,6 +46,7 @@
  * | `event` | When | OTel shape |
  * | --- | --- | --- |
  * | `run.start` | Once, as soon as the run's identity is known. Carries `format: 1`. | Root span `rawbox.workflow.run` opens |
+ * | `run.plan` | Once the workflow is resolved, then again straight after every `log.rotate`. | None |
  * | `run.end` | Once, last event of the run. | Root span closes; status from `outcome` |
  * | `step.start` | The machine is about to execute a step's handler. | Child span opens |
  * | `step.end` | The step produced a result — success or failure. | Child span closes |
@@ -72,15 +73,15 @@
  * Emitted only for the **main** log's own rotation, never for the filtered
  * error log's independent one (`ndjson-file-sink.ts`'s `createNdjsonFileSink`
  * wires the hook to that writer alone) — the error log is a *view* of the main
- * log, and CLI readers (`log-segments.ts`/`log-merge.ts`) enumerate the main
+ * log, and readers (`observe/log-segments.ts`/`log-merge.ts`) enumerate the main
  * log's segments, not the error log's.
  *
  * Guaranteed to be the first line of `live_segment`, in every sink, not only
  * the file: the writer's `open()` fires it synchronously, re-entering the
  * producer and this event's own sink, before the line that necessitated (or
- * was queued behind) the rotation is written — see `ndjson-file-sink.ts`'s
- * module doc, "Rotation", for why that re-entrancy terminates in one extra
- * frame rather than recursing.
+ * was queued behind) the rotation is written — see `line-writer.ts`'s
+ * module doc, "The `log.rotate` marker", for why that re-entrancy terminates in
+ * one extra frame rather than recursing.
  *
  * ## `severity`
  *
@@ -135,8 +136,8 @@
  * changes meaning. The corollary is a requirement on every reader, not just this
  * package's own: **readers MUST ignore unknown event kinds and unknown
  * envelope fields.** `ndjson-file-sink.ts` writes whatever `JSON.stringify`
- * produces regardless of kind; `@rawbox/cli`'s log-merge, log-summary and
- * terminal-sink read event-shaped JSON generically (`event`, `ts`, and a
+ * produces regardless of kind; `observe/`'s log-merge and log-summary and
+ * `@rawbox/cli`'s terminal-sink read event-shaped JSON generically (`event`, `ts`, and a
  * handful of named fields) rather than validating against a closed schema, so
  * a stream from a newer runner never breaks an older reader, and a stream
  * from an older runner (no `severity`, no `run.heartbeat`) renders in a newer
@@ -146,8 +147,8 @@
  *
  * ## What is deliberately *not* here
  *
- * - **No state-machine vocabulary.** `running.syncingDb` is an implementation
- *   detail of the XState layer; an event stream that leaked it would pin the
+ * - **No state-machine vocabulary.** `syncingDb` is an implementation
+ *   detail of `WorkflowRun`; an event stream that leaked it would pin the
  *   log format to the machine's internal shape.
  * - **No terminal formatting.** Colour, alignment and truncation belong to the
  *   renderer that consumes these, not to the record.
@@ -176,6 +177,8 @@ export const RUN_EVENT_FORMAT = 1;
 /** Every event kind the runner produces. */
 export const RUN_EVENT = {
   RUN_START: 'run.start',
+  /** Which storage key every step field is bound to, once per run. */
+  RUN_PLAN: 'run.plan',
   RUN_END: 'run.end',
   STEP_START: 'step.start',
   STEP_END: 'step.end',
@@ -249,6 +252,8 @@ export const BOOTSTRAP_STAGE = {
   STORE: 'store',
   /** Writing the seeds into the box store. */
   SEED: 'seed',
+  /** Loading or validating a checkpoint when resuming an existing run. */
+  RESUME: 'resume',
 } as const;
 
 /** The `stage` of a `bootstrap.error`. */
@@ -406,6 +411,43 @@ export const RunStartEvent = StrictObject({
   format: Type.Literal(RUN_EVENT_FORMAT),
 });
 export type RunStartEvent = Static<typeof RunStartEvent>;
+
+/** A step field name → the `workflow:key` it is bound to, as `store watch` spells a key. */
+const PlanBindingRecord = Type.Record(Type.String(), Type.String());
+
+/** One step of `run.plan`. `index` joins it to the `step` of every other event. */
+export const RunPlanStep = StrictObject({
+  index: Type.Number(),
+  label: Type.Optional(Type.String()),
+  input: PlanBindingRecord,
+  output: PlanBindingRecord,
+  error: PlanBindingRecord,
+});
+export type RunPlanStep = Static<typeof RunPlanStep>;
+
+/**
+ * `run.plan` — which storage key each field of `step.start`'s `input` and of
+ * `step.end`'s `output`/`error` is bound to, so a logged value can be traced to
+ * its source without the workflow document, which may have changed since.
+ *
+ * Its own kind rather than a field of `run.start`: that event is emitted before
+ * the document is resolved, so that a resolution failure still has a run to
+ * belong to. Not on every `step.start`, because bindings never change during a run
+ * and a looping workflow would repeat them forever.
+ *
+ * Repeated straight after every `log.rotate`, so that deleting the oldest segment
+ * never takes the only copy. A repeat has the same `steps` and its own `ts`, the
+ * instant of the roll; a reader may use whichever copy it finds.
+ *
+ * Carries keys only, **never values**.
+ */
+export const RunPlanEvent = StrictObject({
+  ...envelopeProperties,
+  event: Type.Literal(RUN_EVENT.RUN_PLAN),
+  /** Every step of the workflow, in document order, whether or not it runs. */
+  steps: Type.Array(RunPlanStep),
+});
+export type RunPlanEvent = Static<typeof RunPlanEvent>;
 
 /**
  * `run.end` — the last event of every run, emitted on the success and the
@@ -628,9 +670,7 @@ export type SeedOverrideAppliedEvent = Static<typeof SeedOverrideAppliedEvent>;
 /**
  * `bootstrap.error` — a preflight stage failed and the machine never started.
  *
- * Replaces the ad-hoc `[Bootstrap Error] …` string the runner used to append to
- * the error log, which was a third format nothing could parse. `stage` says
- * which preflight stage failed; `message` is the same multi-line diagnostic the
+ * `stage` says which preflight stage failed; `message` is the same multi-line diagnostic the
  * function returns to its caller, unabridged.
  *
  * This is the one kind whose `workspace`/`workflow` may be missing: the two
@@ -652,6 +692,7 @@ export const BootstrapErrorEvent = StrictObject({
     Type.Literal(BOOTSTRAP_STAGE.SEED_OVERRIDE),
     Type.Literal(BOOTSTRAP_STAGE.STORE),
     Type.Literal(BOOTSTRAP_STAGE.SEED),
+    Type.Literal(BOOTSTRAP_STAGE.RESUME),
   ]),
   message: Type.String(),
   severity: Type.Literal(SEVERITY.ERROR),
@@ -719,8 +760,8 @@ export type RunHeartbeatEvent = Static<typeof RunHeartbeatEvent>;
 
 /**
  * `step.progress` — opt-in: an operation reports what it is doing partway
- * through a long step, via the same ambient run-event channel `log` uses
- * (`@rawbox/plugin`'s `emitRunEvent`, OBSERVABILITY.md, "Event kinds").
+ * through a long step, via the same `HandlerContext` `log` uses
+ * (`context.emitRunEvent`, `@rawbox/plugin`, OBSERVABILITY.md, "Event kinds").
  *
  * Validated and stamped identically to `log` (see `producer.ts`): the runner
  * recognises the event kind, not the plugin that sent it, stamps the envelope
@@ -751,7 +792,7 @@ export type StepProgressEvent = Static<typeof StepProgressEvent>;
  *   roll from the fifth.
  * - `deleted_segment` — present exactly when a segment was actually unlinked
  *   to honour `rotate.maxFiles`. Absent when the roll kept every prior
- *   segment (or when the one unlink attempt failed — `ndjson-file-sink.ts`
+ *   segment (or when the one unlink attempt failed — `segment-sequence.ts`
  *   reports that on `console.error` and leaves this field off rather than
  *   claiming a removal that did not happen). This is the field the kind
  *   exists for: it turns a silent gap at the low end of a run's segments into
@@ -792,6 +833,7 @@ export type LogRotateEvent = Static<typeof LogRotateEvent>;
 /** One line of the NDJSON log; one item of the event stream. */
 export const RunEvent = Type.Union([
   RunStartEvent,
+  RunPlanEvent,
   RunEndEvent,
   StepStartEvent,
   StepEndEvent,

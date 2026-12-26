@@ -1,20 +1,26 @@
 import { Type, type Static } from 'typebox';
-import { Compile } from 'typebox/compile';
-import { type BoxStore } from '@rawbox/store';
 import { ResolvedWorkflow } from '../workflow/workflow-types.js';
 
-export const DoneStep = Type.Object({
-  errorRecord: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-  index: Type.Number(),
-  inputRecord: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-  outputRecord: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-});
+/** A step that ran: it either returned outputs or declared a logical error. */
+export const DoneStep = Type.Union([
+  Type.Object({
+    kind: Type.Literal('ok'),
+    index: Type.Number(),
+    outputRecord: Type.Record(Type.String(), Type.Unknown()),
+  }),
+  Type.Object({
+    kind: Type.Literal('error'),
+    index: Type.Number(),
+    errorRecord: Type.Record(Type.String(), Type.Unknown()),
+  }),
+]);
 
 export type DoneStep = Static<typeof DoneStep>;
 
 export const TodoStep = Type.Object({
   index: Type.Number(),
   inputRecord: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  pendingFifoInputs: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 });
 
 export type TodoStep = Static<typeof TodoStep>;
@@ -30,6 +36,7 @@ export type MachineParams = Static<typeof MachineParams>;
 export const MachineExecution = Type.Object({
   doneStep: Type.Union([DoneStep, Type.Null()]),
   todoStep: Type.Union([TodoStep, Type.Null()]),
+  iterationByStepIndex: Type.Optional(Type.Record(Type.String(), Type.Number())),
 });
 
 export type MachineExecution = Static<typeof MachineExecution>;
@@ -39,12 +46,12 @@ export const MachineContext = Type.Object({
   execution: MachineExecution,
   /**
    * Why the run is failing, as a plain record rather than an `Error`: the
-   * context is snapshot data, and a thrown value's identity does not survive
-   * being carried through XState's event payloads.
+   * context is snapshot data, and an error's class means nothing to a reader
+   * holding a different copy of this package.
    *
    * `timeoutMs` is present only when the failure was a **runner bound**
    * expiring: a bounded step's (`StepTimeoutError` in `actors/run-actor.ts`) or
-   * preflight's (`PreflightTimeoutError` in `actors/start-actor.ts`). It rides
+   * preflight's (`PreflightTimeoutError` in `preflight.ts`). It rides
    * here, on the machine's own error, rather than inside the step's error
    * record, because that record is the plugin's namespace by contract — the
    * runner does not add keys to it. `producer.ts` reads this field to put
@@ -59,34 +66,20 @@ export const MachineContext = Type.Object({
    * check anything has to pass.
    */
   error: Type.Optional(
-    Type.Union([
-      Type.Object({
-        message: Type.String(),
-        stack: Type.Optional(Type.String()),
-        timeoutMs: Type.Optional(Type.Number()),
-      }),
-      Type.Null(),
-    ]),
+    Type.Object({
+      message: Type.String(),
+      stack: Type.Optional(Type.String()),
+      timeoutMs: Type.Optional(Type.Number()),
+    }),
   ),
 });
 
 export type MachineContext = Static<typeof MachineContext>;
 
-export const MachineInput = Type.Intersect([
-  MachineContext,
-  Type.Object({
-    boxStore: Type.Unsafe<BoxStore>(Type.Any()),
-  }),
-]);
+/** What a run is doing. `stopping` is final. */
+export type WorkflowPhase = 'selecting' | 'syncingDb' | 'running' | 'exiting' | 'stopping';
 
-export type MachineInput = Static<typeof MachineInput>;
-
-const StopEvent = Type.Object({
-  type: Type.Literal('STOP'),
-});
-
-export const MachineEvent = Type.Union([StopEvent]);
-
-export type MachineEvent = Static<typeof MachineEvent>;
-
-export const MachineEventValidator = Compile(MachineEvent);
+export interface WorkflowRunSnapshot {
+  readonly phase: WorkflowPhase;
+  readonly context: MachineContext;
+}

@@ -25,10 +25,9 @@ const FALLBACK_PLUGIN_SDK_VERSION = '0.1.0';
  * scaffolded plugin declares neither and cannot drift from the framework's copy
  * of either.
  *
- * It lives here rather than beside one command because **both** `plugin create`
- * and `project create` render `templates/plugin/package.json.ejs`. When only the
- * first supplied the value, the second rendered the range as `^undefined` — a
- * scaffold that installs nothing and fails at its first import.
+ * It lives here rather than beside `plugin create` so any scaffold rendering
+ * `templates/plugin/package.json.ejs` resolves the current framework floor
+ * cleanly.
  */
 export async function resolvePluginSdkFloorVersion(): Promise<string> {
   return (await resolveFrameworkPluginVersion()) ?? FALLBACK_PLUGIN_SDK_VERSION;

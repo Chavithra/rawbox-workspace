@@ -5,44 +5,27 @@
  * envelope is stamped once and every sink — NDJSON file, terminal renderer, OTel
  * bridge — sees byte-identical events.
  *
- * ## Why transition deltas rather than XState's inspection API
+ * ## Why phase changes
  *
- * Both were on the table. The producer derives
- * events from **snapshot deltas** on `actor.subscribe`, for four reasons:
+ * The producer derives `step.start`/`step.end` from the {@link WorkflowRunSnapshot}
+ * a run reports on every phase change. The context already is the execution
+ * model: `execution.todoStep` means "what is about to run" and
+ * `execution.doneStep` means "what just ran", and the phase says which of the two
+ * is current. The delta is one comparison against the previous phase.
  *
- * 1. **The context already is the execution model.** `execution.todoStep` means
- *    "what is about to run" and `execution.doneStep` means "what just ran" —
- *    the two facts `step.start`/`step.end` need. The state value supplies the
- *    third (which phase the machine is in). The delta is a two-field comparison
- *    against the previous snapshot.
- * 2. **Inspection would not remove that read.** An `@xstate.actor` /
- *    `@xstate.snapshot` inspection event reports an *actor's* lifecycle; the
- *    invoked promise actor carries no step index, no label and no plugin, so
- *    resolving "which step is this?" still means reaching into the parent
- *    machine's context. Inspection would add an API surface without removing
- *    the one it was supposed to replace.
- * 3. **It would couple to internal names.** Telling `runActor` apart from
- *    `syncDbActor` in an inspection stream means matching on `src` strings that
- *    are private to `machine-instance.ts`. The state value (`running.running`)
- *    is no more public, but there is exactly one place to match it and it is
- *    already the machine's documented shape.
- * 4. **Volume.** Inspection reports every event and micro-transition, including
- *    the internal ones, all of which would have to be filtered back out.
- *
- * The cost, stated plainly: `duration_ms` is measured around the machine's
- * `running.running` phase, so it includes one transition's overhead
- * (microtask-scale) on top of the handler's own time. That is the right number
- * anyway — an operator asking "how long did this step take?" is asking about
- * wall-clock time in the step, not about the handler function in isolation.
+ * The cost, stated plainly: `duration_ms` is measured around the run's `running`
+ * phase, so it includes one phase change's overhead (microtask-scale) on top of
+ * the handler's own time. That is the right number anyway — an operator asking
+ * "how long did this step take?" is asking about wall-clock time in the step, not
+ * about the handler function in isolation.
  */
 
-import {
-  setRunEventChannel,
-  type HostRunEvent,
-  type RunEventChannel,
+import type {
+  HandlerContext,
+  HostRunEvent,
 } from '@rawbox/plugin/core';
 
-import type { MachineContext } from '../machine/machine-types.js';
+import type { WorkflowPhase, WorkflowRunSnapshot } from '../machine/machine-types.js';
 import type { ResolvedWorkflow, Workflow } from '../workflow/workflow-types.js';
 import {
   OUTCOME,
@@ -59,13 +42,15 @@ import {
   type RunEventStep,
   type RunHeartbeatEvent,
   type RunOutcome,
+  type RunPlanStep,
   type SeedOverrideAppliedEntry,
   type Severity,
   type StepEndEvent,
   type StepProgressEvent,
   type StepStartEvent,
 } from './event-types.js';
-import type { SegmentRotationInfo } from './ndjson-file-sink.js';
+import type { ReadBoxLocation } from '@rawbox/store';
+import type { SegmentRotationInfo } from './line-writer.js';
 import { RunEventEmitter, type RunEventSink } from './sink.js';
 
 /**
@@ -77,33 +62,8 @@ import { RunEventEmitter, type RunEventSink } from './sink.js';
  */
 export const DEFAULT_HEARTBEAT_MS = 10_000;
 
-// ---------------------------------------------------------------------------
-// Machine-shape helpers
-//
-// The only place in the package that reads the machine's state *value*. Kept
-// private rather than exported so the coupling has exactly one site.
-// ---------------------------------------------------------------------------
-
-/** The `running.*` substate in which `runActor` executes a step's handler. */
-const PHASE_RUNNING_STEP = 'running';
-
-/**
- * The `running.*` substate of a snapshot, or `undefined` once the machine has
- * left `running` (its value is then the plain string `'stopping'`).
- */
-function readPhase(value: unknown): string | undefined {
-  if (typeof value !== 'object' || value === null) {
-    return undefined;
-  }
-  const running = (value as Record<string, unknown>)[PHASE_RUNNING_STEP];
-  return typeof running === 'string' ? running : undefined;
-}
-
-/** The slice of an XState snapshot the producer reads. */
-export interface RunSnapshotView {
-  value: unknown;
-  context: MachineContext;
-}
+/** The phase in which a step's handler executes. */
+const PHASE_RUNNING_STEP: WorkflowPhase = 'running';
 
 // ---------------------------------------------------------------------------
 // Step descriptors
@@ -145,6 +105,24 @@ export function buildStepDescriptorList(
   });
 }
 
+/** Names the `workflow:key` behind every step field. Holds no value. */
+export function buildRunPlan(workflow: ResolvedWorkflow): RunPlanStep[] {
+  const bindingsOf = (locations: Record<string, ReadBoxLocation>): Record<string, string> =>
+    Object.fromEntries(
+      Object.entries(locations).map(([field, location]) => [
+        field,
+        `${location.workflow ?? workflow.name}:${location.key}`,
+      ]),
+    );
+  return workflow.stepList.map(({ label, storageLocation }, index) => ({
+    index,
+    ...(label === undefined ? {} : { label }),
+    input: bindingsOf(storageLocation.input),
+    output: bindingsOf(storageLocation.output),
+    error: bindingsOf(storageLocation.error),
+  }));
+}
+
 // ---------------------------------------------------------------------------
 // The producer
 // ---------------------------------------------------------------------------
@@ -180,16 +158,24 @@ export interface RunEventProducerInput {
  *   .start(workspaceName, workflowName) // names known -> run.start (format: 1)
  *   .seedOverrideApplied(applicationList) // -> seed.override.applied, when non-empty
  *   .setStepDescriptorList(…)          // once the document is resolved
+ *   .runPlan(stepList)                 // -> run.plan
  *   .storageSeed(seedList, durationMs) // -> storage.seed
- *   .installLogChannel()               // workflow-authored log/step.progress lines join the stream
  *   .observe(snapshot)                 // per machine transition -> step.start / step.end
  *                                       //   (also starts/stops the run.heartbeat timer per step)
- *   .logRotate(info)                   // -> log.rotate, whenever the main NDJSON log rolls
+ *   .createStepHandlerContext()        // per step execution -> revocable HandlerContext
+ *   .logRotate(info)                   // -> log.rotate, then run.plan again, whenever the
+ *                                       //   main NDJSON log rolls
  *                                       //   (called by the sink itself, not by run-workflow.ts)
  *   .end(outcome, error?)              // -> run.end
- *   .close()                           // uninstalls the channel, stops the timer, closes sinks
+ *   .close()                           // stops the timer, closes sinks
  * ```
  */
+export interface StepHandlerContextHandle {
+  /** Step-scoped {@link HandlerContext} handed to `validatedHandler`. */
+  readonly context: HandlerContext;
+  /** Revokes this handle so late `emitRunEvent` calls return `false`. */
+  revoke(): void;
+}
 export class RunEventProducer {
   /**
    * The run's correlation id, on every event as `run_id`.
@@ -204,6 +190,8 @@ export class RunEventProducer {
   private workspaceName: string | undefined;
   private workflowName: string | undefined;
 
+  /** What {@link runPlan} emitted; `undefined` until it has. */
+  private planStepList: RunPlanStep[] | undefined;
   private stepDescriptorList: readonly RunEventStepDescriptor[] = [];
   /** Step index → executions started so far; the source of `step.iteration`. */
   private readonly iterationByStepIndex = new Map<number, number>();
@@ -222,22 +210,21 @@ export class RunEventProducer {
   private heartbeatTimer: NodeJS.Timeout | undefined;
 
   private runStartedAtMs = 0;
-  private runStartEmitted = false;
-  private runEndEmitted = false;
   private stepsEnded = 0;
   private stepsFailed = 0;
 
   /**
-   * Set by {@link markInterrupted} the instant an operator abort is acted on.
-   * From then on, a step the machine abandons (leaving `running` without a
-   * fresh `doneStep`) is *not* fabricated into an error `step.end` — the run
-   * is being stopped on purpose, and the truthful record is a `step.start`
-   * with no `step.end`, followed by the interrupted `run.end`.
+   * `not-started` until {@link start} emits `run.start`, `ended` once
+   * {@link end} emits `run.end`.
+   *
+   * `interrupting` is entered by {@link markInterrupted} the instant an
+   * operator abort is acted on. From then on, a step the machine abandons
+   * (leaving `running` without a fresh `doneStep`) is *not* fabricated into an
+   * error `step.end` — the run is being stopped on purpose, and the truthful
+   * record is a `step.start` with no `step.end`, followed by the interrupted
+   * `run.end`.
    */
-  private interrupted = false;
-
-  private channelInstalled = false;
-  private previousChannel: RunEventChannel | undefined;
+  private lifecycle: 'not-started' | 'running' | 'interrupting' | 'ended' = 'not-started';
 
   constructor({ runId, sinkList, heartbeatMs }: RunEventProducerInput) {
     this.runId = runId;
@@ -261,11 +248,11 @@ export class RunEventProducer {
     this.workspaceName = workspaceName;
     this.workflowName = workflowName;
 
-    if (this.runStartEmitted) {
+    if (this.lifecycle !== 'not-started') {
       return;
     }
     this.runStartedAtMs = Date.now();
-    this.runStartEmitted = true;
+    this.lifecycle = 'running';
 
     this.emitter.emit({
       ts: new Date().toISOString(),
@@ -286,7 +273,7 @@ export class RunEventProducer {
    * exists, and an override's applicability was already settled before that,
    * at the merge `applySeedOverrides` performed while establishing the
    * document this run is actually going to execute
-   * (`run-workflow.ts`'s steps 2b/3). There is nothing to wait for.
+   * (`run-workflow.ts`'s `mergeSeedOverrides`). There is nothing to wait for.
    *
    * No-op when `applicationList` is empty: a run replacing nothing emits
    * nothing, so a run with no overrides produces a stream byte-identical to
@@ -312,6 +299,21 @@ export class RunEventProducer {
   }
 
   /**
+   * Emits `run.plan`, once the workflow is resolved. {@link logRotate} repeats it
+   * from then on.
+   */
+  runPlan(stepList: RunPlanStep[]): void {
+    this.emitRunPlan(stepList);
+    // After the emit: when this very line rolls the log, it already follows the
+    // marker, and a repeat would put the plan in that segment twice.
+    this.planStepList = stepList;
+  }
+
+  private emitRunPlan(stepList: RunPlanStep[]): void {
+    this.emitter.emit({ ...this.envelope(RUN_EVENT.RUN_PLAN), steps: stepList });
+  }
+
+  /**
    * Marks the run as being gracefully interrupted (an operator signal).
    *
    * Called by the runner **before** it stops the machine, so the stop's own
@@ -323,7 +325,9 @@ export class RunEventProducer {
    * (`otel-sink.ts`).
    */
   markInterrupted(): void {
-    this.interrupted = true;
+    if (this.lifecycle === 'running') {
+      this.lifecycle = 'interrupting';
+    }
   }
 
   /**
@@ -348,29 +352,21 @@ export class RunEventProducer {
    *   closed schema of `{ message, stack? }`.
    */
   end(outcome: RunOutcome, error?: RunEventError, timeoutMs?: number): void {
-    if (!this.runStartEmitted || this.runEndEmitted) {
+    if (this.lifecycle === 'not-started' || this.lifecycle === 'ended') {
       return;
     }
 
-    if (this.inFlight) {
-      if (outcome === OUTCOME.INTERRUPTED) {
-        this.abandonInFlightStep();
-      } else {
-        this.emitStepEnd(
-          OUTCOME.ERROR,
-          error
-            ? { message: error.message, ...(error.stack ? { stack: error.stack } : {}) }
-            : { message: 'The step did not report a result.' },
-          undefined,
-        );
-      }
+    // Either way nothing is in flight, and no heartbeat runs, from here on.
+    if (outcome === OUTCOME.INTERRUPTED) {
+      this.abandonInFlightStep();
+    } else {
+      this.emitStepEnd(
+        OUTCOME.ERROR,
+        errorRecordOf(error, 'The step did not report a result.'),
+        undefined,
+      );
     }
-
-    this.runEndEmitted = true;
-    // Defensive: the block above already closes any in-flight step via
-    // `emitStepEnd`, which stops the timer itself — this is a backstop for a
-    // path that reaches `run.end` without ever having had one in flight.
-    this.stopHeartbeat();
+    this.lifecycle = 'ended';
 
     const event: RunEndEvent = {
       ...this.envelope(RUN_EVENT.RUN_END),
@@ -378,14 +374,10 @@ export class RunEventProducer {
       duration_ms: Date.now() - this.runStartedAtMs,
       steps_total: this.stepsEnded,
       steps_failed: this.stepsFailed,
-      // Gated on the error outcome as well as on the bound, so an interrupted
-      // run can never claim a timeout: an operator stop that happened to race
-      // an armed bound is still an operator stop.
-      ...(outcome === OUTCOME.ERROR && timeoutMs !== undefined
-        ? { timed_out: true as const, timeout_ms: timeoutMs }
-        : {}),
-      ...(outcome === OUTCOME.ERROR && error ? { error } : {}),
-      ...(outcome === OUTCOME.ERROR ? { severity: SEVERITY.ERROR } : {}),
+      // Only on the error outcome, so an interrupted run can never claim a
+      // timeout: an operator stop that happened to race an armed bound is still
+      // an operator stop.
+      ...(outcome === OUTCOME.ERROR ? failureFields(error, timeoutMs) : {}),
     };
     this.emitter.emit(event);
   }
@@ -393,8 +385,22 @@ export class RunEventProducer {
   // -- Preflight -----------------------------------------------------------
 
   /**
-   * Emits `bootstrap.error` — the typed replacement for the `[Bootstrap Error]`
-   * strings the runner used to append to the error log.
+   * Emits a run-level warning `log` event (no `step`), for conditions that
+   * deserve attention before or outside step execution.
+   */
+  warn(message: string, data?: unknown): void {
+    const event: LogEvent = {
+      ...this.envelope(RUN_EVENT.LOG),
+      level: 'warn',
+      message,
+      ...(data === undefined ? {} : { data }),
+      severity: SEVERITY.WARN,
+    };
+    this.emitter.emit(event);
+  }
+
+  /**
+   * Emits `bootstrap.error`.
    *
    * @param stage - Which preflight stage failed; see `BOOTSTRAP_STAGE`.
    * @param message - The full diagnostic, unabridged. These are multi-line and
@@ -412,6 +418,26 @@ export class RunEventProducer {
   /** The step table, once the document has been resolved. */
   setStepDescriptorList(stepDescriptorList: readonly RunEventStepDescriptor[]): void {
     this.stepDescriptorList = stepDescriptorList;
+  }
+
+  /**
+   * Restores per-step iteration counters from a crash-resume checkpoint so
+   * resumed `step.start` / `step.end` events continue numbering cleanly instead
+   * of restarting at iteration 0.
+   */
+  restoreIterationCounts(counts: Readonly<Record<string, number>>): void {
+    this.iterationByStepIndex.clear();
+    for (const [key, value] of Object.entries(counts)) {
+      const index = Number(key);
+      if (
+        Number.isInteger(index) &&
+        index >= 0 &&
+        Number.isInteger(value) &&
+        value >= 0
+      ) {
+        this.iterationByStepIndex.set(index, value);
+      }
+    }
   }
 
   /**
@@ -445,14 +471,14 @@ export class RunEventProducer {
    * Emits `log.rotate` — the run's main NDJSON log crossed a segment
    * boundary.
    *
-   * Called synchronously from `ndjson-file-sink.ts`'s `onSegmentRotate` hook,
-   * itself fired from inside that writer's own `open()`, the instant the new
+   * Called synchronously through `ndjson-file-sink.ts`'s `onSegmentRotate` hook,
+   * itself fired from inside `LineWriter.open()`, the instant the new
    * segment's descriptor exists and before a single real line has been
    * written to it. That timing is what makes this event the new segment's
    * **first line**: `this.emitter.emit(event)` below fans out to every sink
    * — including the very NDJSON writer that is calling this method — and
    * that reentrant write lands before the line which necessitated (or was
-   * queued behind) the roll gets its turn. See `ndjson-file-sink.ts`'s
+   * queued behind) the roll gets its turn. See `line-writer.ts`'s
    * module doc, "The `log.rotate` marker", for the full mechanism and why
    * the reentrancy terminates rather than recursing.
    *
@@ -461,6 +487,12 @@ export class RunEventProducer {
    * terminal renderer and the OTel bridge too, or the file's content
    * diverges from "the event stream" — the property `event-types.ts`'s
    * module doc opens with.
+   *
+   * `run.plan` is repeated straight after it, since the segment holding the
+   * original may be the one deleted. It goes through the producer for the same
+   * reason: `--output ndjson` is byte-for-byte the log file's lines. The repeat is
+   * stamped with the instant of the roll, like the marker, so `ts` keeps following
+   * file order and a reader sorting by it does not move the plan out of its segment.
    */
   logRotate(info: SegmentRotationInfo): void {
     const event: LogRotateEvent = {
@@ -476,6 +508,9 @@ export class RunEventProducer {
       ...(info.deletedSegment === undefined ? {} : { severity: SEVERITY.WARN }),
     };
     this.emitter.emit(event);
+    if (this.planStepList !== undefined) {
+      this.emitRunPlan(this.planStepList);
+    }
   }
 
   // -- The machine ---------------------------------------------------------
@@ -483,7 +518,7 @@ export class RunEventProducer {
   /**
    * Derives `step.start`/`step.end` from one machine snapshot.
    *
-   * The delta is the `running.*` phase: entering `running.running` means the
+   * The delta is the phase: entering `running` means the
    * step's handler is about to be invoked, leaving it means it produced
    * something. Which of the two happened is read off `execution.doneStep`:
    *
@@ -493,9 +528,9 @@ export class RunEventProducer {
    * - no matching `doneStep` → the actor itself failed, and `context.error`
    *   carries why.
    */
-  observe(snapshot: RunSnapshotView): void {
+  observe(snapshot: WorkflowRunSnapshot): void {
     const previousPhase = this.phase;
-    const phase = readPhase(snapshot.value);
+    const { phase } = snapshot;
     this.phase = phase;
 
     if (previousPhase === PHASE_RUNNING_STEP && phase !== PHASE_RUNNING_STEP) {
@@ -508,7 +543,7 @@ export class RunEventProducer {
   }
 
   /** Emits `step.start` for the step the machine just entered `running` with. */
-  private beginStep(snapshot: RunSnapshotView): void {
+  private beginStep(snapshot: WorkflowRunSnapshot): void {
     const todoStep = snapshot.context.execution.todoStep;
     if (!todoStep) {
       return;
@@ -544,7 +579,7 @@ export class RunEventProducer {
   }
 
   /** Emits `step.end` for the step the machine just left `running` with. */
-  private finishStep(snapshot: RunSnapshotView): void {
+  private finishStep(snapshot: WorkflowRunSnapshot): void {
     if (!this.inFlight) {
       return;
     }
@@ -555,7 +590,7 @@ export class RunEventProducer {
     // nothing here can honestly say how the step ended — it didn't. Abandon
     // it: no `step.end`, no step counted; the interrupted `run.end` that
     // follows is the record (see {@link markInterrupted}).
-    if (this.interrupted) {
+    if (this.lifecycle === 'interrupting') {
       this.abandonInFlightStep();
       return;
     }
@@ -563,7 +598,7 @@ export class RunEventProducer {
     const doneStep = snapshot.context.execution.doneStep;
 
     if (doneStep && doneStep.index === this.inFlight.step.index) {
-      if (doneStep.errorRecord) {
+      if (doneStep.kind === 'error') {
         this.emitStepEnd(OUTCOME.ERROR, doneStep.errorRecord, undefined);
       } else {
         this.emitStepEnd(OUTCOME.OK, undefined, doneStep.outputRecord);
@@ -583,12 +618,7 @@ export class RunEventProducer {
     const machineError = snapshot.context.error;
     this.emitStepEnd(
       OUTCOME.ERROR,
-      machineError
-        ? {
-            message: machineError.message,
-            ...(machineError.stack ? { stack: machineError.stack } : {}),
-          }
-        : { message: 'The step ended without reporting a result.' },
+      errorRecordOf(machineError, 'The step ended without reporting a result.'),
       undefined,
       machineError?.timeoutMs,
     );
@@ -641,9 +671,7 @@ export class RunEventProducer {
       step: inFlight.step,
       outcome,
       duration_ms: Date.now() - inFlight.startedAtMs,
-      ...(timeoutMs === undefined
-        ? {}
-        : { timed_out: true as const, timeout_ms: timeoutMs }),
+      ...timeoutFields(timeoutMs),
       ...(outputRecord === undefined ? {} : { output: outputRecord }),
       ...(errorRecord === undefined ? {} : { error: errorRecord }),
       ...(outcome === OUTCOME.ERROR ? { severity: SEVERITY.ERROR } : {}),
@@ -700,12 +728,18 @@ export class RunEventProducer {
     this.emitter.emit(event);
   }
 
-  // -- The plugin channel --------------------------------------------------
+  // -- Per-step HandlerContext ---------------------------------------------
 
   /**
-   * Installs the ambient host channel, so a definition that emits a `log` or
-   * `step.progress` event lands in this stream instead of on `console` (or
-   * nowhere, for `step.progress`, which has no standalone fallback).
+   * Creates a step-scoped, revocable {@link HandlerContext} pinned to the
+   * currently in-flight step execution.
+   *
+   * `runFunc` obtains one right before invoking a step's handler and calls
+   * `revoke()` in its `finally` block (covering both normal completion and
+   * `timeoutMs` expiry). Even when an interrupt skips `finally`, the handle also
+   * checks `this.inFlight === capturedInFlight` and that `run.end` is not yet out, so an
+   * orphaned handler can never misattribute late events to a later step or write
+   * to a closed run.
    *
    * The runner recognises **the event kinds it owns**, never the plugin that
    * sent them: any definition of any package may emit `{ event: "log", … }`
@@ -714,24 +748,30 @@ export class RunEventProducer {
    * emitter — from being special-cased anywhere in the runner
    * (OBSERVABILITY.md, "Event kinds").
    */
-  installLogChannel(): void {
-    if (this.channelInstalled) {
-      return;
-    }
-    this.previousChannel = setRunEventChannel({
-      emit: (hostEvent: HostRunEvent) => this.acceptHostEvent(hostEvent),
-    });
-    this.channelInstalled = true;
-  }
+  createStepHandlerContext(signal?: AbortSignal): StepHandlerContextHandle {
+    const capturedInFlight = this.inFlight;
+    const effectiveSignal = signal ?? new AbortController().signal;
+    let revoked = false;
 
-  /** Restores whatever channel was installed before {@link installLogChannel}. */
-  uninstallLogChannel(): void {
-    if (!this.channelInstalled) {
-      return;
-    }
-    setRunEventChannel(this.previousChannel);
-    this.channelInstalled = false;
-    this.previousChannel = undefined;
+    return {
+      context: {
+        signal: effectiveSignal,
+        emitRunEvent: (hostEvent: HostRunEvent): boolean => {
+          if (
+            revoked ||
+            this.lifecycle === 'ended' ||
+            this.inFlight !== capturedInFlight
+          ) {
+            return false;
+          }
+          this.acceptHostEvent(hostEvent, capturedInFlight?.step);
+          return true;
+        },
+      },
+      revoke: (): void => {
+        revoked = true;
+      },
+    };
   }
 
   /**
@@ -739,13 +779,13 @@ export class RunEventProducer {
    * specific validator, or drops it when the kind is not one this runner
    * owns.
    */
-  private acceptHostEvent(hostEvent: HostRunEvent): void {
+  private acceptHostEvent(hostEvent: HostRunEvent, step?: RunEventStep): void {
     if (hostEvent.event === RUN_EVENT.LOG) {
-      this.acceptLogEvent(hostEvent);
+      this.acceptLogEvent(hostEvent, step);
       return;
     }
     if (hostEvent.event === RUN_EVENT.STEP_PROGRESS) {
-      this.acceptStepProgressEvent(hostEvent);
+      this.acceptStepProgressEvent(hostEvent, step);
       return;
     }
   }
@@ -758,7 +798,7 @@ export class RunEventProducer {
    * rather than written, because a malformed line in an NDJSON file breaks
    * every reader of that file, not just the line.
    */
-  private acceptLogEvent(hostEvent: HostRunEvent): void {
+  private acceptLogEvent(hostEvent: HostRunEvent, step?: RunEventStep): void {
     const level = hostEvent['level'];
     const message = hostEvent['message'];
     if (!isLogLevel(level) || typeof message !== 'string') {
@@ -771,7 +811,7 @@ export class RunEventProducer {
       level,
       message,
       ...('data' in hostEvent ? { data: hostEvent['data'] } : {}),
-      ...(this.inFlight ? { step: this.inFlight.step } : {}),
+      ...(step ? { step } : {}),
       ...(severity === undefined ? {} : { severity }),
     };
     this.emitter.emit(event);
@@ -783,7 +823,7 @@ export class RunEventProducer {
    * unlike `log`, a progress line may carry only `data` and say nothing in
    * words, so an absent `message` is fine and a non-string one is dropped.
    */
-  private acceptStepProgressEvent(hostEvent: HostRunEvent): void {
+  private acceptStepProgressEvent(hostEvent: HostRunEvent, step?: RunEventStep): void {
     const message = hostEvent['message'];
     if (message !== undefined && typeof message !== 'string') {
       return;
@@ -793,7 +833,7 @@ export class RunEventProducer {
       ...this.envelope(RUN_EVENT.STEP_PROGRESS),
       ...(typeof message === 'string' ? { message } : {}),
       ...('data' in hostEvent ? { data: hostEvent['data'] } : {}),
-      ...(this.inFlight ? { step: this.inFlight.step } : {}),
+      ...(step ? { step } : {}),
     };
     this.emitter.emit(event);
   }
@@ -801,14 +841,12 @@ export class RunEventProducer {
   // -- Teardown ------------------------------------------------------------
 
   /**
-   * Uninstalls the channel, stops any running heartbeat, then flushes and
-   * closes every sink.
+   * Stops any running heartbeat, then flushes and closes every sink.
    *
    * Always awaited in a `finally`, so a throw anywhere in the run still leaves
    * the log files complete, the timer cleared, and any exporter shut down.
    */
   async close(): Promise<void> {
-    this.uninstallLogChannel();
     this.stopHeartbeat();
     await this.emitter.close();
   }
@@ -834,6 +872,32 @@ export class RunEventProducer {
       event,
     };
   }
+}
+
+/** `timed_out` and `timeout_ms`, together or not at all. */
+function timeoutFields(
+  timeoutMs: number | undefined,
+): { timed_out: true; timeout_ms: number } | Record<never, never> {
+  return timeoutMs === undefined ? {} : { timed_out: true, timeout_ms: timeoutMs };
+}
+
+/** What a failed `run.end` carries after its counts, in the documented key order. */
+function failureFields(
+  error: RunEventError | undefined,
+  timeoutMs: number | undefined,
+): Pick<RunEndEvent, 'timed_out' | 'timeout_ms' | 'error' | 'severity'> {
+  return { ...timeoutFields(timeoutMs), ...(error ? { error } : {}), severity: SEVERITY.ERROR };
+}
+
+/** The runner's own failure as a step's error record: `{ message, stack? }` and nothing more. */
+function errorRecordOf(
+  error: { message: string; stack?: string | undefined } | undefined,
+  fallbackMessage: string,
+): Record<string, unknown> {
+  return {
+    message: error?.message ?? fallbackMessage,
+    ...(error?.stack ? { stack: error.stack } : {}),
+  };
 }
 
 /** Narrows an unknown `level` to the four the format admits. */

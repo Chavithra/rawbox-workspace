@@ -21,19 +21,22 @@
 
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
-import { BoxObserverLmdb } from '@rawbox/store/box-observer-lmdb';
-import { seedCapacityOf, type BoxInspection, type BoxObserver } from '@rawbox/store';
+import { ok, err, type Result } from 'neverthrow';
+import { seedCapacityOf, type BoxInspection } from '@rawbox/store';
 
 import { renderTable } from '../../runs/format.js';
-import { resolveStoreTarget } from '../../store/target.js';
+import { resolveStoreTarget, type StoreTarget } from '../../store/target.js';
 import { buildDeclaredIndex, type DeclaredIndex } from '../../store/declared.js';
 import {
   hasDeclaredBackends,
+  isFifoStrategy,
   openWorkspaceObserverSet,
   type ObservedInspection,
+  type WorkspaceObserverSet,
 } from '../../store/observers.js';
+import type { ExitCode } from '../../utils/exit.js';
 
-export interface StoreListOptions {
+interface StoreListOptions {
   workflow?: string;
   output?: 'text' | 'json';
   cwd?: string;
@@ -65,13 +68,15 @@ function declaredViewFor(
     return undefined;
   }
 
-  const hasQueueSizeMax =
-    declared.strategy.name === 'lmdb-fifo' || declared.strategy.name === 'pg-fifo';
+  const queueSizeMax =
+    isFifoStrategy(declared.strategy.name) && 'queueSizeMax' in declared.strategy
+      ? declared.strategy.queueSizeMax
+      : undefined;
 
   return {
     source: declared.source,
     valueSizeMax: declared.strategy.valueSizeMax,
-    ...(hasQueueSizeMax ? { queueSizeMax: declared.strategy.queueSizeMax } : {}),
+    ...(queueSizeMax !== undefined ? { queueSizeMax } : {}),
   };
 }
 
@@ -94,115 +99,96 @@ function declaredCapacityFor(
   return declared === undefined ? undefined : seedCapacityOf(declared.strategy);
 }
 
+async function loadDeclaredIndex(target: StoreTarget): Promise<DeclaredIndex | undefined> {
+  if (target.workspaceDoc === undefined || target.workspaceDocPath === undefined) {
+    return undefined;
+  }
+  return buildDeclaredIndex(target.workspaceDocPath, target.workspaceDoc);
+}
+
+function reportEmptyStore(
+  workspaceName: string,
+  lmdbOpenError: string,
+  output: StoreListOptions['output'],
+): void {
+  // Friendly empty state: no data directory / no environment yet. Exit 0 —
+  // "nothing has run" is a normal answer for a listing command, not a failure.
+  if (output === 'json') {
+    console.log(JSON.stringify([]));
+    return;
+  }
+  p.log.info(
+    `No runs have written state yet for workspace "${workspaceName}" (${lmdbOpenError}).`,
+  );
+}
+
+async function collectListRows(
+  observerSet: WorkspaceObserverSet,
+  workflowFilter: string | undefined,
+  declaredIndex: DeclaredIndex | undefined,
+): Promise<Result<ListRow[], string>> {
+  const workflowListResult = await observerSet.listWorkflows();
+  if (workflowListResult.isErr()) {
+    return err(workflowListResult.error);
+  }
+
+  const workflowList =
+    workflowFilter !== undefined
+      ? workflowListResult.value.filter((workflow) => workflow === workflowFilter)
+      : workflowListResult.value;
+
+  const rowList: ListRow[] = [];
+  for (const workflow of workflowList) {
+    const keysResult = await observerSet.listKeys(workflow);
+    if (keysResult.isErr()) {
+      continue;
+    }
+
+    for (const entry of keysResult.value) {
+      const declared = declaredViewFor(declaredIndex, workflow, entry.key);
+      const capacity = declaredCapacityFor(declaredIndex, workflow, entry.key);
+      rowList.push(buildListRow(workflow, entry, declared, capacity));
+    }
+  }
+  return ok(rowList);
+}
+
 export async function storeListCommand(
   workspaceArg: string,
   options: StoreListOptions = {},
-): Promise<void> {
+): Promise<ExitCode> {
   const cwd = options.cwd ?? process.cwd();
 
   const targetResult = await resolveStoreTarget(workspaceArg, cwd);
   if (targetResult.isErr()) {
     p.log.error(pc.red(targetResult.error));
-    process.exit(1);
-    return;
+    return 1;
   }
   const target = targetResult.value;
-
-  const declaredIndex =
-    target.workspaceDoc !== undefined && target.workspaceDocPath !== undefined
-      ? await buildDeclaredIndex(target.workspaceDocPath, target.workspaceDoc)
-      : undefined;
-
-  if (!hasDeclaredBackends(target)) {
-    const openResult = BoxObserverLmdb.openSync(target.workspaceName, target.dataRootUrl);
-    if (openResult.isErr()) {
-      // Friendly empty state: no data directory / no environment yet. Exit 0 —
-      // "nothing has run" is a normal answer for a listing command, not a failure.
-      if (options.output === 'json') {
-        console.log(JSON.stringify([]));
-      } else {
-        p.log.info(
-          `No runs have written state yet for workspace "${target.workspaceName}" (${openResult.error}).`,
-        );
-      }
-      process.exit(0);
-      return;
-    }
-    const observer: BoxObserver = openResult.value;
-
-    try {
-      const workflowListResult = observer.listWorkflowsSync();
-      if (workflowListResult.isErr()) {
-        p.log.error(pc.red(workflowListResult.error));
-        process.exit(1);
-        return;
-      }
-
-      const workflowList =
-        options.workflow !== undefined
-          ? workflowListResult.value.filter((workflow) => workflow === options.workflow)
-          : workflowListResult.value;
-
-      const rowList: ListRow[] = [];
-
-      for (const workflow of workflowList) {
-        const keysResult = observer.listKeysSync(workflow);
-        if (keysResult.isErr()) {
-          continue;
-        }
-
-        for (const entry of keysResult.value) {
-          const declared = declaredViewFor(declaredIndex, workflow, entry.key);
-          const capacity = declaredCapacityFor(declaredIndex, workflow, entry.key);
-          rowList.push(buildListRow(workflow, entry, declared, capacity));
-        }
-      }
-
-      printListResult(rowList, options, target.workspaceName, declaredIndex !== undefined);
-    } finally {
-      observer.closeSync();
-    }
-    return;
-  }
-
+  const declaredIndex = await loadDeclaredIndex(target);
   const observerSet = await openWorkspaceObserverSet(target);
 
   try {
+    if (observerSet.lmdbOpenError !== undefined && !hasDeclaredBackends(target)) {
+      reportEmptyStore(target.workspaceName, observerSet.lmdbOpenError, options.output);
+      return 0;
+    }
+
     for (const warning of observerSet.backendWarningList) {
       p.log.warn(pc.yellow(warning));
     }
 
-    const workflowListResult = await observerSet.listWorkflows();
-    if (workflowListResult.isErr()) {
-      p.log.error(pc.red(workflowListResult.error));
-      process.exit(1);
-      return;
+    const rowListResult = await collectListRows(observerSet, options.workflow, declaredIndex);
+    if (rowListResult.isErr()) {
+      p.log.error(pc.red(rowListResult.error));
+      return 1;
     }
 
-    const workflowList =
-      options.workflow !== undefined
-        ? workflowListResult.value.filter((workflow) => workflow === options.workflow)
-        : workflowListResult.value;
-
-    const rowList: ListRow[] = [];
-
-    for (const workflow of workflowList) {
-      const keysResult = await observerSet.listKeys(workflow);
-      if (keysResult.isErr()) {
-        continue;
-      }
-
-      for (const entry of keysResult.value) {
-        const declared = declaredViewFor(declaredIndex, workflow, entry.key);
-        const capacity = declaredCapacityFor(declaredIndex, workflow, entry.key);
-        rowList.push(buildListRow(workflow, entry, declared, capacity));
-      }
-    }
-
-    printListResult(rowList, options, target.workspaceName, declaredIndex !== undefined);
+    printListResult(rowListResult.value, options, target.workspaceName, declaredIndex !== undefined);
   } finally {
     await observerSet.close();
   }
+  return 0;
 }
 
 /** Builds one `ListRow` from an enumerated entry and its declared view. */
@@ -233,6 +219,22 @@ function buildListRow(
   };
 }
 
+function declaredMaxCell(declared: DeclaredView | undefined): string {
+  if (declared === undefined) {
+    return '-';
+  }
+  return declared.queueSizeMax !== undefined
+    ? `${declared.valueSizeMax} / q${declared.queueSizeMax}`
+    : String(declared.valueSizeMax);
+}
+
+function depthCell(fifo: ListRow['fifo']): string {
+  if (fifo === undefined) {
+    return '-';
+  }
+  return fifo.capacity !== undefined ? `${fifo.depth}/${fifo.capacity}` : String(fifo.depth);
+}
+
 /** Renders the listing result as text or JSON. */
 function printListResult(
   rowList: readonly ListRow[],
@@ -261,17 +263,9 @@ function printListResult(
       row.workflow,
       row.strategy,
       String(row.valueSizeBytes),
-      row.declared === undefined
-        ? '-'
-        : row.declared.queueSizeMax !== undefined
-          ? `${row.declared.valueSizeMax} / q${row.declared.queueSizeMax}`
-          : String(row.declared.valueSizeMax),
+      declaredMaxCell(row.declared),
       row.declared?.source ?? (hasDeclaredIndex ? 'undeclared' : '-'),
-      row.fifo === undefined
-        ? '-'
-        : row.fifo.capacity !== undefined
-          ? `${row.fifo.depth}/${row.fifo.capacity}`
-          : String(row.fifo.depth),
+      depthCell(row.fifo),
     ]),
   ];
 

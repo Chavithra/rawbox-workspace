@@ -1,8 +1,9 @@
 import { ok, err, type Result } from 'neverthrow';
+import type { TSchema } from 'typebox';
 import { Compile } from 'typebox/compile';
 import type { TLocalizedValidationError } from 'typebox/error';
 
-import type { ContractRegistryCache } from '@rawbox/plugin/core';
+import { CONTRACT_TYPE, type ContractRegistryCache } from '@rawbox/plugin/core';
 import {
   BoxStrategy,
   RAWBOX_KEY_SIZE_MAX,
@@ -26,14 +27,39 @@ import {
   resolveKeyOwnerMap,
   resolveKeyTable,
   type ResolvedStorageKey,
+  type StorageKeyOwner,
+  type StorageKeySeed,
 } from './key-table.js';
-import { TIMEOUT_MS_MAX, UNBOUNDED_TIMEOUT } from './step-types.js';
+import {
+  DETAIL,
+  RAWBOX_KEY_CHARACTER_SET,
+  describeStep,
+  describeValueKind,
+} from './validation-text.js';
+import {
+  collectLiteralBindingProblems,
+  collectRawStepList,
+  collectRemovedStorageBlockProblems,
+  collectRetrySpellingProblems,
+  collectStrategyFieldProblems,
+  collectTimeoutSpellingProblems,
+} from './validation-pre-schema.js';
+import { isPlainObject } from '../utils/guards.js';
+
+export { RAWBOX_KEY_CHARACTER_SET } from './validation-text.js';
+export {
+  collectLiteralBindingProblems,
+  collectRemovedStorageBlockProblems,
+  collectRetrySpellingProblems,
+  collectStrategyFieldProblems,
+  collectTimeoutSpellingProblems,
+} from './validation-pre-schema.js';
 
 // ---------------------------------------------------------------------------
 // Compiled validators
 //
 // `Workflow` is the *authoring* model — what a `.yaml`/`.json` file parses
-// into. `ResolvedWorkflow` is the runtime model the XState layer consumes.
+// into. `ResolvedWorkflow` is the runtime model the machine layer consumes.
 // They are different schemas on purpose, so each gets its own entry point
 // below.
 // ---------------------------------------------------------------------------
@@ -43,6 +69,23 @@ const resolvedWorkflowValidator = Compile(ResolvedWorkflow);
 
 /** Placeholder used when the caller does not supply the document's path. */
 const UNKNOWN_SOURCE = '<file>';
+
+/** A refused document as one error: what failed, then every problem as a bullet. */
+function preflightError(failure: string, problems: readonly string[]): Error {
+  return new Error(
+    `Preflight Check: ${failure}:\n` + problems.map((problem) => `  - ${problem}`).join('\n'),
+  );
+}
+
+function storageError(problems: readonly string[], source: string): Error {
+  const where = source === UNKNOWN_SOURCE ? '' : ` in ${source}`;
+  return preflightError(`Storage validation failed${where}`, problems);
+}
+
+/** The outcome of one `storage:` rule: `Ok`, or every problem it found at once. */
+function storageResult(problems: readonly string[], source: string): Result<void, Error> {
+  return problems.length === 0 ? ok(undefined) : err(storageError(problems, source));
+}
 
 const VALID_KIND_LIST = Object.values(DOCUMENT_KIND);
 
@@ -70,8 +113,8 @@ function valueAtInstancePath(document: unknown, instancePath: string): unknown {
     const segment = rawSegment.replace(/~1/g, '/').replace(/~0/g, '~');
     if (Array.isArray(current)) {
       current = current[Number(segment)];
-    } else if (typeof current === 'object' && current !== null) {
-      current = (current as Record<string, unknown>)[segment];
+    } else if (isPlainObject(current)) {
+      current = current[segment];
     } else {
       return undefined;
     }
@@ -165,9 +208,6 @@ export function formatValidationErrors(
     .join('\n');
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 // ---------------------------------------------------------------------------
 // Storage size budget
@@ -195,15 +235,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 // See FORMAT.md, "Validation".
 // ---------------------------------------------------------------------------
 
-/** Continuation indent for the extra lines of one diagnostic. */
-const DETAIL = '\n    ';
 
-/**
- * The whole character set a storage key may draw on: ASCII letters, digits,
- * underscore, dot and hyphen — at least one of them, so
- * the empty key is excluded by the same expression.
- */
-export const RAWBOX_KEY_CHARACTER_SET = /^[A-Za-z0-9_.-]+$/;
 
 /** The same set as a single character, used to point at what offends. */
 const KEY_CHARACTER = /[A-Za-z0-9_.-]/;
@@ -296,25 +328,6 @@ export function checkValueSize(parameters: {
 // `[[a, b, c]]` says "one entry holding a list" using the data model itself.
 // ---------------------------------------------------------------------------
 
-/** How a rejected seed value is named in the mandatory-list diagnostic. */
-function describeValueKind(value: unknown): string {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'a list';
-  switch (typeof value) {
-    case 'string':
-      return 'a string';
-    case 'number':
-      return 'a number';
-    case 'boolean':
-      return 'a boolean';
-    case 'object':
-      return 'a map';
-    case 'undefined':
-      return 'undefined';
-    default:
-      return `a ${typeof value}`;
-  }
-}
 
 /**
  * Renders `value` wrapped in a single-element list, so the diagnostic can show
@@ -412,19 +425,14 @@ export type QueueCeilingStrategy = Extract<BoxStrategy, { queueSizeMax: number }
  * full-capacity seed and telling the author to raise a ceiling that already
  * fit.
  *
- * **The prose is not this function's either, and that is the subtler half.**
- * The message used to end on "one slot is permanently reserved to distinguish a
- * full queue from an empty one" as a literal, which holds for `lmdb-fifo`
- * alone and would be false for any queue strategy that reserves no slot — a
- * verifier asserting, inside the author's own diagnostic, a property their queue
- * does not have. So the explanation is now
+ * **The prose is not this function's either.** "one slot is permanently reserved
+ * to distinguish a full queue from an empty one" holds for `lmdb-fifo` and would
+ * be false for a queue strategy that reserves no slot, so the explanation is
  * {@link StrategyDescriptor.seedCapacityNote}, declared by the strategy it
- * describes and absent from the strategy with nothing to explain. Both the
- * clause and the "raise it to at least N" figure are then derived from the one
- * quantity that decides both — `queueSizeMax - capacity`, the shortfall — so
- * the sentence and the number cannot disagree with each other or with the
- * registry. `lmdb-fifo`'s wording is byte-for-byte what it always was, which
- * `tests/validation.test.ts` (T12) pins.
+ * describes. Both the clause and the "raise it to at least N" figure derive from
+ * the one quantity that decides both — `queueSizeMax - capacity` — so the
+ * sentence and the number cannot disagree. `tests/validation.test.ts` (T12) pins
+ * `lmdb-fifo`'s wording.
  *
  * The parameter is narrowed to {@link QueueCeilingStrategy} rather than widened
  * to the bare `BoxStrategy` union because the message quotes
@@ -663,10 +671,9 @@ export interface StorageBinding {
    * The workflow the **key table** names — `storage.keys.<key>.workflow` — or
    * `undefined` when the key is this workflow's.
    *
-   * Read off `resolveKeyOwnerMap` (`key-table.ts`), which is the whole of what
-   * used to require walking the step list looking for `{ key, workflow }`: a
-   * key declared foreign is foreign in *every* binding that names it, including
-   * the bare-key ones that carry no marker of their own.
+   * Read off `resolveKeyOwnerMap` (`key-table.ts`): a key declared foreign is
+   * foreign in *every* binding that names it, including the bare-key ones that
+   * carry no marker of their own.
    */
   readonly keyWorkflow: string | undefined;
   /**
@@ -751,12 +758,6 @@ function describeBindingRef(
  * budget a document as soon as it is schema-valid.
  */
 export function collectStorageBindingList(workflow: unknown): StorageBinding[] {
-  const steps = isPlainObject(workflow) ? workflow.steps : undefined;
-
-  if (!Array.isArray(steps)) {
-    return [];
-  }
-
   // Which keys `storage:` declares to be another workflow's. Computed once for
   // the whole walk, and read per binding — the field read that replaced this
   // traversal's old job of *discovering* cross-workflow keys from the shape of
@@ -766,41 +767,36 @@ export function collectStorageBindingList(workflow: unknown): StorageBinding[] {
     isPlainObject(workflow) ? workflow.storage : undefined,
   );
 
-  const bindingList: StorageBinding[] = [];
-
-  for (const [stepIndex, step] of steps.entries()) {
-    if (!isPlainObject(step)) continue;
-
-    const stepLabel =
-      typeof step.label === 'string' && step.label.length > 0
-        ? step.label
-        : undefined;
-
-    for (const role of BINDING_ROLE_LIST) {
-      const record = step[role];
-      if (!isPlainObject(record)) continue;
-
-      for (const [field, ref] of Object.entries(record)) {
-        const described = describeBindingRef(ref);
-        if (described === undefined) continue;
-
+  return collectRawStepList(workflow).flatMap(({ stepIndex, step, label }) =>
+    BINDING_ROLE_LIST.flatMap((role) =>
+      describeBindingRecord(step[role]).map(({ field, described }): StorageBinding => {
         const keyWorkflow = ownerMap.get(described.key)?.workflow;
 
-        bindingList.push({
+        return {
           key: described.key,
           role,
           path: keyPath(`steps[${stepIndex}].${role}`, field),
-          stepLabel,
+          stepLabel: label,
           bindingWorkflow: described.workflow,
           keyWorkflow,
           owningWorkflow: described.workflow ?? keyWorkflow,
           crossWorkflow: described.declaresWorkflow || keyWorkflow !== undefined,
-        });
-      }
-    }
-  }
+        };
+      }),
+    ),
+  );
+}
 
-  return bindingList;
+/** Each field of an `inputs:`/`outputs:`/`errors:` record that names a key. */
+function describeBindingRecord(
+  record: unknown,
+): { field: string; described: NonNullable<ReturnType<typeof describeBindingRef>> }[] {
+  if (!isPlainObject(record)) return [];
+
+  return Object.entries(record).flatMap(([field, ref]) => {
+    const described = describeBindingRef(ref);
+    return described === undefined ? [] : [{ field, described }];
+  });
 }
 
 /**
@@ -934,24 +930,9 @@ function collectUnwrittenReadProblems(
   // which keys the block even names.
   const { byKey } = resolveKeyTable(storage);
 
-  // A key gets a value from a seed or from a write, and the two are
-  // interchangeable here — this rule asks only whether *something* supplies
-  // one. A strategy alone deliberately does not count: declaring a key's box
-  // says how it stores, not that anything ever puts something in it.
-  const suppliedKeySet = new Set<string>();
-  for (const entry of byKey.values()) {
-    if (entry.hasSeed) {
-      suppliedKeySet.add(entry.key);
-    }
-  }
-  for (const binding of bindingList) {
-    if (binding.role !== 'inputs') {
-      suppliedKeySet.add(binding.key);
-    }
-  }
-
-  const problems: string[] = [];
+  const suppliedKeySet = collectSuppliedKeySet(byKey, bindingList);
   const reportedKeySet = new Set<string>();
+  const problems: string[] = [];
 
   for (const binding of bindingList) {
     if (binding.role !== 'inputs' || binding.crossWorkflow) continue;
@@ -961,30 +942,120 @@ function collectUnwrittenReadProblems(
     reportedKeySet.add(binding.key);
 
     const entry = byKey.get(binding.key);
-    const strategy = entry?.strategy ?? storage.defaultStrategy;
-    const stepName = binding.stepLabel ? ` (step "${binding.stepLabel}")` : '';
-    const rendered = JSON.stringify(binding.key);
-
     problems.push(
-      `${binding.path}${stepName} reads storage key ${rendered}, but no step ` +
-        `writes it and no storage.keys entry seeds it. That read cannot ` +
-        `succeed: ${describeEmptyRead(strategy)}.${DETAIL}` +
-        `Supply the key, either way round:${DETAIL}` +
-        `  - seed it — set ${suggestSeedPath(binding.key, entry)} to the value ` +
-        `it should start with; or${DETAIL}` +
-        `  - have a step write it — name ${rendered} in some step's outputs: ` +
-        `or errors: binding.${DETAIL}` +
-        `A write by any step counts, whatever the order: reading at step 1 what ` +
-        `step 5 writes is legal and is not reported here.${DETAIL}` +
-        `If the key belongs to another workflow, say so — set ` +
-        `${keyPath('storage.keys', binding.key)}.workflow to that workflow's ` +
-        `name, or write this binding as ` +
-        `{ key: ${binding.key}, workflow: <workflow name> }. Either spelling ` +
-        `makes it a cross-workflow read, and neither is reported here.`,
+      describeUnwrittenRead(binding, entry, entry?.strategy ?? storage.defaultStrategy),
     );
   }
 
   return problems;
+}
+
+/**
+ * The keys something supplies a value for: a seed or a write by any step. The
+ * two are interchangeable here — the rule asks only whether *something* puts a
+ * value in. A strategy alone deliberately does not count: declaring a key's box
+ * says how it stores, not that anything ever writes to it.
+ */
+function collectSuppliedKeySet(
+  byKey: ReadonlyMap<string, ResolvedStorageKey>,
+  bindingList: readonly StorageBinding[],
+): Set<string> {
+  const suppliedKeySet = new Set<string>();
+  for (const entry of byKey.values()) {
+    if (entry.seed !== undefined) {
+      suppliedKeySet.add(entry.key);
+    }
+  }
+  for (const binding of bindingList) {
+    if (binding.role !== 'inputs') {
+      suppliedKeySet.add(binding.key);
+    }
+  }
+  return suppliedKeySet;
+}
+
+function describeUnwrittenRead(
+  binding: StorageBinding,
+  entry: ResolvedStorageKey | undefined,
+  strategy: BoxStrategy | undefined,
+): string {
+  const stepName = binding.stepLabel ? ` (step "${binding.stepLabel}")` : '';
+  const rendered = JSON.stringify(binding.key);
+
+  return (
+    `${binding.path}${stepName} reads storage key ${rendered}, but no step ` +
+    `writes it and no storage.keys entry seeds it. That read cannot ` +
+    `succeed: ${describeEmptyRead(strategy)}.${DETAIL}` +
+    `Supply the key, either way round:${DETAIL}` +
+    `  - seed it — set ${suggestSeedPath(binding.key, entry)} to the value ` +
+    `it should start with; or${DETAIL}` +
+    `  - have a step write it — name ${rendered} in some step's outputs: ` +
+    `or errors: binding.${DETAIL}` +
+    `A write by any step counts, whatever the order: reading at step 1 what ` +
+    `step 5 writes is legal and is not reported here.${DETAIL}` +
+    `If the key belongs to another workflow, say so — set ` +
+    `${keyPath('storage.keys', binding.key)}.workflow to that workflow's ` +
+    `name, or write this binding as ` +
+    `{ key: ${binding.key}, workflow: <workflow name> }. Either spelling ` +
+    `makes it a cross-workflow read, and neither is reported here.`
+  );
+}
+
+/**
+ * Every rule a seed value must meet under its key's strategy.
+ *
+ * `subject` names the field holding the value, so a workflow's own seed and a
+ * workspace override of it break a rule in the identical sentence, pointed at
+ * the document that holds the value.
+ *
+ * A list-expanding seed (`descriptorFor(strategy).seedExpandsList`) is the
+ * queue's initial contents, one entry per element: it must be a list,
+ * `valueSizeMax` bounds each element rather than the list, and the element
+ * count is bounded by the strategy's declared capacity. Without the list there
+ * is no element to measure and no count to check, so nothing further is
+ * reported. Any other seed is one stored value, measured whole.
+ */
+export function collectSeedValueProblems(parameters: {
+  value: unknown;
+  strategy: BoxStrategy;
+  subject: string;
+  strategyLabel: string;
+}): string[] {
+  const { value, strategy, subject, strategyLabel } = parameters;
+
+  if (!descriptorFor(strategy).seedExpandsList) {
+    const problem = checkValueSize({ value, strategy, subject, strategyLabel });
+    return problem ? [problem] : [];
+  }
+
+  const shapeProblem = checkFifoSeedIsList({ value, strategy, subject, strategyLabel });
+  if (shapeProblem) return [shapeProblem];
+
+  const entryList = value as readonly unknown[];
+  const problemList: string[] = [];
+
+  // `checkFifoSeedLength` quotes `queueSizeMax`, so it needs a strategy that
+  // declares one. The test is on the shape, not on `strategy.name`: a future
+  // list-expanding strategy with no declared ceiling is simply skipped.
+  if ('queueSizeMax' in strategy) {
+    const lengthProblem = checkFifoSeedLength({ entryList, strategy, subject, strategyLabel });
+    if (lengthProblem) problemList.push(lengthProblem);
+  }
+
+  entryList.forEach((entry, entryIndex) => {
+    const problem = checkValueSize({
+      value: entry,
+      strategy,
+      subject: `${subject}[${entryIndex}]`,
+      strategyLabel,
+      note:
+        `Each element of an ${strategy.name} seed becomes one queue entry, ` +
+        `so valueSizeMax bounds the element rather than the whole list.`,
+    });
+    if (problem) problemList.push(problem);
+  });
+
+  return problemList;
 }
 
 /**
@@ -1009,6 +1080,18 @@ function collectUnwrittenReadProblems(
  * here rather than from a second entry point with a second header: an author
  * fixing a `storage:` block should see one list.
  */
+/** Key size and character-set diagnostics for one storage key. */
+function collectKeyRuleProblems(key: string, keyLabel: string): string[] {
+  const problems: string[] = [];
+  const keySizeProblem = checkKeySize({ key, keyLabel });
+  if (keySizeProblem) problems.push(keySizeProblem);
+
+  const keyCharacterProblem = checkKeyCharacterSet({ key, keyLabel });
+  if (keyCharacterProblem) problems.push(keyCharacterProblem);
+
+  return problems;
+}
+
 export function validateStorageSizes(
   workflow: Workflow,
   source: string = UNKNOWN_SOURCE,
@@ -1037,7 +1120,7 @@ export function validateStorageSizes(
 
   const problems: string[] = [];
 
-  for (const { key, strategy, hasSeed, seed: seedValue, declaredAt } of keyEntryList) {
+  for (const { key, strategy, seed, declaredAt } of keyEntryList) {
     // `storage.keys.<key>.strategy`, or `storage.defaultStrategy` for a key
     // that declares none — the field an author edits to change what this key's
     // box will hold.
@@ -1045,92 +1128,14 @@ export function validateStorageSizes(
     // `storage.keys.<key>`: the one block the author actually wrote.
     const keyLabel = `Storage key ${JSON.stringify(key)} (declared at ${declaredAt.key})`;
 
-    const keySizeProblem = checkKeySize({ key, keyLabel });
-    if (keySizeProblem) problems.push(keySizeProblem);
+    problems.push(...collectKeyRuleProblems(key, keyLabel));
 
-    const keyCharacterProblem = checkKeyCharacterSet({ key, keyLabel });
-    if (keyCharacterProblem) problems.push(keyCharacterProblem);
+    if (seed === undefined) continue;
+    const { value: seedValue, declaredAt: seedLabel } = seed;
 
-    if (!hasSeed) continue;
-
-    // Present exactly when `hasSeed` is (`ResolvedStorageKey`'s invariant,
-    // `key-table.ts`), which the guard above already established.
-    const seedLabel = declaredAt.seed!;
-
-    if (descriptorFor(strategy).seedExpandsList) {
-      // A FIFO seed is the queue's initial contents, one entry per element.
-      // Two consequences follow, and both are checkable from the document
-      // alone:
-      //
-      //   - `valueSizeMax` bounds *an element*, not the list, because it is an
-      //     element that becomes a stored value. Measuring the list whole would
-      //     accept a document whose third item cannot be written.
-      //   - the element count is the queue's initial depth, so it is bounded by
-      //     whatever capacity the strategy declares, `seedCapacityOf(strategy)`
-      //     — its own row in the strategy registry, not this function. Queue
-      //     strategies can answer differently (`lmdb-fifo` reserves a slot,
-      //     others need not), which is exactly why it is read rather than
-      //     computed here.
-      //
-      // The mandatory list is what makes both of these well defined: without it
-      // there is no element to measure and no count to check. `resolveWorkflow`
-      // expands the same list into one `Seed` per element, so what is measured
-      // here and what is written at run time are the same values.
-      const shapeProblem = checkFifoSeedIsList({
-        value: seedValue,
-        strategy,
-        subject: seedLabel,
-        strategyLabel,
-      });
-      if (shapeProblem) {
-        problems.push(shapeProblem);
-        continue;
-      }
-
-      const entryList = seedValue as readonly unknown[];
-
-      // `checkFifoSeedLength`'s message quotes `queueSizeMax`, so it needs a
-      // strategy that declares one — hence a narrowing here that the branch
-      // above does not need. It is a test on the **shape**, not on
-      // `strategy.name`: every queue strategy passes it and any future
-      // list-expanding strategy with no declared ceiling is simply skipped,
-      // with no name to add. What differs *between* queue strategies —
-      // capacity, and whether a slot is reserved — is read from the registry
-      // inside that function, not decided here.
-      if ('queueSizeMax' in strategy) {
-        const lengthProblem = checkFifoSeedLength({
-          entryList,
-          strategy,
-          subject: seedLabel,
-          strategyLabel,
-        });
-        if (lengthProblem) problems.push(lengthProblem);
-      }
-
-      entryList.forEach((entry, entryIndex) => {
-        const problem = checkValueSize({
-          value: entry,
-          strategy,
-          subject: `${seedLabel}[${entryIndex}]`,
-          strategyLabel,
-          note:
-            `Each element of an ${strategy.name} seed becomes one queue entry, ` +
-            `so valueSizeMax bounds the element rather than the whole list.`,
-        });
-        if (problem) problems.push(problem);
-      });
-
-      continue;
-    }
-
-    // `lmdb-kv`: one seed, one stored value, measured whole.
-    const problem = checkValueSize({
-      value: seedValue,
-      strategy,
-      subject: seedLabel,
-      strategyLabel,
-    });
-    if (problem) problems.push(problem);
+    problems.push(
+      ...collectSeedValueProblems({ value: seedValue, strategy, subject: seedLabel, strategyLabel }),
+    );
   }
 
   // Keys a step binds and `storage:` never mentions. There is no seed value to
@@ -1144,11 +1149,7 @@ export function validateStorageSizes(
       `Storage key ${JSON.stringify(bound.key)} ` +
       `(bound at ${bound.path}, declared nowhere in storage:)`;
 
-    const keySizeProblem = checkKeySize({ key: bound.key, keyLabel });
-    if (keySizeProblem) problems.push(keySizeProblem);
-
-    const keyCharacterProblem = checkKeyCharacterSet({ key: bound.key, keyLabel });
-    if (keyCharacterProblem) problems.push(keyCharacterProblem);
+    problems.push(...collectKeyRuleProblems(bound.key, keyLabel));
   }
 
   // Reads that nothing feeds. Last, because it is about the document's
@@ -1156,28 +1157,15 @@ export function validateStorageSizes(
   // the list top-down has finished with the key table by the time they reach it.
   problems.push(...collectUnwrittenReadProblems(workflow, storage));
 
-  if (problems.length === 0) {
-    return ok(undefined);
-  }
-
-  const where = source === UNKNOWN_SOURCE ? '' : ` in ${source}`;
-
-  return err(
-    new Error(
-      `Preflight Check: Storage validation failed${where}:\n` +
-        problems.map((problem) => `  - ${problem}`).join('\n'),
-    ),
-  );
+  return storageResult(problems, source);
 }
 
 // ---------------------------------------------------------------------------
 // One workflow, one store
 //
 // A step's outputs are written and the *next* step's inputs are read inside a
-// **single transaction** — `syncData` opens one and does both halves in it
-// (`machine/actors/sync-db-actor.ts:32-51`), over `BoxStoreLmdb.transaction`,
-// which runs the whole callback inside one `transactionSync`
-// (`@rawbox/store`, `box-store/box-store-lmdb.ts:817`). Both halves in one
+// **single transaction** — `syncData` (`machine/actors/sync-db-actor.ts`) hands
+// both halves to `BoxStore.transact` as one atomic batch. Both halves in one
 // commit is the point of that actor: a crash between them would leave a run
 // having consumed an input without recording the output that consumed it.
 //
@@ -1283,66 +1271,46 @@ interface StoreParticipant {
  * document that has not been through the schema without throwing.
  */
 function collectStoreParticipantList(workflow: unknown): StoreParticipant[] {
-  const storage = isPlainObject(workflow) ? workflow.storage : undefined;
-
-  if (!isPlainObject(storage)) {
-    return [];
-  }
-
-  const defaultStrategy = storage.defaultStrategy;
+  const block = readStorageBlock(workflow);
 
   // Without a default there is no `keys[key].strategy ?? defaultStrategy` to
   // resolve with, so most keys have no store at all and any comparison would be
   // over a fraction of the document. The schema requires the field, and its
   // error for the missing one is what the author needs to see.
-  if (!isPlainObject(defaultStrategy)) {
+  if (block === undefined) {
     return [];
   }
+
+  const { storage, defaultStrategy } = block;
 
   // `resolveKeyTable` is the one place `keys:` is read (`key-table.ts`), so
   // every declared per-key strategy reaches this sweep through the same
   // table the budget and the size rules use.
-  //
-  // `keys:` is re-narrowed defensively first, because this function's own
-  // contract — stated above — is to tolerate a document that never reached the
-  // schema, and `resolveKeyTable`'s precondition is the opposite (a
-  // schema-valid block). A malformed `keys:` is dropped here rather than
-  // handed across that boundary.
-  const keys = isPlainObject(storage.keys) ? storage.keys : {};
+  const { entryList, byKey } = resolveKeyTable(storage);
 
-  const { entryList, byKey } = resolveKeyTable({
-    defaultStrategy: defaultStrategy as BoxStrategy,
-    keys,
-  } as unknown as Storage);
-
-  const participantList: StoreParticipant[] = [
-    {
-      key: undefined,
-      source: 'storage.defaultStrategy',
-      strategy: defaultStrategy as BoxStrategy,
-      store: storeIdentityOf(defaultStrategy as BoxStrategy),
-    },
-  ];
-
-  const seenKeySet = new Set<string>();
-
-  const keyList = [
+  const keyList = new Set([
     // Keys the table declares to be another workflow's are not this workflow's
     // to keep co-transactional — see the section header. A field read, where
     // the binding half of the same exclusion needs `collectBoundStorageKeyList`
     // to have walked the steps.
     ...entryList
-      .filter((entry) => entry.workflow === undefined)
+      .filter((entry) => entry.owner === undefined)
       .map((entry) => entry.key),
     ...collectBoundStorageKeyList(workflow).map((bound) => bound.key),
+  ]);
+
+  const participantList: StoreParticipant[] = [
+    {
+      key: undefined,
+      source: 'storage.defaultStrategy',
+      strategy: defaultStrategy,
+      store: storeIdentityOf(defaultStrategy),
+    },
   ];
 
   for (const key of keyList) {
-    if (seenKeySet.has(key)) continue;
-    seenKeySet.add(key);
-
     const entry = byKey.get(key);
-    const strategy = entry?.strategy ?? (defaultStrategy as BoxStrategy);
+    const strategy = entry?.strategy ?? defaultStrategy;
 
     // Defensive, and only reachable ahead of the schema: a strategy block that
     // is not an object has no `name` to look up, and the schema reports it by
@@ -1358,12 +1326,41 @@ function collectStoreParticipantList(workflow: unknown): StoreParticipant[] {
       // `storage.defaultStrategy` — which is the field that actually chose its
       // store.
       source: entry?.declaredAt.strategy ?? 'storage.defaultStrategy',
-      strategy: strategy as BoxStrategy,
-      store: storeIdentityOf(strategy as BoxStrategy),
+      strategy,
+      store: storeIdentityOf(strategy),
     });
   }
 
   return participantList;
+}
+
+/**
+ * The `storage:` block of a document that has not been through the schema, with
+ * its `defaultStrategy`, or `undefined` when either is not an object.
+ *
+ * `keys:` is re-narrowed defensively: this module's sweeps tolerate a document
+ * that never reached the schema, and `resolveKeyTable`'s precondition is the
+ * opposite (a schema-valid block), so a malformed `keys:` is dropped here
+ * rather than handed across that boundary.
+ */
+function readStorageBlock(
+  workflow: unknown,
+): { storage: Storage; defaultStrategy: BoxStrategy } | undefined {
+  const storage = isPlainObject(workflow) ? workflow.storage : undefined;
+  if (!isPlainObject(storage) || !isPlainObject(storage.defaultStrategy)) {
+    return undefined;
+  }
+
+  // The casts are the schema boundary: an object that passed `isPlainObject` is
+  // read as the shape the schema guarantees, and the strategy-field and schema
+  // checks report any document where it is not.
+  const defaultStrategy = storage.defaultStrategy as BoxStrategy;
+  const keys = isPlainObject(storage.keys) ? storage.keys : {};
+
+  return {
+    storage: { defaultStrategy, keys } as unknown as Storage,
+    defaultStrategy,
+  };
 }
 
 /** How a participant is named as the subject of a sentence. */
@@ -1446,7 +1443,10 @@ function collectStoreSplitProblems(workflow: unknown): string[] {
   }
 
   const [referenceGroup, ...divergentGroupList] = [...groupList.values()];
-  const reference = pickStoreSpokesman(referenceGroup!);
+  if (referenceGroup === undefined) {
+    return [];
+  }
+  const reference = pickStoreSpokesman(referenceGroup);
 
   return divergentGroupList.map((group) => {
     const spokesman = pickStoreSpokesman(group);
@@ -1508,18 +1508,7 @@ export function validateCoTransactionalStore(
 ): Result<void, Error> {
   const problems = collectStoreSplitProblems(workflow);
 
-  if (problems.length === 0) {
-    return ok(undefined);
-  }
-
-  const where = source === UNKNOWN_SOURCE ? '' : ` in ${source}`;
-
-  return err(
-    new Error(
-      `Preflight Check: Storage validation failed${where}:\n` +
-        problems.map((problem) => `  - ${problem}`).join('\n'),
-    ),
-  );
+  return storageResult(problems, source);
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,13 +1557,14 @@ export function validateCoTransactionalStore(
  * workflow's, as a diagnostic saying which of the two the author has to give up
  * and why the combination cannot be honoured.
  */
-function describeSeededForeignKey(entry: ResolvedStorageKey): string {
-  const { key, workflow, declaredAt } = entry;
-  // Both present by the caller's guards: `declaredAt.seed` exactly when
-  // `hasSeed`, `declaredAt.workflow` exactly when `entry.workflow` is set
-  // (`StorageKeyDeclaration`, `key-table.ts`).
-  const seedPath = declaredAt.seed!;
-  const workflowPath = declaredAt.workflow!;
+function describeSeededForeignKey(
+  key: string,
+  seed: StorageKeySeed,
+  owner: StorageKeyOwner,
+): string {
+  const seedPath = seed.declaredAt;
+  const workflowPath = owner.declaredAt;
+  const workflow = owner.workflow;
 
   return (
     `Storage key ${JSON.stringify(key)} is seeded at ${seedPath}, but ` +
@@ -1597,10 +1587,8 @@ function describeSeededForeignKey(entry: ResolvedStorageKey): string {
  * A `keys:` entry naming the workflow it is written in, as a diagnostic saying
  * what the field is for rather than merely refusing it.
  */
-function describeSelfOwnedKey(entry: ResolvedStorageKey, name: string): string {
-  const { key, declaredAt } = entry;
-  // Present exactly when `entry.workflow` is, which the caller has established.
-  const workflowPath = declaredAt.workflow!;
+function describeSelfOwnedKey(key: string, owner: StorageKeyOwner, name: string): string {
+  const workflowPath = owner.declaredAt;
 
   return (
     `Storage key ${JSON.stringify(key)} declares ` +
@@ -1617,14 +1605,76 @@ function describeSelfOwnedKey(entry: ResolvedStorageKey, name: string): string {
 }
 
 /**
- * Reject a document whose `storage:` block contradicts itself about a key:
- * seeded while owned by another workflow, or owned by the workflow it is
- * written in.
+ * A `keys:` entry expecting writes to a key it declares to be another
+ * workflow's.
+ */
+function describeForeignMaxAge(
+  key: string,
+  maxAgePath: string,
+  owner: StorageKeyOwner,
+): string {
+  const workflow = JSON.stringify(owner.workflow);
+
+  return (
+    `Storage key ${JSON.stringify(key)} sets ${maxAgePath}, but ` +
+    `${owner.declaredAt} declares it to belong to workflow ${workflow}.` +
+    `${DETAIL}` +
+    `Only the workflow that owns a key declares maxAgeMs: this one never ` +
+    `writes the key, so it cannot keep it fresh.${DETAIL}` +
+    `Delete ${maxAgePath} and declare it in workflow ${workflow}; or drop ` +
+    `${owner.declaredAt} if this workflow owns the key and writes it.`
+  );
+}
+
+/** A `maxAgeMs` on a key no step here writes, so nothing could ever meet it. */
+function describeUnwrittenMaxAge(key: string, maxAgePath: string): string {
+  const rendered = JSON.stringify(key);
+
+  return (
+    `${maxAgePath} expects storage key ${rendered} to be written, but no step ` +
+    `in this workflow writes it through outputs:, so it could never be met.` +
+    `${DETAIL}` +
+    `A binding in errors: does not count: it is written only when a step ` +
+    `fails.${DETAIL}` +
+    `Bind ${rendered} in the outputs: of the step that produces it, or delete ` +
+    `${maxAgePath}.`
+  );
+}
+
+/** The problems with a `keys:` entry that declares another workflow's box. */
+function collectForeignEntryProblems(
+  { key, seed, maxAgeMs, declaredAt }: ResolvedStorageKey,
+  owner: StorageKeyOwner,
+  workflowName: unknown,
+): string[] {
+  const problems: string[] = [];
+
+  if (seed !== undefined) {
+    problems.push(describeSeededForeignKey(key, seed, owner));
+  }
+
+  // `owner.workflow` is always a string, so a document that has no `name:`
+  // yet (exported and called early) does not make a foreign key self-owned.
+  if (owner.workflow === workflowName) {
+    // The owner is the thing that is wrong, so nothing else is said about it.
+    problems.push(describeSelfOwnedKey(key, owner, owner.workflow));
+  } else if (maxAgeMs !== undefined) {
+    problems.push(
+      describeForeignMaxAge(key, `${declaredAt.key}.maxAgeMs`, owner),
+    );
+  }
+
+  return problems;
+}
+
+/**
+ * Reject a document with a `keys:` entry that cannot be honoured: seeded or
+ * given a `maxAgeMs` while owned by another workflow, owned by the workflow it
+ * is written in, or given a `maxAgeMs` that no step's `outputs:` could meet.
  *
- * Both are properties of the key table read on its own — no step participates
- * in either — which is what separates this from
+ * Each is about what one entry declares, which is what separates this from
  * {@link validateStorageOwnership}, the rule about bindings that contradict a
- * key's declared owner.
+ * key's declared owner. Only `maxAgeMs` looks at the steps at all.
  *
  * Reads the entries off {@link resolveKeyTable} rather than walking
  * `storage.keys` again, so the rule and the normalisation cannot disagree about
@@ -1655,35 +1705,25 @@ export function validateStorageKeyTable(
 
   const { entryList } = resolveKeyTable(workflow.storage);
 
-  const problems: string[] = [];
-
-  for (const entry of entryList) {
-    if (entry.workflow === undefined) continue;
-
-    if (entry.hasSeed) {
-      problems.push(describeSeededForeignKey(entry));
-    }
-
-    // `workflow.name` is a required, non-empty string once the schema has
-    // passed; the guard is for the exported-and-called-early case, where a
-    // missing name must not turn every foreign key into a self-owned one.
-    if (typeof workflow.name === 'string' && entry.workflow === workflow.name) {
-      problems.push(describeSelfOwnedKey(entry, workflow.name));
-    }
-  }
-
-  if (problems.length === 0) {
-    return ok(undefined);
-  }
-
-  const where = source === UNKNOWN_SOURCE ? '' : ` in ${source}`;
-
-  return err(
-    new Error(
-      `Preflight Check: Storage validation failed${where}:\n` +
-        problems.map((problem) => `  - ${problem}`).join('\n'),
-    ),
+  const writtenKeys = new Set(
+    collectStorageBindingList(workflow)
+      .filter((binding) => binding.role === 'outputs')
+      .map((binding) => binding.key),
   );
+
+  const problems = entryList.flatMap((entry) => {
+    const { key, owner, maxAgeMs, declaredAt } = entry;
+
+    if (owner !== undefined) {
+      return collectForeignEntryProblems(entry, owner, workflow.name);
+    }
+
+    return maxAgeMs === undefined || writtenKeys.has(key)
+      ? []
+      : [describeUnwrittenMaxAge(key, `${declaredAt.key}.maxAgeMs`)];
+  });
+
+  return storageResult(problems, source);
 }
 
 // ---------------------------------------------------------------------------
@@ -1729,8 +1769,7 @@ export function validateStorageKeyTable(
 // ## What is deliberately *not* a rule here
 //
 // A binding naming a workflow for a key the table says nothing about. That is
-// the pre-existing form working exactly as it always has, and it says something
-// the key table cannot: a key table maps a key *name* to one owner, so two
+// legal, and says something the key table cannot: a key table maps a key *name* to one owner, so two
 // bindings reading `metrics` from two different workflows — two genuinely
 // different boxes — are expressible only per binding.
 // ---------------------------------------------------------------------------
@@ -1833,682 +1872,7 @@ export function validateStorageOwnership(
 ): Result<void, Error> {
   const problems = collectStorageOwnershipProblems(workflow);
 
-  if (problems.length === 0) {
-    return ok(undefined);
-  }
-
-  const where = source === UNKNOWN_SOURCE ? '' : ` in ${source}`;
-
-  return err(
-    new Error(
-      `Preflight Check: Storage validation failed${where}:\n` +
-        problems.map((problem) => `  - ${problem}`).join('\n'),
-    ),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// The removed `{ value: … }` binding
-//
-// An input once accepted an inline literal, which the resolver desugared into a
-// storage key it synthesised. The format has no such form: an input reads from
-// storage and from nowhere else, and a constant is declared as a key and seeded
-// exactly like every other input.
-//
-// The schema alone would reject `{ value: … }` — `InputRef` is
-// `string | { key, workflow? }` with `additionalProperties: false` — but it
-// would reject it as a union failure listing every branch that did not match,
-// which tells an author holding a working example from a month ago nothing
-// about what to write instead. Examples outlive formats, so this runs *before*
-// the schema and the message is the migration path itself.
-// ---------------------------------------------------------------------------
-
-/** Longest rendered literal worth inlining into the suggested `seed:` block. */
-const SEED_VALUE_RENDER_MAX = 60;
-
-/**
- * A value as it would be written in the document, or `placeholder` when it will
- * not fit on one line.
- *
- * `JSON.stringify` is exactly right here despite the target being YAML: JSON is
- * a subset of YAML 1.2, so whatever this renders can be pasted as-is. A value
- * too long to sit on one line, or one that does not render at all, falls back to
- * the placeholder rather than to a diagnostic the author has to scroll.
- */
-function renderInlineValue(
-  value: unknown,
-  limit: number,
-  placeholder: string,
-): string {
-  let rendered: string | undefined;
-  try {
-    rendered = JSON.stringify(value);
-  } catch {
-    rendered = undefined;
-  }
-
-  return rendered === undefined || rendered.length > limit ? placeholder : rendered;
-}
-
-/** The literal, as it would be written under `storage.keys.<key>.seed`. */
-function renderSeedValue(value: unknown): string {
-  return renderInlineValue(value, SEED_VALUE_RENDER_MAX, '<the value you wrote>');
-}
-
-/**
- * A storage key to suggest for a literal on input `field`, in the snake_case
- * every key in the format's own examples uses. `thenLabel` → `then_label`.
- *
- * It is a suggestion and nothing depends on it: the author may name the key
- * whatever they like, and the point of printing one is that the replacement can
- * be copied rather than composed.
- */
-function suggestSeedKey(field: string): string {
-  const snake = field
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/[^A-Za-z0-9]+/g, '_')
-    .toLowerCase()
-    .replace(/^_+|_+$/g, '');
-
-  return snake.length === 0 ? 'seeded_value' : snake;
-}
-
-/**
- * Every `{ value: … }` input binding in a document, as a diagnostic naming the
- * step, the field and the seed-plus-key that replaces it.
- *
- * Only `inputs` is swept. `{ value: … }` was never legal on an output or an
- * error — those write, and there is nothing to migrate — so the schema's own
- * error is the right one there.
- *
- * Takes `unknown` because it runs before the schema, on whatever `parseConfig`
- * returned.
- */
-export function collectLiteralBindingProblems(document: unknown): string[] {
-  const steps = isPlainObject(document) ? document.steps : undefined;
-
-  if (!Array.isArray(steps)) {
-    return [];
-  }
-
-  const problems: string[] = [];
-
-  for (const [stepIndex, step] of steps.entries()) {
-    if (!isPlainObject(step)) continue;
-
-    const inputs = step.inputs;
-    if (!isPlainObject(inputs)) continue;
-
-    const stepName =
-      typeof step.label === 'string' && step.label.length > 0
-        ? ` (step ${describeStep(step.label, stepIndex)})`
-        : '';
-
-    for (const [field, ref] of Object.entries(inputs)) {
-      if (!isPlainObject(ref) || !('value' in ref)) continue;
-
-      const seedKey = suggestSeedKey(field);
-
-      problems.push(
-        `${keyPath(`steps[${stepIndex}].inputs`, field)}${stepName} is a ` +
-          `{ value: … } inline literal. That binding form has been removed from ` +
-          `the workflow format: an input reads from storage, so a constant is ` +
-          `declared as a storage key and seeded like any other input.\n` +
-          `    Seed the value and bind the key:\n` +
-          `      storage:\n` +
-          `        keys:\n` +
-          `          ${seedKey}:\n` +
-          `            seed: ${renderSeedValue(ref.value)}\n` +
-          `      steps:\n` +
-          `        - inputs:\n` +
-          `            ${field}: ${seedKey}\n` +
-          `    The seeded value is checked against the contract's inputSchema ` +
-          `exactly as the literal was. A seeded key is writable by a later ` +
-          `step's outputs, which a literal was not.`,
-      );
-    }
-  }
-
-  return problems;
-}
-
-// ---------------------------------------------------------------------------
-// The removed `storage.strategies` and `storage.seed` blocks
-//
-// `storage:` once stated a key's strategy and a key's seed in two top-level
-// maps keyed by key name, beside the `keys:` entry that states them today.
-// Both are gone: one key is one entry (`StorageKeyEntry`, `workflow-types.ts`),
-// which is what lets every per-key rule read one table instead of merging two
-// idioms, and what stops a document from saying two different things about one
-// key in two places a reader has to hold at once.
-//
-// `Storage` is a `StrictObject`, so the schema *does* reject either block —
-// but it rejects it as "must not have additional properties", which tells an
-// author holding a working example from a month ago that a field is not
-// recognised and nothing whatever about the field having existed, having been
-// removed, or having a replacement. Examples outlive formats, and this format
-// did not bump `formatVersion` for the removal, so the only thing standing
-// between an older document and a mystery is this message. It therefore runs
-// **before the schema** — the same reason `collectStrategyFieldProblems` and
-// the `{ value: … }` sweep above do — and it prints the author's own keys,
-// with the author's own values, as the `keys:` block that replaces theirs. The
-// fix is meant to be copied, not composed.
-//
-// One diagnostic per block rather than per key: the block is what was removed,
-// the move is identical for every key in it, and an author part-way through a
-// migration wants one snippet holding all of them rather than one line each.
-// ---------------------------------------------------------------------------
-
-/** Longest rendered strategy block worth inlining into the suggested entry. */
-const STRATEGY_BLOCK_RENDER_MAX = 120;
-
-/** A key as it is written in a YAML mapping — quoted only when it must be. */
-function renderYamlKey(key: string): string {
-  return RAWBOX_KEY_CHARACTER_SET.test(key) ? key : JSON.stringify(key);
-}
-
-/**
- * The two removed blocks, in the order they were written in `storage:`, each
- * with the field a `keys:` entry states instead and how to render its value.
- *
- * A table rather than two near-identical functions, because the two messages
- * differ in exactly these four strings: everything else about them — that the
- * block is removed, that the replacement is one entry per key, the snippet
- * shape, the note about a key that was named in both — is the same sentence and
- * must stay the same sentence.
- */
-const REMOVED_STORAGE_BLOCK_LIST = [
-  {
-    block: 'strategies',
-    /** The `keys:` entry field that now states the same fact. */
-    field: 'strategy',
-    /** How the fact reads as the subject of "… is declared on the key itself". */
-    noun: "A key's strategy",
-    render: (value: unknown): string =>
-      renderInlineValue(
-        value,
-        STRATEGY_BLOCK_RENDER_MAX,
-        '<the strategy block you wrote>',
-      ),
-  },
-  {
-    block: 'seed',
-    field: 'seed',
-    noun: "A key's initial value",
-    render: renderSeedValue,
-  },
-] as const;
-
-/**
- * Each removed `storage:` block the document still writes, as a diagnostic
- * naming the block, saying it was removed, and printing the `keys:` entries
- * that replace it — built from the document's own keys and values.
- *
- * Takes `unknown` because it runs before the schema, on whatever `parseConfig`
- * returned. A block that is not a plain object is still reported — it is still
- * a field the format does not have — but with no entries to render, so the
- * message stops at the removal and the replacement's shape.
- */
-export function collectRemovedStorageBlockProblems(document: unknown): string[] {
-  const storage = isPlainObject(document) ? document.storage : undefined;
-
-  if (!isPlainObject(storage)) {
-    return [];
-  }
-
-  const problems: string[] = [];
-
-  for (const { block, field, noun, render } of REMOVED_STORAGE_BLOCK_LIST) {
-    if (!(block in storage)) continue;
-
-    const written = storage[block];
-    const entryList = isPlainObject(written) ? Object.entries(written) : [];
-
-    // A key the *other* removed block also names becomes one entry with both
-    // fields, not two entries. Said only when it is true, and said in both
-    // messages, because an author reading either one in isolation would
-    // otherwise paste two mappings under the same key.
-    const otherBlock = block === 'seed' ? 'strategies' : 'seed';
-    const other = storage[otherBlock];
-    const sharedKeyList = isPlainObject(other)
-      ? entryList.filter(([key]) => key in other).map(([key]) => key)
-      : [];
-
-    problems.push(
-      `storage.${block} has been removed from the workflow format. ${noun} is ` +
-        `declared on the key itself, in a storage.keys entry, so that ` +
-        `everything one key says is in one place.` +
-        (entryList.length === 0
-          ? `${DETAIL}Move each key into storage.keys as a ${field}: field.`
-          : `${DETAIL}Write ` +
-            (entryList.length === 1
-              ? `it as a storage.keys entry:`
-              : `them as storage.keys entries:`) +
-            `\n      storage:\n        keys:\n` +
-            entryList
-              .map(
-                ([key, value]) =>
-                  `          ${renderYamlKey(key)}:\n` +
-                  `            ${field}: ${render(value)}`,
-              )
-              .join('\n')) +
-        (sharedKeyList.length === 0
-          ? ''
-          : `${DETAIL}${sharedKeyList.map((key) => JSON.stringify(key)).join(', ')} ` +
-            `${sharedKeyList.length === 1 ? 'is' : 'are'} also named in ` +
-            `storage.${otherBlock}: one key is one storage.keys entry, so put ` +
-            `both fields in the one entry rather than writing it twice.`) +
-        `${DETAIL}storage.defaultStrategy is unaffected: it is the strategy a ` +
-        `key with no strategy: of its own resolves to, not a shorthand for a ` +
-        `keys: entry.`,
-    );
-  }
-
-  return problems;
-}
-
-// ---------------------------------------------------------------------------
-// How a bounded step is spelled
-//
-// `timeoutMs:` on a step is `<positive whole milliseconds> | unbounded`, and
-// every other spelling an author reaches for is rejected here rather than by
-// the schema. `StepTimeout` is a union, so a schema rejection is a branch dump
-// — "must be integer", "must be equal to constant", "must match a schema in
-// anyOf" — which tells an author who wrote `timeoutMs: 0` nothing at all. This
-// is the fifth instance of that reasoning in this file, after `{ value: … }`,
-// the two removed `storage:` blocks, the strategy-field check and the key
-// character set.
-//
-// The two spellings worth rejecting *hardest* are the two that would otherwise
-// pass for "no bound":
-//
-//   - `null`, which is what YAML makes of a bare `timeoutMs:` with nothing
-//     after it. An interrupted edit must not silently mean the opposite of a
-//     bound.
-//   - `0`, which reads as "no limit" in the C tradition and as "fire
-//     immediately" to `setTimeout`, and which is also what a computed bound
-//     (`attempts * interval`) lands on when the arithmetic goes wrong.
-//
-// Neither is a valid spelling of "unbounded", and the point of every message
-// below is to print the one that is.
-// ---------------------------------------------------------------------------
-
-/** Word an author might reach for meaning "no bound". The answer to each is the same. */
-const TIMEOUT_WORD_GUESS_LIST = [
-  'never',
-  'none',
-  'off',
-  'infinity',
-  'inf',
-  'unlimited',
-  'forever',
-  'no',
-  'disabled',
-  'null',
-  'false',
-];
-
-/** The one remedy sentence every `timeoutMs` diagnostic ends on. */
-const TIMEOUT_REMEDY =
-  `Write timeoutMs: <whole milliseconds, 1 to ${TIMEOUT_MS_MAX}> to bound the ` +
-  `step, or timeoutMs: ${UNBOUNDED_TIMEOUT} to declare it deliberately ` +
-  `unbounded.${DETAIL}` +
-  `Omitting the key is different from both: it inherits whatever the ` +
-  `operation's contract declares, which may itself be a bound.`;
-
-/**
- * Why one `timeoutMs:` value is not a spelling this format accepts, or
- * `undefined` when it is one.
- *
- * Every branch names what was written and what to write instead, because the
- * mistakes here are not typos — each of them is a *reasonable* guess at how the
- * field works, and correcting the guess is the whole job.
- */
-function describeTimeoutSpelling(value: unknown): string | undefined {
-  if (value === UNBOUNDED_TIMEOUT) return undefined;
-
-  if (value === null) {
-    return (
-      `is null. In YAML a bare "timeoutMs:" with nothing after it parses as ` +
-      `null, so this is usually an edit that was never finished.${DETAIL}` +
-      `null is rejected precisely so that an unfinished edit cannot silently ` +
-      `mean "no bound".${DETAIL}${TIMEOUT_REMEDY}`
-    );
-  }
-
-  if (typeof value === 'boolean') {
-    return (
-      `is the boolean ${value}. A bound is a duration or the word ` +
-      `${UNBOUNDED_TIMEOUT}, never on/off: there is no state in which a step ` +
-      `is "bounded by true".${DETAIL}${TIMEOUT_REMEDY}`
-    );
-  }
-
-  if (typeof value === 'string') {
-    if (value.trim().toLowerCase() === UNBOUNDED_TIMEOUT) {
-      return (
-        `is ${JSON.stringify(value)}. The literal is exactly ` +
-        `${UNBOUNDED_TIMEOUT}, lower-case and unpadded.${DETAIL}` +
-        `${TIMEOUT_REMEDY}`
-      );
-    }
-
-    if (TIMEOUT_WORD_GUESS_LIST.includes(value.trim().toLowerCase())) {
-      return (
-        `is ${JSON.stringify(value)}. The only word this field accepts is ` +
-        `${UNBOUNDED_TIMEOUT} — one spelling, so that a document can be ` +
-        `searched for the steps that have deliberately opted out.${DETAIL}` +
-        `${TIMEOUT_REMEDY}`
-      );
-    }
-
-    if (/^-?\d+(\.\d+)?$/.test(value.trim())) {
-      return (
-        `is the string ${JSON.stringify(value)}, not a number. Quoting a ` +
-        `duration makes it text, and a bound is compared numerically.${DETAIL}` +
-        `Remove the quotes: timeoutMs: ${value.trim()}.${DETAIL}` +
-        `${TIMEOUT_REMEDY}`
-      );
-    }
-
-    return `is ${JSON.stringify(value)}, which is neither a duration nor a recognised word.${DETAIL}${TIMEOUT_REMEDY}`;
-  }
-
-  if (typeof value !== 'number') {
-    return (
-      `is ${describeValueKind(value)}. A bound is a single duration in ` +
-      `milliseconds.${DETAIL}${TIMEOUT_REMEDY}`
-    );
-  }
-
-  if (!Number.isFinite(value)) {
-    return (
-      `is ${Number.isNaN(value) ? 'NaN' : String(value)}, which is not a ` +
-      `duration.${DETAIL}` +
-      `An infinite bound is spelled with the word: timeoutMs: ` +
-      `${UNBOUNDED_TIMEOUT}.${DETAIL}${TIMEOUT_REMEDY}`
-    );
-  }
-
-  if (!Number.isInteger(value)) {
-    return (
-      `is ${value}, which is not a whole number of milliseconds. A timer ` +
-      `resolves to whole milliseconds, so the fraction decides nothing.${DETAIL}` +
-      `${TIMEOUT_REMEDY}`
-    );
-  }
-
-  if (value === 0) {
-    return (
-      `is 0, which is not "no bound": setTimeout(…, 0) fires on the next tick, ` +
-      `so this bound would abandon the step almost immediately.${DETAIL}` +
-      `0 is rejected rather than read either way, because a computed bound ` +
-      `(attempts × interval) lands on it exactly when the arithmetic went ` +
-      `wrong — and reading it as "unbounded" would discard a safety bound the ` +
-      `author believed they had declared.${DETAIL}${TIMEOUT_REMEDY}`
-    );
-  }
-
-  if (value < 0) {
-    return (
-      `is ${value}. A duration cannot be negative, and a negative bound is not ` +
-      `a way to disable one.${DETAIL}${TIMEOUT_REMEDY}`
-    );
-  }
-
-  if (value > TIMEOUT_MS_MAX) {
-    return (
-      `is ${value}, which exceeds the maximum of ${TIMEOUT_MS_MAX} ` +
-      `(about 24.8 days).${DETAIL}` +
-      `Past that, Node clamps a setTimeout delay to 1ms with a ` +
-      `TimeoutOverflowWarning — so a larger number does not widen the bound, ` +
-      `it inverts it, firing at once on the step meant to be given the most ` +
-      `time.${DETAIL}` +
-      `A wait with no sensible ceiling is a deliberate one: write timeoutMs: ` +
-      `${UNBOUNDED_TIMEOUT}.${DETAIL}${TIMEOUT_REMEDY}`
-    );
-  }
-
-  return undefined;
-}
-
-/**
- * Every step whose `timeoutMs:` is not a spelling this format accepts, as an
- * author-facing diagnostic naming the step and the correction.
- *
- * Takes `unknown` because it runs before the schema, on whatever `parseConfig`
- * returned, and reports every offending step rather than the first: these
- * documents are authored against `workflow verify` in a loop, and an author who
- * wrote `timeoutMs: 0` once has usually written it on every step they touched.
- *
- * It deliberately says nothing about *whether* a bound is a good idea on a
- * given step — that judgement needs the contract, so it lives in
- * {@link collectTimeoutWarnings}, on the resolved model.
- */
-export function collectTimeoutSpellingProblems(document: unknown): string[] {
-  const steps = isPlainObject(document) ? document.steps : undefined;
-
-  if (!Array.isArray(steps)) {
-    return [];
-  }
-
-  const problems: string[] = [];
-
-  for (const [stepIndex, step] of steps.entries()) {
-    if (!isPlainObject(step)) continue;
-    // An absent key is the common case and is not a spelling at all: it means
-    // "inherit the contract's declaration". `in` rather than `!== undefined`,
-    // so that a key written with an explicitly undefined-ish value still
-    // reaches the branches above.
-    if (!('timeoutMs' in step)) continue;
-
-    const problem = describeTimeoutSpelling(step.timeoutMs);
-    if (problem === undefined) continue;
-
-    const stepName =
-      typeof step.label === 'string' && step.label.length > 0
-        ? ` (step ${describeStep(step.label, stepIndex)})`
-        : '';
-
-    problems.push(`steps[${stepIndex}].timeoutMs${stepName} ${problem}`);
-  }
-
-  return problems;
-}
-
-// ---------------------------------------------------------------------------
-// A field belonging to the other strategy
-//
-// `LmdbKV` and `LmdbFIFO` are closed schemas, so a stray field on a strategy is
-// rejected. But `BoxStrategy` is a *union*, and a union rejects by failing
-// every branch: `queueSizeMax` under `name: lmdb-kv` comes back as "must not
-// have additional properties" against one variant, "must be equal to constant"
-// against the other, and "must match a schema in anyOf" over the pair — three
-// errors, none of which names the field the author actually got wrong. It is
-// the third time this codebase has hit that: the key character-set rule is kept
-// out of the schema for the same reason, and the removed `{ value: … }` check
-// runs before the schema — against the `InputRef` union — for the same reason
-// again.
-//
-// So this runs first and answers the question the author is really asking. The
-// case that matters is a field belonging to the *other* strategy:
-//
-//     strategies:
-//       queue_items:
-//         name: lmdb-kv        # the author meant lmdb-fifo
-//         valueSizeMax: 1900
-//         queueSizeMax: 4      # silently ignored without this check
-//
-// which validated, and handed the author a key-value cell with no queue and no
-// diagnostic. `name` is the one field that decides how every other field in the
-// block is read, so naming which strategy the stray field belongs to is what
-// turns "unknown property" into a question the author can answer.
-// ---------------------------------------------------------------------------
-
-/** One variant of the `BoxStrategy` union: its `name`, and the fields it takes. */
-interface StrategyShape {
-  readonly name: string;
-  readonly fieldList: readonly string[];
-}
-
-/**
- * The strategy variants, read off `BoxStrategy` itself rather than written out
- * here.
- *
- * A hand-kept list would be a second statement of what a strategy is, free to
- * drift from the schema that decides it — and this diagnostic is only worth
- * having if it agrees with what actually gets rejected. Derived, a third
- * strategy is described here the day it joins the union, with no edit.
- */
-const STRATEGY_SHAPE_LIST: readonly StrategyShape[] = (
-  (BoxStrategy as unknown as { anyOf?: readonly unknown[] }).anyOf ?? []
-).flatMap((variant): StrategyShape[] => {
-  const properties = (
-    variant as { properties?: Record<string, { const?: unknown }> }
-  ).properties;
-  const name = properties?.name?.const;
-
-  return properties !== undefined && typeof name === 'string'
-    ? [{ name, fieldList: Object.keys(properties) }]
-    : [];
-});
-
-/** The strategy a `name:` value selects, or `undefined` if it selects none. */
-function findStrategyShape(name: unknown): StrategyShape | undefined {
-  return STRATEGY_SHAPE_LIST.find((shape) => shape.name === name);
-}
-
-/**
- * The one closing sentence both strategy-field diagnostics end on.
- *
- * **`The`, not `An`.** The name is interpolated from `STRATEGY_SHAPE_LIST`,
- * which is derived from the schema union — so the article cannot be chosen for
- * the word that follows it. An indefinite article would read "An lmdb-kv" by
- * luck only while shipping names begin with `l`, and break as soon as a
- * strategy starts with a consonant. A definite article is right for every name
- * a strategy can have, which is what a derived list requires.
- */
-function describeStrategyFields(shape: StrategyShape): string {
-  return `The ${shape.name} strategy takes exactly: ${shape.fieldList.join(', ')}.`;
-}
-
-/**
- * One field a strategy block declares that its own strategy does not take.
- *
- * Two shapes, because they are two different author mistakes: a field another
- * strategy *does* take is almost always the wrong `name:`, and is worth asking
- * about by name; anything else is a typo or a leftover.
- */
-function describeStrategyField(parameters: {
-  path: string;
-  declared: StrategyShape;
-  field: string;
-}): string {
-  const { path, declared, field } = parameters;
-
-  const owner = STRATEGY_SHAPE_LIST.find(
-    (shape) => shape.name !== declared.name && shape.fieldList.includes(field),
-  );
-
-  if (owner === undefined) {
-    return (
-      `${path} sets "${field}", which is not a field of ${declared.name}, the ` +
-      `strategy it declares.${DETAIL}` +
-      `${describeStrategyFields(declared)}${DETAIL}` +
-      `Remove the field, or correct its spelling: an unrecognised field is an ` +
-      `error in this format, never silently ignored.`
-    );
-  }
-
-  return (
-    `${path} sets "${field}", but declares name: ${declared.name} — "${field}" ` +
-    `is a field of ${owner.name}, which is a different strategy.${DETAIL}` +
-    `Did you mean name: ${owner.name}? The name is what chooses the strategy, ` +
-    `and every other field of this block is read according to it.${DETAIL}` +
-    `If ${declared.name} is what you meant, remove "${field}": ${declared.name} ` +
-    `has no such field, so it decides nothing. Earlier revisions accepted it and ` +
-    `dropped it silently, so this key may have been running as ${declared.name} ` +
-    `all along.${DETAIL}` +
-    `${describeStrategyFields(declared)}`
-  );
-}
-
-/**
- * Every strategy block in a document, as `(document path, block)` pairs:
- * `storage.defaultStrategy` and each `strategy:` under a `storage.keys` entry —
- * the two places the format spells a strategy out.
- *
- * The second is swept for the reason this whole check exists rather than for
- * completeness: `BoxStrategy` is a union, so a strategy block the sweep misses
- * gets the branch dump that FORMAT.md, "Validation" forbids. A `keys:` entry
- * carrying `queueSizeMax` under `name: lmdb-kv` is the same author mistake in a
- * different block, and it must get the same sentence.
- */
-function collectStrategyBlockList(
-  document: unknown,
-): { path: string; block: Record<string, unknown> }[] {
-  const storage = isPlainObject(document) ? document.storage : undefined;
-
-  if (!isPlainObject(storage)) {
-    return [];
-  }
-
-  const blockList: { path: string; block: Record<string, unknown> }[] = [];
-
-  if (isPlainObject(storage.defaultStrategy)) {
-    blockList.push({
-      path: 'storage.defaultStrategy',
-      block: storage.defaultStrategy,
-    });
-  }
-
-  if (isPlainObject(storage.keys)) {
-    for (const [key, entry] of Object.entries(storage.keys)) {
-      if (!isPlainObject(entry)) continue;
-      if (!isPlainObject(entry.strategy)) continue;
-
-      blockList.push({
-        path: `${keyPath('storage.keys', key)}.strategy`,
-        block: entry.strategy,
-      });
-    }
-  }
-
-  return blockList;
-}
-
-/**
- * Every field a strategy block declares that its declared strategy does not
- * take, as author-facing diagnostics.
- *
- * A block whose `name:` is missing or unrecognised is skipped: without a
- * strategy there is nothing to measure the fields against, and the schema's own
- * error for `name` is the one the author needs.
- *
- * Takes `unknown` because it runs before the schema, on whatever `parseConfig`
- * returned. Every problem is collected rather than the first: an author fixing
- * a `storage:` block should get the whole list in one pass.
- */
-export function collectStrategyFieldProblems(document: unknown): string[] {
-  const problems: string[] = [];
-
-  for (const { path, block } of collectStrategyBlockList(document)) {
-    const declared = findStrategyShape(block.name);
-
-    if (declared === undefined) {
-      continue;
-    }
-
-    for (const field of Object.keys(block)) {
-      if (declared.fieldList.includes(field)) {
-        continue;
-      }
-
-      problems.push(describeStrategyField({ path, declared, field }));
-    }
-  }
-
-  return problems;
+  return storageResult(problems, source);
 }
 
 // ---------------------------------------------------------------------------
@@ -2526,16 +1890,17 @@ export function collectStrategyFieldProblems(document: unknown): string[] {
  * @param document the result of `parseConfig` — untrusted, hence `unknown`.
  * @param source   the document's path, named in the error.
  */
-export function validateWorkflowType(
+/**
+ * Checks that `document` is an object identifying itself as a supported
+ * workflow document (`kind:` and `formatVersion:`) before schema validation.
+ */
+function validateDocumentIdentity(
   document: unknown,
-  source: string = UNKNOWN_SOURCE,
-): Result<void, Error> {
+  source: string,
+): Result<Record<string, unknown>, Error> {
   if (!isPlainObject(document)) {
     return err(
-      new Error(
-        'Preflight Check: Workflow validation failed:\n' +
-          '  - the document did not parse into an object.',
-      ),
+      preflightError('Workflow validation failed', ['the document did not parse into an object.']),
     );
   }
 
@@ -2556,7 +1921,7 @@ export function validateWorkflowType(
   if (document.kind !== DOCUMENT_KIND.WORKFLOW) {
     const kindList = VALID_KIND_LIST.map((kind) => `"${kind}"`).join(', ');
     const rendered = JSON.stringify(document.kind);
-    if (VALID_KIND_LIST.includes(document.kind as (typeof VALID_KIND_LIST)[number])) {
+    if (VALID_KIND_LIST.some((kind) => kind === document.kind)) {
       return err(
         new Error(
           `Expected a document of kind "${DOCUMENT_KIND.WORKFLOW}", but this file declares kind ${rendered}.`,
@@ -2584,18 +1949,24 @@ export function validateWorkflowType(
     );
   }
 
+  return ok(document);
+}
+
+/**
+ * Runs the targeted pre-schema diagnostics in order, returning the first
+ * failing batch as the error authors see instead of a union branch dump.
+ */
+function checkPreSchemaWorkflowProblems(
+  document: Record<string, unknown>,
+  source: string,
+): Error | undefined {
   // Before the schema, for the same reason `kind:` is: the schema would report
   // a removed binding form as a union failure listing the branches it is not,
   // and an author migrating an older example needs to be told what to write
   // instead.
   const literalProblems = collectLiteralBindingProblems(document);
   if (literalProblems.length > 0) {
-    return err(
-      new Error(
-        'Preflight Check: Workflow validation failed:\n' +
-          literalProblems.map((problem) => `  - ${problem}`).join('\n'),
-      ),
-    );
+    return preflightError('Workflow validation failed', literalProblems);
   }
 
   // Immediately after, and before the schema for the same reason again:
@@ -2605,12 +1976,12 @@ export function validateWorkflowType(
   // spelling to write instead.
   const timeoutProblems = collectTimeoutSpellingProblems(document);
   if (timeoutProblems.length > 0) {
-    return err(
-      new Error(
-        'Preflight Check: Workflow validation failed:\n' +
-          timeoutProblems.map((problem) => `  - ${problem}`).join('\n'),
-      ),
-    );
+    return preflightError('Workflow validation failed', timeoutProblems);
+  }
+
+  const retryProblems = collectRetrySpellingProblems(document);
+  if (retryProblems.length > 0) {
+    return preflightError('Workflow validation failed', retryProblems);
   }
 
   // Also before the schema, and for the same reason a third time: `Storage` is
@@ -2624,13 +1995,7 @@ export function validateWorkflowType(
   // over in silence.
   const removedBlockProblems = collectRemovedStorageBlockProblems(document);
   if (removedBlockProblems.length > 0) {
-    const where = source === UNKNOWN_SOURCE ? '' : ` in ${source}`;
-    return err(
-      new Error(
-        `Preflight Check: Storage validation failed${where}:\n` +
-          removedBlockProblems.map((problem) => `  - ${problem}`).join('\n'),
-      ),
-    );
+    return storageError(removedBlockProblems, source);
   }
 
   // Also before the schema, and for the fourth instance of the same reason: the
@@ -2641,24 +2006,37 @@ export function validateWorkflowType(
   // looking.
   const strategyProblems = collectStrategyFieldProblems(document);
   if (strategyProblems.length > 0) {
-    const where = source === UNKNOWN_SOURCE ? '' : ` in ${source}`;
-    return err(
-      new Error(
-        `Preflight Check: Storage validation failed${where}:\n` +
-          strategyProblems.map((problem) => `  - ${problem}`).join('\n'),
-      ),
-    );
+    return storageError(strategyProblems, source);
   }
 
-  if (!workflowValidator.Check(document)) {
+  return undefined;
+}
+
+export function validateWorkflowType(
+  document: unknown,
+  source: string = UNKNOWN_SOURCE,
+): Result<Workflow, Error> {
+  const identityResult = validateDocumentIdentity(document, source);
+  if (identityResult.isErr()) {
+    return err(identityResult.error);
+  }
+  const identifiedDocument = identityResult.value;
+
+  const preSchemaError = checkPreSchemaWorkflowProblems(identifiedDocument, source);
+  if (preSchemaError !== undefined) {
+    return err(preSchemaError);
+  }
+
+  if (!workflowValidator.Check(identifiedDocument)) {
     const errorDetails = formatValidationErrors(
-      workflowValidator.Errors(document),
-      document,
+      workflowValidator.Errors(identifiedDocument),
+      identifiedDocument,
     );
     return err(
       new Error(`Preflight Check: Workflow validation failed:\n${errorDetails}`),
     );
   }
+  const workflow: Workflow = identifiedDocument;
 
   // First of the post-schema storage rules, and deliberately ahead of the two
   // below: a `keys:` entry that contradicts itself — seeding a key it declares
@@ -2667,9 +2045,9 @@ export function validateWorkflowType(
   // of them measure a different set of keys depending on that answer. So an
   // entry is made coherent on its own first, and the rest of the `storage:`
   // block is measured once it is.
-  const keyTableResult = validateStorageKeyTable(document as Workflow, source);
+  const keyTableResult = validateStorageKeyTable(workflow, source);
   if (keyTableResult.isErr()) {
-    return keyTableResult;
+    return err(keyTableResult.error);
   }
 
   // Second, and before the two below for the same shape of reason: they measure
@@ -2684,9 +2062,9 @@ export function validateWorkflowType(
   // key resolves into an ordinary `WriteBoxLocation` addressed to this
   // workflow, so by the time `validateStorageBoundaries` runs on the resolved
   // model there is nothing left to notice. See that section's header.
-  const ownershipResult = validateStorageOwnership(document as Workflow, source);
+  const ownershipResult = validateStorageOwnership(workflow, source);
   if (ownershipResult.isErr()) {
-    return ownershipResult;
+    return err(ownershipResult.error);
   }
 
   // Runs late, and only once the schema has passed: `validateStorageSizes`
@@ -2695,9 +2073,9 @@ export function validateWorkflowType(
   // rather than at each call site means every entry point that verifies a
   // document — `workflow verify`, `workflow lock`, `workspace verify`,
   // `runWorkflow` — enforces the declared budget without repeating the call.
-  const sizeResult = validateStorageSizes(document as Workflow, source);
+  const sizeResult = validateStorageSizes(workflow, source);
   if (sizeResult.isErr()) {
-    return sizeResult;
+    return err(sizeResult.error);
   }
 
   // Last, and after the schema for the *same* requirement one step stronger:
@@ -2715,12 +2093,12 @@ export function validateWorkflowType(
   // *within* `validateStorageSizes`: an author reading the list top-down has
   // finished with the individual declarations by the time they reach a
   // statement about how those declarations fit together.
-  return validateCoTransactionalStore(document as Workflow, source);
+  return validateCoTransactionalStore(workflow, source).map(() => workflow);
 }
 
 /**
  * Validate a workflow in *resolved* form — the output of `resolveWorkflow` and
- * the input of the XState machine layer.
+ * the input of the machine layer.
  *
  * Separate from {@link validateWorkflowType} because the two models are
  * genuinely different schemas: a resolved workflow has no `kind:`, carries
@@ -2779,9 +2157,6 @@ const WRITE_LOCATION_PROPERTIES = new Set(['key', 'strategy']);
  */
 const READ_LOCATION_PROPERTIES = new Set(['key', 'strategy', 'workflow']);
 
-function describeStep(label: string | undefined, index: number): string {
-  return label ? `"${label}"` : `#${index}`;
-}
 
 /**
  * Check one box location against the properties its role permits.
@@ -2805,59 +2180,22 @@ function checkBoxLocation(parameters: {
   workflowName: string;
   workspace: string;
 }): string | undefined {
-  const {
-    location,
-    allowedProperties,
-    role,
-    field,
-    stepDescription,
-    workflowName,
-    workspace,
-  } = parameters;
+  const { location, allowedProperties, ...context } = parameters;
+  const { role, field, stepDescription } = context;
 
   if (!isPlainObject(location)) {
     return `Step ${stepDescription}: ${role} "${field}" is not a storage location object.`;
   }
 
-  const isWrite = role !== 'input';
-  const verb = isWrite ? 'write to' : 'read from';
-
-  for (const property of Object.keys(location)) {
-    if (allowedProperties.has(property)) {
-      continue;
-    }
-
-    if (property === 'workspace') {
-      const target = location.workspace;
-      const named =
-        typeof target === 'string' && target !== workspace
-          ? ` (it names workspace "${target}", but this workflow runs in "${workspace}")`
-          : '';
-      return (
-        `Step ${stepDescription}: ${role} "${field}" declares a "workspace" property${named}. ` +
-        `A step may never ${verb} another workspace — storage locations are always scoped to the running workspace.`
-      );
-    }
-
-    if (property === 'workflow' && isWrite) {
-      const target = location.workflow;
-      const named =
-        typeof target === 'string' && target !== workflowName
-          ? ` (it names workflow "${target}", but this workflow is "${workflowName}")`
-          : '';
-      return (
-        `Step ${stepDescription}: ${role} "${field}" declares a "workflow" property${named}. ` +
-        `A step may only write into its own workflow; only inputs may name another workflow.`
-      );
-    }
-
-    return `Step ${stepDescription}: ${role} "${field}" declares an unknown storage property "${property}".`;
+  const stray = Object.keys(location).find((property) => !allowedProperties.has(property));
+  if (stray !== undefined) {
+    return describeStrayLocationProperty(location, stray, context);
   }
 
   // A cross-workflow read is legal, but an empty name is not: `buildBoxRecord`
   // treats it as falsy and silently substitutes the current workflow.
   if (
-    !isWrite &&
+    role === 'input' &&
     'workflow' in location &&
     (typeof location.workflow !== 'string' || location.workflow.length === 0)
   ) {
@@ -2865,6 +2203,48 @@ function checkBoxLocation(parameters: {
   }
 
   return undefined;
+}
+
+/** Why `property`, which the location's role does not permit, is refused. */
+function describeStrayLocationProperty(
+  location: Record<string, unknown>,
+  property: string,
+  context: {
+    role: 'input' | 'output' | 'error';
+    field: string;
+    stepDescription: string;
+    workflowName: string;
+    workspace: string;
+  },
+): string {
+  const { role, field, stepDescription, workflowName, workspace } = context;
+  const isWrite = role !== 'input';
+
+  if (property === 'workspace') {
+    const target = location.workspace;
+    const named =
+      typeof target === 'string' && target !== workspace
+        ? ` (it names workspace "${target}", but this workflow runs in "${workspace}")`
+        : '';
+    return (
+      `Step ${stepDescription}: ${role} "${field}" declares a "workspace" property${named}. ` +
+      `A step may never ${isWrite ? 'write to' : 'read from'} another workspace — storage locations are always scoped to the running workspace.`
+    );
+  }
+
+  if (property === 'workflow' && isWrite) {
+    const target = location.workflow;
+    const named =
+      typeof target === 'string' && target !== workflowName
+        ? ` (it names workflow "${target}", but this workflow is "${workflowName}")`
+        : '';
+    return (
+      `Step ${stepDescription}: ${role} "${field}" declares a "workflow" property${named}. ` +
+      `A step may only write into its own workflow; only inputs may name another workflow.`
+    );
+  }
+
+  return `Step ${stepDescription}: ${role} "${field}" declares an unknown storage property "${property}".`;
 }
 
 /**
@@ -2904,9 +2284,9 @@ export function validateStorageBoundaries(
 
     if (!isPlainObject(storageLocation)) {
       return err(
-        new Error(
-          `Preflight Check: Storage boundary validation failed:\n  - Step ${stepDescription} has no storage locations.`,
-        ),
+        preflightError('Storage boundary validation failed', [
+          `Step ${stepDescription} has no storage locations.`,
+        ]),
       );
     }
 
@@ -2923,9 +2303,9 @@ export function validateStorageBoundaries(
 
       if (!isPlainObject(record)) {
         return err(
-          new Error(
-            `Preflight Check: Storage boundary validation failed:\n  - Step ${stepDescription}: "${role}" is not a record of storage locations.`,
-          ),
+          preflightError('Storage boundary validation failed', [
+            `Step ${stepDescription}: "${role}" is not a record of storage locations.`,
+          ]),
         );
       }
 
@@ -2941,11 +2321,7 @@ export function validateStorageBoundaries(
         });
 
         if (problem) {
-          return err(
-            new Error(
-              `Preflight Check: Storage boundary validation failed:\n  - ${problem}`,
-            ),
-          );
+          return err(preflightError('Storage boundary validation failed', [problem]));
         }
       }
     }
@@ -2957,12 +2333,6 @@ export function validateStorageBoundaries(
 // ---------------------------------------------------------------------------
 // Seed data
 // ---------------------------------------------------------------------------
-
-interface ContractShape {
-  inputSchema?: { properties?: Record<string, unknown> };
-  /** `"operation"` or `"control-flow"`; see {@link collectTimeoutWarnings}. */
-  type?: unknown;
-}
 
 /**
  * Validate seed values against the input schemas of the steps that consume
@@ -3003,60 +2373,97 @@ export function validateSeedData(
     return ok(undefined);
   }
 
+  const consumerList = collectSeedConsumerList(workflow, contractRegistryCache);
+
   for (const seed of workflow.seedData) {
-    for (const [index, step] of workflow.stepList.entries()) {
-      const { contractRegistryHash, definitionPath } = step.definitionLocation;
-
-      const registry = contractRegistryCache.getContractRegistry(contractRegistryHash);
-      if (!registry) {
+    for (const consumer of consumerList) {
+      if (consumer.key !== seed.key) {
         continue;
       }
 
-      const contract = registry.contractRecord[definitionPath] as
-        | ContractShape
-        | undefined;
-      const properties = contract?.inputSchema?.properties;
-      if (!properties) {
+      // Cross-workflow read: fed by the named workflow's storage, not
+      // by a seed declared here.
+      if (consumer.workflow !== undefined && consumer.workflow !== workflow.name) {
         continue;
       }
 
-      const inputRecord = step.storageLocation.input ?? {};
-      for (const [fieldName, readBoxLocation] of Object.entries(inputRecord)) {
-        if (readBoxLocation.key !== seed.key) {
-          continue;
-        }
-
-        // Cross-workflow read: fed by the named workflow's storage, not
-        // by a seed declared here.
-        if (
-          readBoxLocation.workflow !== undefined &&
-          readBoxLocation.workflow !== workflow.name
-        ) {
-          continue;
-        }
-
-        const expectedSchema = properties[fieldName];
-        if (!expectedSchema) {
-          continue;
-        }
-
-        const validator = Compile(expectedSchema);
-        if (!validator.Check(seed.value)) {
-          const errorDetails = formatValidationErrors(
-            validator.Errors(seed.value),
-            seed.value,
-          );
-          return err(
-            new Error(
-              `Preflight Check: Seed validation failed for key "${seed.key}" used in step ${describeStep(step.label, index)} (input field "${fieldName}"):\n${errorDetails}`,
-            ),
-          );
-        }
+      const validator = Compile(consumer.schema);
+      if (!validator.Check(seed.value)) {
+        const errorDetails = formatValidationErrors(
+          validator.Errors(seed.value),
+          seed.value,
+        );
+        return err(
+          new Error(
+            `Preflight Check: Seed validation failed for key "${seed.key}" used in step ${describeStep(consumer.stepLabel, consumer.stepIndex)} (input field "${consumer.fieldName}"):\n${errorDetails}`,
+          ),
+        );
       }
     }
   }
 
   return ok(undefined);
+}
+
+/** One step input whose contract declares a schema for the field. */
+interface SeedConsumer {
+  readonly key: string;
+  readonly workflow: string | undefined;
+  readonly stepIndex: number;
+  readonly stepLabel: string | undefined;
+  readonly fieldName: string;
+  readonly schema: TSchema;
+}
+
+/**
+ * Every step input a seed could feed, in step then field order: the ones whose
+ * contract is loaded and declares an `inputSchema` property for the field.
+ */
+function collectSeedConsumerList(
+  workflow: ResolvedWorkflow,
+  contractRegistryCache: ContractRegistryCache,
+): SeedConsumer[] {
+  return workflow.stepList.flatMap((step, stepIndex) => {
+    const { contractRegistryHash, definitionPath } = step.definitionLocation;
+
+    const registry = contractRegistryCache.getContractRegistry(contractRegistryHash);
+    const properties = inputSchemaProperties(registry?.contractRecord[definitionPath]);
+    if (!properties) {
+      return [];
+    }
+
+    return Object.entries(step.storageLocation.input ?? {}).flatMap(
+      ([fieldName, readBoxLocation]): SeedConsumer[] => {
+        const schema = properties[fieldName];
+        return schema
+          ? [
+              {
+                key: readBoxLocation.key,
+                workflow: readBoxLocation.workflow,
+                stepIndex,
+                stepLabel: step.label,
+                fieldName,
+                schema,
+              },
+            ]
+          : [];
+      },
+    );
+  });
+}
+
+/**
+ * The `inputSchema.properties` a contract declares, or `undefined`. A contract
+ * is data from a plugin package, so every level is checked rather than assumed.
+ */
+function inputSchemaProperties(contract: unknown): Record<string, TSchema> | undefined {
+  if (!isPlainObject(contract) || !isPlainObject(contract.inputSchema)) {
+    return undefined;
+  }
+  const { properties } = contract.inputSchema;
+  // A plugin's `inputSchema` is a TypeBox object schema, so its property values
+  // are schemas; nothing here can check that beyond the object shape.
+  return isPlainObject(properties) ? (properties as Record<string, TSchema>) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -3105,11 +2512,9 @@ export function collectTimeoutWarnings(
 
     const { contractRegistryHash, definitionPath } = step.definitionLocation;
     const registry = contractRegistryCache.getContractRegistry(contractRegistryHash);
-    const contract = registry?.contractRecord[definitionPath] as
-      | ContractShape
-      | undefined;
+    const contract = registry?.contractRecord[definitionPath];
 
-    if (contract?.type !== 'control-flow') continue;
+    if (contract?.type !== CONTRACT_TYPE.CONTROL_FLOW) continue;
 
     warnings.push(
       `Step ${describeStep(step.label, index)} declares timeoutMs: ` +

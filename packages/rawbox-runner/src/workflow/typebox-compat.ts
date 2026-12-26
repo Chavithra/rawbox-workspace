@@ -1,7 +1,8 @@
 import path from 'node:path';
-import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+
+import { readPackageVersionByWalkUp } from '../utils/package-version.js';
 
 // ---------------------------------------------------------------------------
 // Package version resolution across the plugin boundary
@@ -50,42 +51,6 @@ export const PLUGIN_SDK_PACKAGE_NAME = '@rawbox/plugin';
  * `plugin-registry-loader.ts` uses to resolve a plugin's contract registry.
  */
 const RESOLUTION_ANCHOR_FILENAME = '__rawbox_resolution__.cjs';
-
-/**
- * Walks up from `startPath` to the nearest `package.json` naming `packageName`
- * and returns its `version`.
- *
- * `require.resolve('<pkg>/package.json')` cannot be used here: typebox's own
- * `package.json` declares an `exports` map with no `./package.json` entry, so
- * Node's exports encapsulation blocks that deep import outright (the same
- * constraint `readInstalledVersion` in `lock.ts` documents for a plugin's own
- * package.json). Walking up from a file Node *did* resolve inside the
- * package — its main entry — sidesteps the encapsulation entirely.
- */
-async function readPackageVersionByWalkUp(
-  startPath: string,
-  packageName: string,
-): Promise<string | undefined> {
-  let dir = path.dirname(startPath);
-
-  for (;;) {
-    try {
-      const raw = await fs.readFile(path.join(dir, 'package.json'), 'utf-8');
-      const pjson = JSON.parse(raw) as { name?: unknown; version?: unknown };
-      if (pjson.name === packageName) {
-        return typeof pjson.version === 'string' && pjson.version.length > 0
-          ? pjson.version
-          : undefined;
-      }
-    } catch {
-      // No readable package.json at this level — keep walking up.
-    }
-
-    const parent = path.dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-}
 
 /**
  * Resolves the version of `packageName` that `require(packageName)` would see
@@ -166,8 +131,8 @@ export async function resolveFrameworkPluginVersion(): Promise<string | undefine
  * difference, or `undefined` when the versions agree (nothing to report).
  *
  * States the two versions and nothing else — no diagnosis, no suggested
- * fix. See the module header for why: the versions differing is no longer
- * known to cause any problem, so this is context to attach to some other
+ * fix. See the module header for why: differing versions are not known to
+ * cause any problem, so this is context to attach to some other
  * error, not an error of its own.
  */
 export function typeboxVersionNote(

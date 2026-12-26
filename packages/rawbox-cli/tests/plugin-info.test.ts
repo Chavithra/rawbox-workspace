@@ -5,17 +5,18 @@ import {
   beforeAll,
   afterAll,
   beforeEach,
-  afterEach,
   vi,
 } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as p from '@clack/prompts';
 
-import { resolvePluginLockEntries } from '@rawbox/runner';
+import { resolveDependencyEnvDir, resolvePluginLockEntries } from '@rawbox/runner';
 
 import { pluginInfo } from '../src/commands/plugin/info.js';
+import { clearTranscript, reported } from './clack-transcript.js';
+
+vi.mock('@clack/prompts', async () => (await import('./clack-transcript.js')).clackMock);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.join(__dirname, 'temp-plugin-info-test');
@@ -23,53 +24,24 @@ const rootDir = path.join(__dirname, 'temp-plugin-info-test');
 // ---------------------------------------------------------------------------
 // Harness
 //
-// `plugin info` reports through `@clack/prompts` and signals failure with
-// `process.exit(1)`. The exit spy does **not** throw: every failure path is
-// written as `process.exit(1); return;`, so a non-throwing stub lets the
-// function unwind normally and keeps "what was reported" separable from
-// "whether it failed".
+// `plugin info` reports through `@clack/prompts` and returns its exit code;
+// each call stores it in `exitCode`, which keeps "what was reported" separable
+// from "whether it failed".
 // ---------------------------------------------------------------------------
 
-let exitSpy: ReturnType<typeof vi.spyOn>;
-let messageList: string[];
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function captureLog(): any {
-  return vi.fn((...args: unknown[]) => {
-    messageList.push(args.map(String).join(' '));
-  });
-}
+let exitCode: number | undefined;
 
 beforeEach(() => {
-  messageList = [];
-  exitSpy = vi
-    .spyOn(process, 'exit')
-    .mockImplementation((() => undefined) as never);
-  vi.spyOn(p.log, 'error').mockImplementation(captureLog());
-  vi.spyOn(p.log, 'warn').mockImplementation(captureLog());
-  vi.spyOn(p.log, 'info').mockImplementation(captureLog());
-  vi.spyOn(p.log, 'step').mockImplementation(captureLog());
-  vi.spyOn(p.log, 'message').mockImplementation(captureLog());
+  clearTranscript();
+  exitCode = undefined;
 });
-
-afterEach(() => {
-  vi.restoreAllMocks();
-});
-
-/** All reported text, with ANSI colouring stripped. */
-function reported(): string {
-  // `` written as an escape rather than as the literal control byte the
-  // sibling test files embed — same pattern, but greppable.
-  // eslint-disable-next-line no-control-regex
-  return messageList.join('\n').replace(/\[[0-9;]*m/g, '');
-}
 
 function expectFailed(): void {
-  expect(exitSpy, reported()).toHaveBeenCalledWith(1);
+  expect(exitCode, reported()).toBe(1);
 }
 
 function expectPassed(): void {
-  expect(exitSpy, reported()).not.toHaveBeenCalled();
+  expect(exitCode, reported()).toBe(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -94,8 +66,12 @@ const FAKE_PLUGIN_VERSION = '1.4.2';
  * parsed data model and a `contractRecord` is hashed as data, so nothing here
  * needs TypeBox at authoring time.
  */
-async function installFakePlugin(directory: string): Promise<void> {
-  const packageDir = path.join(directory, '.rawbox', 'node_modules', FAKE_PLUGIN);
+async function installFakePlugin(
+  directory: string,
+  version: string = FAKE_PLUGIN_VERSION,
+  baseDir: string = path.join(directory, '.rawbox'),
+): Promise<void> {
+  const packageDir = path.join(baseDir, 'node_modules', FAKE_PLUGIN);
   await fs.mkdir(packageDir, { recursive: true });
 
   await fs.writeFile(
@@ -103,7 +79,7 @@ async function installFakePlugin(directory: string): Promise<void> {
     JSON.stringify(
       {
         name: FAKE_PLUGIN,
-        version: FAKE_PLUGIN_VERSION,
+        version,
         type: 'module',
         keywords: ['rawbox-plugin'],
         exports: { './contract-registry': './contract-registry.js' },
@@ -215,12 +191,11 @@ function workflowYaml(pluginName: string = FAKE_PLUGIN): string {
 kind: Workflow
 formatVersion: "1.0"
 name: sleep-workflow
-plugins:
-  ${pluginName}: "^1.0.0"
 ${KV_STORAGE}
 steps:
   - label: first-sleep
     plugin: ${pluginName}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -228,6 +203,7 @@ steps:
       timestamp: slept_at
   - label: second-sleep
     plugin: ${pluginName}
+    specifier: "^1.0.0"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -235,6 +211,7 @@ steps:
       timestamp: slept_again_at
   - label: stop
     plugin: ${pluginName}
+    specifier: "^1.0.0"
     operation: control-flow/halt
     inputs:
       reason: halt_reason
@@ -243,10 +220,13 @@ steps:
 
 /** Reads the registry hash the way the command does, for lock fixtures. */
 async function actualRegistryHash(workspaceDirectory: string): Promise<string> {
-  const result = await resolvePluginLockEntries(
-    [FAKE_PLUGIN],
-    path.join(workspaceDirectory, '.rawbox'),
-  );
+  const result = await resolvePluginLockEntries([
+    {
+      plugin: FAKE_PLUGIN,
+      specifier: '^1.0.0',
+      resolveFrom: path.join(workspaceDirectory, '.rawbox'),
+    },
+  ]);
   if (result.isErr()) {
     throw new Error(`fixture could not resolve the fake plugin: ${result.error}`);
   }
@@ -255,13 +235,17 @@ async function actualRegistryHash(workspaceDirectory: string): Promise<string> {
   return entry.registryHash;
 }
 
+/** Writes a lock with one entry per package, at the `^1.0.0` specifier {@link workflowYaml} declares. */
 async function writeLock(
   workspaceDirectory: string,
   plugins: Record<string, { resolved: string; registryHash: string }>,
 ): Promise<void> {
+  const dependencies = Object.fromEntries(
+    Object.entries(plugins).map(([name, entry]) => [name, { '^1.0.0': entry }]),
+  );
   await fs.writeFile(
     path.join(workspaceDirectory, 'rawbox.lock'),
-    JSON.stringify({ version: '1', plugins }, null, 2),
+    JSON.stringify({ version: '1', dependencies }, null, 2),
     'utf-8',
   );
 }
@@ -286,7 +270,7 @@ describe('plugin info — installed package with a matching lock', () => {
       [FAKE_PLUGIN]: { resolved: FAKE_PLUGIN_VERSION, registryHash: hash },
     });
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectPassed();
     const output = reported();
@@ -306,7 +290,7 @@ describe('plugin info — installed package with a matching lock', () => {
     });
     await installFakePlugin(scenario.directory);
 
-    await pluginInfo(scenario.workflowPath, {
+    exitCode = await pluginInfo(scenario.workflowPath, {
       workspace: scenario.workspacePath,
     });
 
@@ -327,12 +311,11 @@ describe('plugin info — installed package with a matching lock', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: typo-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
 steps:
   - label: typo
     plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
     operation: time/slep
     inputs:
       ms: sleep_ms
@@ -340,37 +323,17 @@ steps:
     });
     await installFakePlugin(scenario.directory);
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     // The package resolves perfectly; the operation does not exist. Reporting
     // this as success is the exact failure mode the command exists to prevent.
     expectFailed();
     const output = reported();
     expect(output).toContain('time/slep ❌ not in registry');
-    expect(output).toContain(`Plugin "${FAKE_PLUGIN}" has no operation "time/slep"`);
+    expect(output).toContain(`Plugin "${FAKE_PLUGIN}" (^1.0.0) has no operation "time/slep"`);
     // The actionable half: the contract keys that do exist.
     expect(output).toContain('./time/sleep.definition.js');
     expect(output).toContain('./control-flow/halt.definition.js');
-  });
-
-  it('flags a package declared in plugins: but referenced by no step', async () => {
-    const scenario = await makeScenario('declared-unused', {
-      workflowYaml: `
-kind: Workflow
-formatVersion: "1.0"
-name: unused-workflow
-plugins:
-  ${FAKE_PLUGIN}: "^1.0.0"
-${KV_STORAGE}
-steps: []
-`,
-    });
-    await installFakePlugin(scenario.directory);
-
-    await pluginInfo(scenario.workflowPath);
-
-    expectPassed();
-    expect(reported()).toContain('declared in plugins: but unused');
   });
 });
 
@@ -381,7 +344,7 @@ describe('plugin info — declared but not installed', () => {
     });
     // Deliberately no `installFakePlugin` — nothing is in `node_modules`.
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectFailed();
     const output = reported();
@@ -399,7 +362,7 @@ describe('plugin info — declared but not installed', () => {
       workflowYaml: workflowYaml(),
     });
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectFailed();
     const output = reported();
@@ -421,12 +384,36 @@ describe('plugin info — declared but not installed', () => {
       [FAKE_PLUGIN]: { resolved: '9.9.9', registryHash: 'a'.repeat(64) },
     });
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectFailed();
     const output = reported();
     expect(output).toContain('rawbox.lock records 9.9.9');
     expect(output).toContain('nothing is installed to compare it with');
+  });
+});
+
+describe('plugin info — a plugin with its own typebox', () => {
+  it('flags the version difference in the block and explains it below, without failing', async () => {
+    const scenario = await makeScenario('own-typebox', {
+      workflowYaml: workflowYaml(),
+    });
+    await installFakePlugin(scenario.directory);
+    const typeboxDir = path.join(
+      scenario.directory, '.rawbox', 'node_modules', FAKE_PLUGIN, 'node_modules', 'typebox',
+    );
+    await fs.mkdir(typeboxDir, { recursive: true });
+    await fs.writeFile(
+      path.join(typeboxDir, 'package.json'),
+      JSON.stringify({ name: 'typebox', version: '0.0.1', main: 'index.js' }),
+      'utf-8',
+    );
+    await fs.writeFile(path.join(typeboxDir, 'index.js'), '', 'utf-8');
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expectPassed();
+    expect(reported()).toMatch(/Typebox: +ℹ️ version note — see below[\s\S]*0\.0\.1/);
   });
 });
 
@@ -441,7 +428,7 @@ describe('plugin info — rawbox.lock', () => {
       [FAKE_PLUGIN]: { resolved: '1.0.0', registryHash: 'b'.repeat(64) },
     });
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectFailed();
     const output = reported();
@@ -464,7 +451,7 @@ describe('plugin info — rawbox.lock', () => {
     await installFakePlugin(scenario.directory);
     // No `rawbox.lock` is written: resolve whatever is installed.
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectPassed();
     const output = reported();
@@ -487,7 +474,7 @@ describe('plugin info — rawbox.lock', () => {
       'rawbox-plugin-other': { resolved: '2.0.0', registryHash: 'c'.repeat(64) },
     });
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectPassed();
     expect(reported()).toContain('no entry — this package is unlocked');
@@ -504,7 +491,7 @@ describe('plugin info — rawbox.lock', () => {
       'utf-8',
     );
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     // Downgrading a corrupt lock to "unlocked" would turn an integrity failure
     // into a clean report.
@@ -523,7 +510,7 @@ describe('plugin info — workspace location', () => {
     });
     await installFakePlugin(scenario.directory);
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectPassed();
     const output = reported();
@@ -547,12 +534,30 @@ describe('plugin info — workspace location', () => {
       'utf-8',
     );
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectFailed();
     const output = reported();
     expect(output).toContain('Several workspace documents were found');
     expect(output).toContain('--workspace');
+  });
+
+  it('reports without a workspace when there is none, resolving from the cwd and checking no lock', async () => {
+    const scenario = await makeScenario('no-workspace', {
+      workflowYaml: workflowYaml(),
+    });
+    await fs.rm(scenario.workspacePath);
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expectFailed();
+    const output = reported();
+    expect(output).toContain('No "kind: Workspace" document found in:');
+    expect(output).toContain(`  - ${path.dirname(scenario.workflowPath)}`);
+    expect(output).toContain('Pass --workspace <file> to include it.');
+    expect(output).toContain('rawbox.lock: not located');
+    expect(output).toContain(`could not be resolved from "${process.cwd()}"`);
+    expect(output).not.toContain('Env:');
   });
 
   it('honours an explicit --workspace over discovery', async () => {
@@ -561,7 +566,7 @@ describe('plugin info — workspace location', () => {
     });
     await installFakePlugin(scenario.directory);
 
-    await pluginInfo(scenario.workflowPath, {
+    exitCode = await pluginInfo(scenario.workflowPath, {
       workspace: scenario.workspacePath,
     });
 
@@ -571,9 +576,142 @@ describe('plugin info — workspace location', () => {
     // Discovery never ran.
     expect(output).not.toContain('Auto-discovered workspace');
   });
+
+  it('prints the env directory computed for each step `(plugin, specifier)`', async () => {
+    const scenario = await makeScenario('env-display', {
+      workflowYaml: workflowYaml(),
+    });
+    await installFakePlugin(scenario.directory);
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expectPassed();
+    const envDir = resolveDependencyEnvDir(
+      path.join(scenario.directory, '.rawbox'),
+      { plugin: FAKE_PLUGIN, specifier: '^1.0.0' },
+      scenario.directory,
+    );
+    expect(path.dirname(envDir)).toBe(path.join(scenario.directory, '.rawbox', 'envs'));
+    expect(reported()).toContain(`Env:           ${envDir}`);
+  });
+
+  it('renders two distinct blocks with distinct Env paths when one workflow uses two specifiers of the same plugin', async () => {
+    const scenario = await makeScenario('multi-specifier-display', {
+      workflowYaml: `
+kind: Workflow
+formatVersion: "1.0"
+name: multi-specifier-workflow
+${KV_STORAGE}
+steps:
+  - label: first-sleep
+    plugin: ${FAKE_PLUGIN}
+    specifier: "^1.0.0"
+    operation: time/sleep
+    inputs:
+      ms: sleep_ms
+    outputs:
+      timestamp: slept_at
+  - label: stop
+    plugin: ${FAKE_PLUGIN}
+    specifier: "^2.0.0"
+    operation: control-flow/halt
+    inputs:
+      reason: halt_reason
+`,
+    });
+    const targetFolder = path.join(scenario.directory, '.rawbox');
+    const envV1 = resolveDependencyEnvDir(
+      targetFolder,
+      { plugin: FAKE_PLUGIN, specifier: '^1.0.0' },
+      scenario.directory,
+    );
+    const envV2 = resolveDependencyEnvDir(
+      targetFolder,
+      { plugin: FAKE_PLUGIN, specifier: '^2.0.0' },
+      scenario.directory,
+    );
+    await installFakePlugin(scenario.directory, '1.0.0', envV1);
+    await installFakePlugin(scenario.directory, '2.0.0', envV2);
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expectPassed();
+    expect(envV1).not.toBe(envV2);
+
+    const output = reported();
+    expect(output).toContain(`Env:           ${envV1}`);
+    expect(output).toContain(`Env:           ${envV2}`);
+    expect(output).toContain('^1.0.0');
+    expect(output).toContain('^2.0.0');
+    expect(output).toContain('time/sleep ✅');
+    expect(output).toContain('control-flow/halt ✅');
+  });
+
+  it('reports unavailable and exits 1 when a plugin outside its env fails the specifier check', async () => {
+    const scenario = await makeScenario('specifier-mismatch', {
+      workflowYaml: workflowYaml().replace('"^1.0.0"', '"^2.0.0"'),
+    });
+    await installFakePlugin(scenario.directory, '1.0.0');
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expectFailed();
+    expect(reported()).toContain('Unavailable');
+    expect(reported()).toContain('1.0.0');
+    expect(reported()).toContain('^2.0.0');
+  });
+
+  it('warns and exits 0 when an uncomparable specifier resolves outside its env', async () => {
+    const scenario = await makeScenario('specifier-uncomparable-warn', {
+      workflowYaml: workflowYaml().replace('"^1.0.0"', '"latest"'),
+    });
+    await installFakePlugin(scenario.directory, '1.0.0');
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expectPassed();
+    expect(reported()).toContain('Warning:       ⚠️ specifier not verified — see below');
+    expect(reported()).toContain('cannot be checked against specifier "latest"');
+  });
+
+  it('prints no env directory for a workflow declaring no dependencies', async () => {
+    const scenario = await makeScenario('env-display-empty', {
+      workflowYaml: `
+kind: Workflow
+formatVersion: "1.0"
+name: empty-workflow
+${KV_STORAGE}
+steps: []
+`,
+    });
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expect(reported()).toContain('declares no plugins');
+    expect(reported()).not.toContain('Env:');
+  });
 });
 
 describe('plugin info — document faults', () => {
+  it('reports a workflow file that cannot be read', async () => {
+    const absent = path.join(rootDir, 'absent.yaml');
+
+    exitCode = await pluginInfo(absent);
+
+    expectFailed();
+    expect(reported()).toContain(`Failed to report plugins for workflow "${absent}": ENOENT`);
+  });
+
+  it('reports a document that does not parse without calling it a schema error', async () => {
+    const scenario = await makeScenario('unparsable-document', { workflowYaml: 'steps: [' });
+
+    exitCode = await pluginInfo(scenario.workflowPath);
+
+    expectFailed();
+    expect(reported()).toContain(`Failed to parse "${scenario.workflowPath}" as YAML`);
+    expect(reported()).not.toContain('schema is invalid');
+  });
+
   it('rejects a document with no `kind:`, naming the line to add', async () => {
     const scenario = await makeScenario('no-kind-document', {
       workflowYaml: `
@@ -584,42 +722,29 @@ stepList: []
 `,
     });
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
     expectFailed();
     expect(reported()).toContain('is not a Rawbox workflow document');
     expect(reported()).toContain('kind: Workflow');
   });
 
-  it('reports a step naming a plugin the workflow never declares', async () => {
-    const scenario = await makeScenario('undeclared-plugin', {
+  it('rejects a workflow carrying a top-level `dependencies:` field', async () => {
+    const scenario = await makeScenario('rejected-top-level-dependencies', {
       workflowYaml: `
 kind: Workflow
 formatVersion: "1.0"
-name: undeclared-workflow
-plugins:
+name: legacy-dependencies
+dependencies:
   ${FAKE_PLUGIN}: "^1.0.0"
 ${KV_STORAGE}
-steps:
-  - label: stray
-    plugin: rawbox-plugin-typo
-    operation: time/sleep
-    inputs:
-      ms: sleep_ms
+steps: []
 `,
     });
-    await installFakePlugin(scenario.directory);
 
-    await pluginInfo(scenario.workflowPath);
+    exitCode = await pluginInfo(scenario.workflowPath);
 
-    // The schema cannot catch this: `plugin:` is just a string.
     expectFailed();
-    const output = reported();
-    expect(output).toContain(
-      'Step(s) reference plugin "rawbox-plugin-typo", which the workflow does not declare',
-    );
-    // The ground rule: an unmatched `plugin:` lists what *was* declared.
-    expect(output).toContain(`"${FAKE_PLUGIN}"`);
-    expect(output).toContain('undeclared plugin reference(s)');
+    expect(reported()).toContain('dependencies');
   });
 });

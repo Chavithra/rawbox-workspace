@@ -15,7 +15,6 @@ import * as p from '@clack/prompts';
 import YAML from 'yaml';
 
 import { createWorkspace } from '../src/commands/workspace/create.js';
-import { createProject } from '../src/commands/project/create.js';
 import { verifyWorkflow } from '../src/commands/workflow/verify.js';
 import { verifyWorkspace } from '../src/commands/workspace/verify.js';
 
@@ -39,7 +38,7 @@ const originalCwd = process.cwd();
 
 /** Text reported by the verify commands, and whether they failed. */
 let messageList: string[];
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function captureLog(): any {
@@ -50,12 +49,7 @@ function captureLog(): any {
 
 beforeEach(() => {
   messageList = [];
-  // Non-throwing, as in verify.test.ts: every failure path in the verify
-  // commands is `process.exit(1); return;`, so letting the call unwind keeps
-  // "what was reported" separate from "whether it failed".
-  exitSpy = vi
-    .spyOn(process, 'exit')
-    .mockImplementation((() => undefined) as never);
+  exitCode = undefined;
   vi.spyOn(p.log, 'error').mockImplementation(captureLog());
   vi.spyOn(p.log, 'warn').mockImplementation(captureLog());
   vi.spyOn(p.log, 'info').mockImplementation(captureLog());
@@ -72,7 +66,7 @@ function reported(): string {
 }
 
 function expectVerified(): void {
-  expect(exitSpy, reported()).not.toHaveBeenCalled();
+  expect(exitCode, reported()).toBe(0);
 }
 
 /** Comment lines of a YAML file, `#` and leading space stripped. */
@@ -98,7 +92,7 @@ describe('workspace create — emits annotated YAML', () => {
     process.chdir(tempDir);
     // Passing `name` must not prompt: this is a non-interactive shell, and a
     // prompt would hang rather than fail.
-    await createWorkspace({ name: 'my-workspace' });
+    exitCode = await createWorkspace({ name: 'my-workspace' });
   });
 
   afterAll(async () => {
@@ -119,7 +113,7 @@ describe('workspace create — emits annotated YAML', () => {
     );
   });
 
-  it('writes a workflow: kind, formatVersion, plugins, storage, steps', async () => {
+  it('writes a workflow: kind, formatVersion, storage, steps with step specifiers', async () => {
     const parsed = YAML.parse(await fs.readFile(workflowPath, 'utf-8'));
 
     expect(parsed.kind).toBe('Workflow');
@@ -129,14 +123,11 @@ describe('workspace create — emits annotated YAML', () => {
     // The resolved-model keys this generator used to emit. Asserted absent
     // rather than merely "authoring keys present", because emitting both would
     // satisfy every positive assertion while still failing `additionalProperties: false`.
+    expect(parsed.dependencies).toBeUndefined();
     expect(parsed.stepList).toBeUndefined();
     expect(parsed.pluginPathList).toBeUndefined();
     expect(parsed.seedData).toBeUndefined();
 
-    expect(parsed.plugins).toBeDefined();
-    expect(Object.keys(parsed.plugins)).toContain(
-      '@rawbox/rawbox-plugin-default',
-    );
     expect(parsed.storage.defaultStrategy).toEqual({
       name: 'lmdb-kv',
       valueSizeMax: 1900,
@@ -144,16 +135,18 @@ describe('workspace create — emits annotated YAML', () => {
     expect(Array.isArray(parsed.steps)).toBe(true);
   });
 
-  it('declares every plugin: its steps name', async () => {
+  it('gives every step a plugin and non-empty specifier', async () => {
     const parsed = YAML.parse(await fs.readFile(workflowPath, 'utf-8'));
-    const declaredList = Object.keys(parsed.plugins);
 
-    // The schema cannot catch this — `plugin:` is just a string — so a
-    // generator that drifts from its own `plugins:` map produces a document
-    // that parses and never resolves.
     for (const step of parsed.steps) {
-      expect(declaredList).toContain(step.plugin);
+      expect(typeof step.plugin).toBe('string');
+      expect(step.plugin.length).toBeGreaterThan(0);
+      expect(typeof step.specifier).toBe('string');
+      expect(step.specifier.length).toBeGreaterThan(0);
     }
+    expect(parsed.steps.map((s: { plugin: string }) => s.plugin)).toContain(
+      '@rawbox/rawbox-plugin-default',
+    );
   });
 
   it('shows the shape an author is least likely to guess', async () => {
@@ -212,7 +205,7 @@ describe('workspace create — emits annotated YAML', () => {
     // above cannot see: the scaffolded `operation:` values must exist in the
     // registry the declared package actually loads.
     process.chdir(workspaceDir);
-    await verifyWorkflow('./workflows/launch.workflow.yaml');
+    exitCode = await verifyWorkflow('./workflows/launch.workflow.yaml');
     process.chdir(tempDir);
 
     expectVerified();
@@ -221,124 +214,59 @@ describe('workspace create — emits annotated YAML', () => {
 
   it('passes `workspace verify` with no edits', async () => {
     process.chdir(workspaceDir);
-    await verifyWorkspace('./workspace.yaml');
+    exitCode = await verifyWorkspace('./workspace.yaml');
     process.chdir(tempDir);
 
     expectVerified();
   });
 
-  it('emits a `.gitignore` covering `.rawbox/` — the default target folder', async () => {
+  it('emits a `.gitignore` covering `.rawbox/` and local plugin build/install artifacts', async () => {
     const gitignore = await fs.readFile(
       path.join(workspaceDir, '.gitignore'),
       'utf-8',
     );
     expect(gitignore).toContain('.rawbox/');
-  });
-});
-
-describe('project create — emits annotated YAML', () => {
-  const projectDir = path.join(tempDir, 'my-project');
-  const workspaceDir = path.join(projectDir, 'workspaces', 'workspace-example');
-  const exampleWorkflowPath = path.join(
-    workspaceDir,
-    'workflows',
-    'example.workflow.yaml',
-  );
-  const monitorWorkflowPath = path.join(
-    workspaceDir,
-    'workflows',
-    'monitor.workflow.yaml',
-  );
-
-  beforeAll(async () => {
-    await fs.mkdir(tempDir, { recursive: true });
-    process.chdir(tempDir);
-    // `install: false` — the generated project's dependencies are irrelevant
-    // to what is asserted here, and installing them takes minutes.
-    await createProject({ name: 'my-project', install: false });
+    expect(gitignore).toContain('node_modules/');
+    expect(gitignore).toContain('dist/');
+    expect(gitignore).toContain('*.tsbuildinfo');
   });
 
-  afterAll(async () => {
-    process.chdir(originalCwd);
-    await fs.rm(tempDir, { recursive: true, force: true });
+  it('creates an empty `plugins/` folder with `.gitkeep`', async () => {
+    const stat = await fs.stat(path.join(workspaceDir, 'plugins'));
+    expect(stat.isDirectory()).toBe(true);
+    await expect(
+      fs.access(path.join(workspaceDir, 'plugins', '.gitkeep')),
+    ).resolves.toBeUndefined();
   });
 
-  it('writes both workflows as workflow documents', async () => {
-    const workspace = YAML.parse(
-      await fs.readFile(path.join(workspaceDir, 'workspace.yaml'), 'utf-8'),
-    );
-    expect(workspace.kind).toBe('Workspace');
-    expect(workspace.name).toBe('workspace-example');
-    expect(workspace.workflowPathList).toEqual([
-      './workflows/example.workflow.yaml',
-      './workflows/monitor.workflow.yaml',
-    ]);
-
-    for (const workflowPath of [exampleWorkflowPath, monitorWorkflowPath]) {
-      const parsed = YAML.parse(await fs.readFile(workflowPath, 'utf-8'));
-      expect(parsed.kind, workflowPath).toBe('Workflow');
-      expect(parsed.formatVersion, workflowPath).toBe('1.0');
-      expect(parsed.stepList, workflowPath).toBeUndefined();
-      expect(parsed.pluginPathList, workflowPath).toBeUndefined();
-      expect(parsed.storage.defaultStrategy, workflowPath).toBeDefined();
+  it('scaffolds the bundled `.agents/skills/` by default and omits `rawbox-project-creation`', async () => {
+    for (const skill of [
+      'rawbox-workspace-creation',
+      'rawbox-plugin-creation',
+      'rawbox-operation-creation',
+      'rawbox-workflow-creation',
+      'rawbox-observability',
+    ]) {
+      await expect(
+        fs.access(path.join(workspaceDir, '.agents', 'skills', skill, 'SKILL.md')),
+      ).resolves.toBeUndefined();
     }
+    await expect(
+      fs.access(path.join(workspaceDir, '.agents', 'skills', 'rawbox-project-creation')),
+    ).rejects.toThrow();
   });
 
-  it('references an operation the plugin it scaffolds actually declares', async () => {
-    // An earlier generator emitted a `fetch-price` step under a placeholder
-    // registry hash, and no generated file ever defined that operation — so
-    // the first `workflow verify` on a fresh project failed. The step and the
-    // generated registry are checked against each other here so the two cannot
-    // drift apart again.
-    const parsed = YAML.parse(await fs.readFile(exampleWorkflowPath, 'utf-8'));
-    const [step] = parsed.steps;
-    expect(step).toBeDefined();
-
-    const registrySource = await fs.readFile(
-      path.join(
-        projectDir,
-        'packages',
-        'rawbox-plugin-example',
-        'src',
-        'contract-registry.ts',
-      ),
-      'utf-8',
-    );
-    expect(registrySource).toContain(`'./${step.operation}.definition.js'`);
-    expect(Object.keys(parsed.plugins)).toContain(step.plugin);
+  it('references `file:./plugins/` in workflow comments rather than `file:../../packages/`', async () => {
+    const workflowText = await fs.readFile(workflowPath, 'utf-8');
+    expect(workflowText).toContain('file:./plugins/my-plugin');
+    expect(workflowText).not.toContain('file:../../packages/');
   });
 
-  it('resolves its `file:` specifier against the workspace directory', async () => {
-    const parsed = YAML.parse(await fs.readFile(exampleWorkflowPath, 'utf-8'));
-    const specifier = parsed.plugins['rawbox-plugin-example'];
-
-    // Two levels up from `workspaces/workspace-example`, not three: a relative
-    // `file:` specifier is resolved against the workspace directory, not
-    // against the workflow file.
-    expect(specifier).toBe('file:../../packages/rawbox-plugin-example');
-    expect(
-      await fs.stat(path.resolve(workspaceDir, specifier.slice('file:'.length))),
-    ).toBeDefined();
-  });
-
-  it('emits `.gitignore` entries covering `.rawbox/`, at project root and per workspace', async () => {
-    const rootGitignore = await fs.readFile(
-      path.join(projectDir, '.gitignore'),
-      'utf-8',
-    );
-    expect(rootGitignore).toContain('.rawbox/');
-
-    const workspaceGitignore = await fs.readFile(
-      path.join(workspaceDir, '.gitignore'),
-      'utf-8',
-    );
-    expect(workspaceGitignore).toContain('.rawbox/');
-  });
-
-  it('writes no `.npmrc` without --registry', async () => {
-    // The flag is strictly additive: a scaffold that never asked for a
-    // registry must not carry npm configuration of any kind.
-    await expect(fs.access(path.join(projectDir, '.npmrc'))).rejects.toThrow();
+  it('omits `.agents/skills/` when `skills: false` (`--no-skills`) is passed', async () => {
+    exitCode = await createWorkspace({ name: 'no-skills-workspace', skills: false });
+    await expect(
+      fs.access(path.join(tempDir, 'no-skills-workspace', '.agents')),
+    ).rejects.toThrow();
   });
 });
 
@@ -362,7 +290,7 @@ describe('--registry — scaffolds a scoped .npmrc', () => {
   });
 
   it('workspace create --registry writes `.npmrc` beside workspace.yaml', async () => {
-    await createWorkspace({
+    exitCode = await createWorkspace({
       name: 'registry-workspace',
       registry: 'http://localhost:4873',
     });
@@ -378,55 +306,202 @@ describe('--registry — scaffolds a scoped .npmrc', () => {
   });
 
   it('workspace create without --registry writes no `.npmrc`', async () => {
-    await createWorkspace({ name: 'plain-workspace' });
+    exitCode = await createWorkspace({ name: 'plain-workspace' });
     await expect(
       fs.access(path.join(registryTempDir, 'plain-workspace', '.npmrc')),
     ).rejects.toThrow();
   });
 
-  it('project create --registry writes `.npmrc` at the project root', async () => {
-    await createProject({
-      name: 'registry-project',
-      install: false,
-      registry: 'http://localhost:4873',
-    });
-
-    expect(
-      await fs.readFile(
-        path.join(registryTempDir, 'registry-project', '.npmrc'),
-        'utf-8',
-      ),
-    ).toBe(EXPECTED_NPMRC);
-  });
-
-  it('rejects a --registry value that is not a URL, before writing anything', async () => {
-    // Note: a bare "localhost:4873" would *parse* — "localhost:" reads as a
-    // URL scheme — and be rejected by the protocol check instead. This value
-    // cannot parse at all.
-    await createWorkspace({
-      name: 'bad-registry-workspace',
-      registry: 'not a registry url',
-    });
-
-    expect(exitSpy).toHaveBeenCalledWith(1);
-    expect(reported()).toContain('--registry expects a URL');
-    // Validation happens before scaffolding: no directory was created.
-    await expect(
-      fs.access(path.join(registryTempDir, 'bad-registry-workspace')),
-    ).rejects.toThrow();
-  });
-
-  it('rejects a non-http(s) --registry URL on project create too', async () => {
-    await createProject({
-      name: 'bad-registry-project',
-      install: false,
+  it('rejects a non-http(s) --registry URL', async () => {
+    exitCode = await createWorkspace({
+      name: 'bad-registry-protocol-workspace',
       registry: 'ftp://localhost:4873',
     });
 
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(exitCode).toBe(1);
     expect(reported()).toContain('--registry expects an http:// or https:// URL');
     await expect(
-      fs.access(path.join(registryTempDir, 'bad-registry-project')),
+      fs.access(path.join(registryTempDir, 'bad-registry-protocol-workspace')),
+    ).rejects.toThrow();
+  });
+
+  it('rejects a workspace name that is not kebab-case, writing nothing', async () => {
+    exitCode = await createWorkspace({ name: '../escaped-workspace' });
+
+    expect(exitCode).toBe(1);
+    expect(reported()).toContain('kebab-case');
+    await expect(
+      fs.access(path.join(registryTempDir, '..', 'escaped-workspace')),
+    ).rejects.toThrow();
+  });
+
+  it('refuses to overwrite a workspace that already exists', async () => {
+    exitCode = await createWorkspace({ name: 'twice-workspace' });
+    const workspaceYamlPath = path.join(registryTempDir, 'twice-workspace', 'workspace.yaml');
+    await fs.writeFile(workspaceYamlPath, '# edited by hand\n', 'utf-8');
+    expect(exitCode).toBe(0);
+
+    exitCode = await createWorkspace({ name: 'twice-workspace' });
+
+    expect(exitCode).toBe(1);
+    expect(reported()).toContain('already exists');
+    expect(await fs.readFile(workspaceYamlPath, 'utf-8')).toBe('# edited by hand\n');
+  });
+});
+
+describe('workspace create — skipped and failing workflow paths', () => {
+  const stagingDir = path.join(__dirname, 'temp-create-flow-test');
+
+  beforeAll(async () => {
+    await fs.mkdir(stagingDir, { recursive: true });
+    process.chdir(stagingDir);
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    await fs.rm(stagingDir, { recursive: true, force: true });
+  });
+
+  it('skips a workflow path that escapes the workspace, with a warning, and writes the rest', async () => {
+    exitCode = await createWorkspace({
+      name: 'skip-workspace',
+      workflows: ['../escape.workflow.yaml', './workflows/kept.workflow.yaml'],
+    });
+
+    expect(exitCode).toBe(0);
+    expect(reported()).toContain('Skipped "../escape.workflow.yaml": it resolves outside the workspace directory');
+    await expect(fs.access(path.join(stagingDir, 'escape.workflow.yaml'))).rejects.toThrow();
+    const kept = await fs.readFile(path.join(stagingDir, 'skip-workspace', 'workflows', 'kept.workflow.yaml'), 'utf-8');
+    expect(kept).toContain('name: kept');
+  });
+
+  it('reports a generation failure, rolls back workspace.yaml, and allows retry', async () => {
+    exitCode = await createWorkspace({
+      name: 'failing-workspace',
+      // The second entry needs a directory where the first one wrote a file.
+      workflows: ['./a.workflow.yaml', './a.workflow.yaml/b.workflow.yaml'],
+    });
+
+    expect(exitCode).toBe(1);
+    expect(reported()).toMatch(/Error generating workspace: /);
+    const failingDir = path.join(stagingDir, 'failing-workspace');
+    await expect(fs.access(path.join(failingDir, 'workspace.yaml'))).rejects.toThrow();
+    await expect(fs.access(failingDir)).rejects.toThrow();
+
+    exitCode = await createWorkspace({ name: 'failing-workspace' });
+    expect(exitCode, reported()).toBe(0);
+  });
+
+  it('rolls back scaffolded files while preserving pre-existing entries in targetDir', async () => {
+    const preExistingDir = path.join(stagingDir, 'preexisting-workspace');
+    await fs.mkdir(preExistingDir, { recursive: true });
+    await fs.writeFile(path.join(preExistingDir, 'keep.txt'), 'mine', 'utf-8');
+
+    exitCode = await createWorkspace({
+      name: 'preexisting-workspace',
+      workflows: ['./a.workflow.yaml', './a.workflow.yaml/b.workflow.yaml'],
+    });
+
+    expect(exitCode).toBe(1);
+    expect(await fs.readdir(preExistingDir)).toEqual(['keep.txt']);
+    expect(await fs.readFile(path.join(preExistingDir, 'keep.txt'), 'utf-8')).toBe('mine');
+
+    exitCode = await createWorkspace({ name: 'preexisting-workspace' });
+    expect(exitCode, reported()).toBe(0);
+    expect(await fs.readFile(path.join(preExistingDir, 'keep.txt'), 'utf-8')).toBe('mine');
+  });
+});
+
+describe('workspace create --template multi-process', () => {
+  const mpTempDir = path.join(__dirname, 'temp-create-mp-test');
+  const workspaceDir = path.join(mpTempDir, 'mp-workspace');
+  const workspaceYamlPath = path.join(workspaceDir, 'workspace.yaml');
+  const producerPath = path.join(workspaceDir, 'workflows', 'producer.workflow.yaml');
+  const guardPath = path.join(workspaceDir, 'workflows', 'guard.workflow.yaml');
+  let mpExitCode: number | undefined;
+  let mpReported = '';
+
+  beforeAll(async () => {
+    await fs.mkdir(mpTempDir, { recursive: true });
+    process.chdir(mpTempDir);
+    mpExitCode = await createWorkspace({ name: 'mp-workspace', template: 'multi-process' });
+    mpReported = reported();
+  });
+
+  afterAll(async () => {
+    process.chdir(originalCwd);
+    await fs.rm(mpTempDir, { recursive: true, force: true });
+  });
+
+  it('lists producer and guard workflows in workspace.yaml', async () => {
+    expect(mpExitCode, mpReported).toBe(0);
+    const parsed = YAML.parse(await fs.readFile(workspaceYamlPath, 'utf-8'));
+
+    expect(parsed.kind).toBe('Workspace');
+    expect(parsed.name).toBe('mp-workspace');
+    expect(parsed.workflowPathList).toEqual([
+      './workflows/producer.workflow.yaml',
+      './workflows/guard.workflow.yaml',
+    ]);
+  });
+
+  it('writes valid annotated producer and guard workflow documents', async () => {
+    const producerText = await fs.readFile(producerPath, 'utf-8');
+    const guardText = await fs.readFile(guardPath, 'utf-8');
+    const producer = YAML.parse(producerText);
+    const guard = YAML.parse(guardText);
+
+    expect(producer.kind).toBe('Workflow');
+    expect(producer.formatVersion).toBe('1.0');
+    expect(producer.name).toBe('producer');
+    expect(producer.storage.keys.reading).toEqual({ seed: 0, maxAgeMs: 4000 });
+
+    expect(guard.kind).toBe('Workflow');
+    expect(guard.formatVersion).toBe('1.0');
+    expect(guard.name).toBe('guard');
+    expect(guard.storage.keys.reading).toEqual({ workflow: 'producer' });
+    expect(guard.storage.keys.alarm_active).toEqual({ seed: false, maxAgeMs: 4000 });
+
+    for (const doc of [producer, guard]) {
+      for (const step of doc.steps) {
+        expect(step.plugin).toBe('@rawbox/rawbox-plugin-default');
+        expect(step.specifier).toBe('^0.1.0');
+        if (step.operation.startsWith('control-flow/')) {
+          expect(step.outputs).toBeUndefined();
+        }
+      }
+    }
+
+    expect(commentText(producerText)).toContain('maxAgeMs');
+    expect(commentText(producerText)).toContain('--resume');
+    expect(commentText(guardText)).toContain('cross-workflow read');
+    expect(commentText(guardText)).toContain('runs explain');
+  });
+
+  it('passes `workspace verify` and `workflow verify` for both workflows with no edits', async () => {
+    process.chdir(workspaceDir);
+    exitCode = await verifyWorkspace('./workspace.yaml');
+    expectVerified();
+
+    exitCode = await verifyWorkflow('./workflows/producer.workflow.yaml');
+    expectVerified();
+
+    exitCode = await verifyWorkflow('./workflows/guard.workflow.yaml');
+    expectVerified();
+    process.chdir(mpTempDir);
+  });
+
+  it('rejects combining --template multi-process with --workflows without creating files', async () => {
+    exitCode = await createWorkspace({
+      name: 'mp-conflict-workspace',
+      template: 'multi-process',
+      workflows: ['./workflows/a.workflow.yaml'],
+    });
+
+    expect(exitCode).toBe(1);
+    expect(reported()).toContain('cannot be combined with `--workflows`');
+    await expect(
+      fs.access(path.join(mpTempDir, 'mp-conflict-workspace')),
     ).rejects.toThrow();
   });
 });

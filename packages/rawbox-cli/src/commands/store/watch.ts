@@ -10,10 +10,13 @@
  * poll is what that README itself prescribes: open **one** observer for the
  * whole watch and call its synchronous methods again on an interval, never
  * hold a transaction or an iterator across polls, and never re-open the
- * environment per poll. This command does exactly that: one `openSync` at
- * start, one `closeSync` in a `finally` at the end, and nothing in between
- * but plain synchronous reads. No transaction handling of this command's own
- * invention exists anywhere in this file.
+ * environment per poll. This command does exactly that: one observer set
+ * (`openWorkspaceObserverSet`, which does the one `openSync`) at start, one
+ * `close` in a `finally` at the end, and nothing in between but the set's
+ * reads. The set awaits only *between* its synchronous observer calls, never
+ * inside one, so no transaction is ever held across an `await` either. No
+ * transaction handling of this command's own invention exists anywhere in this
+ * file.
  *
  * `key` selectors are `<workflow>:<key>` (`:` cannot appear in either half —
  * FORMAT.md, "Storage keys", excludes it from the character set — so the separator is
@@ -22,32 +25,38 @@
  * `watch` started is picked up rather than missed.
  */
 
-import { BoxObserverLmdb } from '@rawbox/store/box-observer-lmdb';
-import type { BoxObserver, BoxStrategy } from '@rawbox/store';
+import type { BoxObserverLmdb } from '@rawbox/store/box-observer-lmdb';
+import type { BoxStrategy } from '@rawbox/store';
 import { ok, err, type Result } from 'neverthrow';
 
-import { resolveStoreTarget } from '../../store/target.js';
-import { reconstructQueueSizeMax } from '../../store/fifo-reconstruct.js';
+import { openCommandOutput } from '../../render/terminal-sink.js';
+import { resolveStoreTarget, type StoreTarget } from '../../store/target.js';
+import { numericOptionProblem } from '../../utils/numeric-options.js';
 import {
   hasDeclaredBackends,
+  isFifoStrategy,
   openWorkspaceObserverSet,
   queueDepthOf,
   type ObservedInspection,
   type WorkspaceObserverSet,
 } from '../../store/observers.js';
+import type { ExitCode } from '../../utils/exit.js';
+import { sleep } from '../../utils/sleep.js';
 
-export interface StoreWatchKeySelector {
+interface StoreWatchKeySelector {
   readonly workflow: string;
   readonly key: string;
 }
 
-export interface StoreWatchOptions {
+interface StoreWatchOptions {
   /** Poll period in milliseconds. */
   interval?: number;
   output?: 'text' | 'json';
   cwd?: string;
   /** Where output goes. Defaults to `process.stdout.write`; tests capture instead. */
   write?: (text: string) => void;
+  /** Where error diagnostics and warnings go. Defaults to `process.stderr.write`; tests capture instead. */
+  writeErr?: (text: string) => void;
   /**
    * Test seam: bounds how many polls this command performs before returning,
    * instead of looping until the process is stopped — mirrors `runs tail
@@ -60,14 +69,12 @@ export interface StoreWatchOptions {
    * loop, not merely after `closeSync` — see `box-observer-lmdb.test.ts`'s
    * own interference suite for the pattern this mirrors.
    *
-   * **Deliberately typed to the concrete class, unlike every other observer
-   * parameter in this file.** {@link discoverAllKeys} and {@link pollOnce} do
-   * ordinary observation and take the backend-agnostic {@link BoxObserver}.
-   * This one exists solely to inspect LMDB's *reader table*, and
-   * `readerListSync` is deliberately absent from that interface because a
-   * reader table has no cross-backend meaning. Widening this to `BoxObserver`
-   * would leave the hook unable to do the one thing it is for, and push a cast
-   * into the test to compensate.
+   * **Deliberately typed to the concrete class.** It exists solely to inspect
+   * LMDB's *reader table*, and `readerListSync` is deliberately absent from the
+   * backend-agnostic `BoxObserver` interface because a reader table has no
+   * cross-backend meaning. Widening this to `BoxObserver` would leave the hook
+   * unable to do the one thing it is for, and push a cast into the test to
+   * compensate. It is not called when no local observer could be opened.
    *
    * When a second backend supplies an observer, this seam needs a decision
    * rather than a widening: the snapshot-hygiene property it asserts is an
@@ -76,11 +83,7 @@ export interface StoreWatchOptions {
   onPoll?: (observer: BoxObserverLmdb, pollIndex: number) => void;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-export function parseWatchKeySelector(raw: string): Result<StoreWatchKeySelector, string> {
+function parseWatchKeySelector(raw: string): Result<StoreWatchKeySelector, string> {
   const separatorIndex = raw.indexOf(':');
   if (separatorIndex <= 0 || separatorIndex === raw.length - 1) {
     return err(`Key selector "${raw}" must be "<workflow>:<key>".`);
@@ -97,116 +100,36 @@ interface ChangeRecord {
   readonly key: string;
   /**
    * Echoed straight from `BoxInspection.strategy`, whose type is
-   * `BoxStrategy['name']` (`@rawbox/store`, `box-store/box-peek.ts:118`).
+   * `BoxStrategy['name']` (`@rawbox/store`, `box-store/box-peek.ts`).
    *
-   * **Derived, not a hand-written pair.** This used to spell out
-   * `'lmdb-kv' | 'lmdb-fifo'`, which made it a second, narrower statement of
-   * what a strategy may be — and a JSON record's field type is exactly the sort
-   * of thing that gets copied and then forgotten. A strategy joining the union
-   * widens this with no edit, and the code below still only ever *constructs*
-   * LMDB strategies, because this command reads an LMDB environment: what it
-   * reports is whatever the observer found, and what it can inspect is the LMDB
-   * store's business.
+   * **Derived, not a hand-written pair**, so a strategy joining the union
+   * widens this with no edit. The code below still only ever *constructs* LMDB
+   * strategies: what it reports is whatever the observer found, and what it can
+   * inspect is the LMDB store's business.
    */
   readonly strategy: BoxStrategy['name'];
   readonly valueSizeBytes: number;
   readonly depth?: number;
 }
 
-/** Every `{workflow, key}` currently visible, used when no explicit selector was given. */
-function discoverAllKeys(observer: BoxObserver): StoreWatchKeySelector[] {
-  const workflowListResult = observer.listWorkflowsSync();
-  if (workflowListResult.isErr()) {
-    return [];
-  }
-
-  const selectorList: StoreWatchKeySelector[] = [];
-  for (const workflow of workflowListResult.value) {
-    const keysResult = observer.listKeysSync(workflow);
-    if (keysResult.isErr()) {
-      continue;
-    }
-    for (const entry of keysResult.value) {
-      selectorList.push({ workflow, key: entry.key });
-    }
-  }
-  return selectorList;
-}
-
-/**
- * One poll's worth of change detection over `selectorSource`, updating
- * `fingerprintMap` in place.
- *
- * `workspaceName` is threaded in explicitly rather than read off `observer` —
- * unlike {@link BoxObserverLmdb}, the {@link BoxObserver} interface
- * (`@rawbox/store/box-store/box-observer.js`) only promises the six
- * observation methods, not a `workspace` property, so a backend-agnostic
- * caller cannot rely on one.
- */
-function pollOnce(
-  observer: BoxObserver,
-  workspaceName: string,
-  explicitSelectorList: readonly StoreWatchKeySelector[],
-  fingerprintMap: Map<string, string>,
-  emit: (record: ChangeRecord) => void,
-): void {
-  const selectorList =
-    explicitSelectorList.length > 0 ? explicitSelectorList : discoverAllKeys(observer);
-
-  for (const { workflow, key } of selectorList) {
-    const keysResult = observer.listKeysSync(workflow);
-    if (keysResult.isErr()) {
-      continue;
-    }
-    const entry = keysResult.value.find((candidate) => candidate.key === key);
-    if (entry === undefined) {
-      continue;
-    }
-
-    let fingerprint: string;
-    if (entry.strategy === 'lmdb-fifo' && entry.fifo !== undefined) {
-      const all = observer.peekAllSync({
-        workspace: workspaceName,
-        workflow,
-        key,
-        strategy: {
-          name: 'lmdb-fifo',
-          queueSizeMax: reconstructQueueSizeMax(entry.fifo),
-          valueSizeMax: Math.max(entry.valueSizeMaxBytes, 1),
-        },
-      });
-      fingerprint = all.isOk() ? JSON.stringify(all.value) : `err:${all.error}`;
-    } else {
-      const value = observer.peekSync({
-        workspace: workspaceName,
-        workflow,
-        key,
-        strategy: { name: 'lmdb-kv', valueSizeMax: Math.max(entry.valueSizeMaxBytes, 1) },
-      });
-      fingerprint = value.isOk() ? JSON.stringify(value.value) : `err:${value.error}`;
-    }
-
-    const id = `${workflow}:${key}`;
-    const previous = fingerprintMap.get(id);
-    fingerprintMap.set(id, fingerprint);
-
-    // First sighting of a key establishes the baseline silently; only a
-    // change from a *previous* poll is reported.
-    if (previous !== undefined && previous !== fingerprint) {
-      emit({
-        ts: new Date().toISOString(),
-        workflow,
-        key,
-        strategy: entry.strategy,
-        valueSizeBytes: entry.valueSizeBytes,
-        ...(entry.fifo !== undefined ? { depth: entry.fifo.depth } : {}),
-      });
-    }
-  }
-}
-
-async function discoverAllKeysAsync(
+async function loadWorkflowKeys(
   observerSet: WorkspaceObserverSet,
+  workflow: string,
+  cache: Map<string, ObservedInspection[] | undefined>,
+): Promise<ObservedInspection[] | undefined> {
+  if (cache.has(workflow)) {
+    return cache.get(workflow);
+  }
+  const keysResult = await observerSet.listKeys(workflow);
+  const entryList = keysResult.isOk() ? keysResult.value : undefined;
+  cache.set(workflow, entryList);
+  return entryList;
+}
+
+/** Every `{workflow, key}` currently visible, used when no explicit selector was given. */
+async function discoverAllKeys(
+  observerSet: WorkspaceObserverSet,
+  keysByWorkflow: Map<string, ObservedInspection[] | undefined>,
 ): Promise<StoreWatchKeySelector[]> {
   const workflowListResult = await observerSet.listWorkflows();
   if (workflowListResult.isErr()) {
@@ -215,52 +138,61 @@ async function discoverAllKeysAsync(
 
   const selectorList: StoreWatchKeySelector[] = [];
   for (const workflow of workflowListResult.value) {
-    const keysResult = await observerSet.listKeys(workflow);
-    if (keysResult.isErr()) {
+    const entryList = await loadWorkflowKeys(observerSet, workflow, keysByWorkflow);
+    if (entryList === undefined) {
       continue;
     }
-    for (const entry of keysResult.value) {
+    for (const entry of entryList) {
       selectorList.push({ workflow, key: entry.key });
     }
   }
   return selectorList;
 }
 
-async function pollOnceAsync(
+/** The comparable form of one key's current value: its JSON, or the read error. */
+async function fingerprintOf(
+  observerSet: WorkspaceObserverSet,
+  entry: ObservedInspection,
+  workflow: string,
+  key: string,
+): Promise<string> {
+  const isQueue = isFifoStrategy(entry.strategy);
+  const readResult = isQueue
+    ? await observerSet.peekAll(entry, workflow, key)
+    : await observerSet.peek(entry, workflow, key);
+  return readResult.isOk() ? JSON.stringify(readResult.value) : `err:${readResult.error}`;
+}
+
+/** One poll's worth of change detection over the selected keys, updating `fingerprintMap` in place. */
+async function pollOnce(
   observerSet: WorkspaceObserverSet,
   explicitSelectorList: readonly StoreWatchKeySelector[],
   fingerprintMap: Map<string, string>,
   emit: (record: ChangeRecord) => void,
 ): Promise<void> {
+  const keysByWorkflow = new Map<string, ObservedInspection[] | undefined>();
   const selectorList =
     explicitSelectorList.length > 0
       ? explicitSelectorList
-      : await discoverAllKeysAsync(observerSet);
+      : await discoverAllKeys(observerSet, keysByWorkflow);
 
   for (const { workflow, key } of selectorList) {
-    const keysResult = await observerSet.listKeys(workflow);
-    if (keysResult.isErr()) {
+    const entryList = await loadWorkflowKeys(observerSet, workflow, keysByWorkflow);
+    if (entryList === undefined) {
       continue;
     }
-    const entry: ObservedInspection | undefined = keysResult.value.find(
-      (candidate) => candidate.key === key,
-    );
+    const entry = entryList.find((candidate) => candidate.key === key);
     if (entry === undefined) {
       continue;
     }
 
-    const isQueue = entry.strategy === 'lmdb-fifo' || entry.strategy === 'pg-fifo';
-    const readResult = isQueue
-      ? await observerSet.peekAll(entry, workflow, key)
-      : await observerSet.peek(entry, workflow, key);
-    const fingerprint = readResult.isOk()
-      ? JSON.stringify(readResult.value)
-      : `err:${readResult.error}`;
-
+    const fingerprint = await fingerprintOf(observerSet, entry, workflow, key);
     const id = `${workflow}:${key}`;
     const previous = fingerprintMap.get(id);
     fingerprintMap.set(id, fingerprint);
 
+    // First sighting of a key establishes the baseline silently; only a
+    // change from a *previous* poll is reported.
     if (previous !== undefined && previous !== fingerprint) {
       const depth = queueDepthOf(entry);
       emit({
@@ -275,84 +207,101 @@ async function pollOnceAsync(
   }
 }
 
+function parseWatchKeySelectorList(rawList: readonly string[]): Result<StoreWatchKeySelector[], string> {
+  const selectorList: StoreWatchKeySelector[] = [];
+  for (const raw of rawList) {
+    const parsed = parseWatchKeySelector(raw);
+    if (parsed.isErr()) {
+      return err(parsed.error);
+    }
+    selectorList.push(parsed.value);
+  }
+  return ok(selectorList);
+}
+
+async function resolveWatchInputs(
+  workspaceArg: string,
+  keyArgList: readonly string[],
+  options: StoreWatchOptions,
+): Promise<Result<{ target: StoreTarget; selectorList: StoreWatchKeySelector[]; intervalMs: number }, string>> {
+  const cwd = options.cwd ?? process.cwd();
+  const intervalMs = options.interval ?? 1000;
+
+  const optionProblem = numericOptionProblem([['--interval', intervalMs, { integer: true, min: 1 }]]);
+  if (optionProblem !== undefined) {
+    return err(optionProblem);
+  }
+
+  const targetResult = await resolveStoreTarget(workspaceArg, cwd);
+  if (targetResult.isErr()) {
+    return err(targetResult.error);
+  }
+
+  const selectorResult = parseWatchKeySelectorList(keyArgList);
+  if (selectorResult.isErr()) {
+    return err(selectorResult.error);
+  }
+
+  return ok({ target: targetResult.value, selectorList: selectorResult.value, intervalMs });
+}
+
 export async function storeWatchCommand(
   workspaceArg: string,
   keyArgList: readonly string[],
   options: StoreWatchOptions = {},
-): Promise<void> {
-  const cwd = options.cwd ?? process.cwd();
-  const write = options.write ?? ((text: string) => process.stdout.write(text));
-  const intervalMs = options.interval ?? 1000;
+): Promise<ExitCode> {
+  const { write, isClosed } = openCommandOutput(options.write);
+  const writeErr = options.writeErr ?? ((text: string) => process.stderr.write(text));
 
-  const targetResult = await resolveStoreTarget(workspaceArg, cwd);
-  if (targetResult.isErr()) {
-    write(`${targetResult.error}\n`);
-    process.exit(1);
-    return;
+  const inputsResult = await resolveWatchInputs(workspaceArg, keyArgList, options);
+  if (inputsResult.isErr()) {
+    writeErr(`${inputsResult.error}\n`);
+    return 1;
   }
-  const target = targetResult.value;
+  const { target, selectorList, intervalMs } = inputsResult.value;
 
-  const selectorList: StoreWatchKeySelector[] = [];
-  for (const raw of keyArgList) {
-    const parsed = parseWatchKeySelector(raw);
-    if (parsed.isErr()) {
-      write(`${parsed.error}\n`);
-      process.exit(1);
-      return;
-    }
-    selectorList.push(parsed.value);
-  }
-
-  const fingerprintMap = new Map<string, string>();
-  const emit = buildEmit(options, write);
-
-  if (!hasDeclaredBackends(target)) {
-    const openResult = BoxObserverLmdb.openSync(target.workspaceName, target.dataRootUrl);
-    if (openResult.isErr()) {
+  // One observer set for the whole watch, closed in the `finally` below.
+  const observerSet = await openWorkspaceObserverSet(target);
+  try {
+    if (!hasDeclaredBackends(target) && observerSet.lmdbOpenError !== undefined) {
       write(
-        `No storage state found for workspace "${target.workspaceName}" yet (${openResult.error}). ` +
+        `No storage state found for workspace "${target.workspaceName}" yet (${observerSet.lmdbOpenError}). ` +
           `Nothing to watch until a workflow writes to it.\n`,
       );
-      process.exit(0);
-      return;
+      return 0;
     }
-    const observer = openResult.value;
-
-    try {
-      let pollIndex = 0;
-      while (options.maxPolls === undefined || pollIndex < options.maxPolls) {
-        pollOnce(observer, target.workspaceName, selectorList, fingerprintMap, emit);
-        options.onPoll?.(observer, pollIndex);
-        pollIndex += 1;
-
-        if (options.maxPolls === undefined || pollIndex < options.maxPolls) {
-          await sleep(intervalMs);
-        }
-      }
-    } finally {
-      observer.closeSync();
-    }
-    return;
-  }
-
-  const observerSet = await openWorkspaceObserverSet(target);
-
-  try {
     for (const warning of observerSet.backendWarningList) {
-      write(`Warning: ${warning}\n`);
+      writeErr(`Warning: ${warning}\n`);
     }
 
-    let pollIndex = 0;
-    while (options.maxPolls === undefined || pollIndex < options.maxPolls) {
-      await pollOnceAsync(observerSet, selectorList, fingerprintMap, emit);
-      pollIndex += 1;
-
-      if (options.maxPolls === undefined || pollIndex < options.maxPolls) {
-        await sleep(intervalMs);
-      }
-    }
+    await pollLoop(observerSet, selectorList, options, intervalMs, buildEmit(options, write), isClosed);
   } finally {
     await observerSet.close();
+  }
+  return 0;
+}
+
+/** Polls until `maxPolls` or a closed pipe (else forever), sleeping `intervalMs` between polls. */
+async function pollLoop(
+  observerSet: WorkspaceObserverSet,
+  selectorList: readonly StoreWatchKeySelector[],
+  options: StoreWatchOptions,
+  intervalMs: number,
+  emit: (record: ChangeRecord) => void,
+  isClosed: () => boolean,
+): Promise<void> {
+  const fingerprintMap = new Map<string, string>();
+  let pollIndex = 0;
+  while (!isClosed() && (options.maxPolls === undefined || pollIndex < options.maxPolls)) {
+    await pollOnce(observerSet, selectorList, fingerprintMap, emit);
+    if (options.onPoll !== undefined && observerSet.lmdbObserver !== undefined) {
+      options.onPoll(observerSet.lmdbObserver, pollIndex);
+    }
+    pollIndex += 1;
+
+    if (options.maxPolls === undefined || pollIndex < options.maxPolls) {
+      await sleep(intervalMs);
+    }
   }
 }
 

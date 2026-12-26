@@ -54,7 +54,6 @@
     "build": "tsc",
     "start": "npm run build && node dist/index.js",
     "type-check": "tsc --noEmit",
-    "demo-cache": "npm run build && node dist/demo/demo-cache.js",
     "test": "vitest run tests"
   },
   "type": "module",

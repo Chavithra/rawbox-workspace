@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import loopGateDefinition from '../../src/control-flow/loop-gate.definition.js';
+import { inputIssues, missing, wrongType } from '../support/input-issues.js';
 
 describe('loop-gate.definition', () => {
   it('should jump to loopLabel when counter < max', async () => {
@@ -48,7 +49,7 @@ describe('loop-gate.definition', () => {
     const handler = loopGateDefinition.validatedHandler;
     const result = await handler({ counter: NaN, max: 3, loopLabel: 'body', exitLabel: 'done' });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/counter', 'number')]);
   });
 
   it('should return validation error for missing max', async () => {
@@ -56,6 +57,6 @@ describe('loop-gate.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ counter: 0, loopLabel: 'body', exitLabel: 'done' });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([missing('max')]);
   });
 });

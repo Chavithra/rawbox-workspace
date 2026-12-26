@@ -101,6 +101,16 @@ function spanNamed(spanList: ReadableSpan[], name: string): ReadableSpan {
   return matches[0]!;
 }
 
+/** The span event of that name, asserted to be exactly one. */
+function spanEventNamed(span: ReadableSpan, name: string): ReadableSpan['events'][number] {
+  const [match, ...others] = span.events.filter((event) => event.name === name);
+  if (match === undefined || others.length > 0) {
+    const nameList = span.events.map((event) => event.name).join(', ');
+    throw new Error(`expected one "${name}" event on "${span.name}", which has: ${nameList}`);
+  }
+  return match;
+}
+
 // ---------------------------------------------------------------------------
 
 describe('OTel sink — span tree shape', () => {
@@ -336,15 +346,43 @@ describe('OTel sink — attributes', () => {
 
     expect(harness.spans()).toHaveLength(1);
     const root = spanNamed(harness.spans(), RUN_SPAN_NAME);
-    const seedEvent = root.events.find((event) => event.name === 'storage.seed');
-
-    expect(seedEvent).toBeDefined();
-    expect(seedEvent!.attributes).toMatchObject({
+    const seedEvent = spanEventNamed(root, 'storage.seed');
+    expect(seedEvent.attributes).toMatchObject({
       [OTEL_ATTRIBUTE.SEED_COUNT]: 3,
       [OTEL_ATTRIBUTE.SEED_KEY_COUNT]: 2,
       [OTEL_ATTRIBUTE.SEED_KEYS]: ['sleep_ms', 'halt_reason'],
     });
-    expect(hrTimeToMs(seedEvent!.time)).toBe(Date.parse('2026-08-09T10:00:00.050Z'));
+    expect(hrTimeToMs(seedEvent.time)).toBe(Date.parse('2026-08-09T10:00:00.050Z'));
+  });
+
+  it('records seed.override.applied as a span event naming each key and its source', () => {
+    const harness = makeHarness();
+
+    harness.emit(
+      { ...envelope('2026-08-09T10:00:00.000Z'), event: 'run.start', format: RUN_EVENT_FORMAT },
+      {
+        ...envelope('2026-08-09T10:00:00.010Z'),
+        event: 'seed.override.applied',
+        overrides: [
+          { key: 'sleep_ms', source: 'workspace.yaml' },
+          { key: 'halt_reason', source: '--seed' },
+        ],
+      },
+      {
+        ...envelope('2026-08-09T10:00:01.000Z'),
+        event: 'run.end',
+        outcome: 'ok',
+        duration_ms: 1000,
+        steps_total: 0,
+        steps_failed: 0,
+      },
+    );
+
+    const root = spanNamed(harness.spans(), RUN_SPAN_NAME);
+    expect(spanEventNamed(root, 'seed.override.applied').attributes).toEqual({
+      [OTEL_ATTRIBUTE.SEED_OVERRIDE_KEYS]: ['sleep_ms', 'halt_reason'],
+      [OTEL_ATTRIBUTE.SEED_OVERRIDE_SOURCES]: ['workspace.yaml', '--seed'],
+    });
   });
 
   it('records log.rotate as a span event on the root span, carrying the deleted segment when there is one', () => {
@@ -374,17 +412,40 @@ describe('OTel sink — attributes', () => {
 
     expect(harness.spans()).toHaveLength(1);
     const root = spanNamed(harness.spans(), RUN_SPAN_NAME);
-    const rotateEvent = root.events.find((event) => event.name === 'log.rotate');
-
-    expect(rotateEvent).toBeDefined();
-    expect(rotateEvent!.attributes).toMatchObject({
+    const rotateEvent = spanEventNamed(root, 'log.rotate');
+    expect(rotateEvent.attributes).toMatchObject({
       [OTEL_ATTRIBUTE.LOG_ROTATE_SEALED_SEGMENT]: 3,
       [OTEL_ATTRIBUTE.LOG_ROTATE_LIVE_SEGMENT]: 4,
       [OTEL_ATTRIBUTE.LOG_ROTATE_DELETED_SEGMENT]: 0,
       [OTEL_ATTRIBUTE.LOG_ROTATE_MAX_BYTES]: 2000,
       [OTEL_ATTRIBUTE.LOG_ROTATE_MAX_FILES]: 4,
     });
-    expect(hrTimeToMs(rotateEvent!.time)).toBe(Date.parse('2026-08-09T10:00:00.500Z'));
+    expect(hrTimeToMs(rotateEvent.time)).toBe(Date.parse('2026-08-09T10:00:00.500Z'));
+  });
+
+  it('leaves the trace alone when run.plan is repeated', () => {
+    const harness = makeHarness();
+    const plan = {
+      event: 'run.plan' as const,
+      steps: [{ index: 0, input: {}, output: {}, error: {} }],
+    };
+
+    harness.emit(
+      { ...envelope('2026-08-09T10:00:00.000Z'), event: 'run.start', format: RUN_EVENT_FORMAT },
+      { ...envelope('2026-08-09T10:00:00.100Z'), ...plan },
+      { ...envelope('2026-08-09T10:00:00.500Z'), ...plan },
+      {
+        ...envelope('2026-08-09T10:00:01.000Z'),
+        event: 'run.end',
+        outcome: 'ok',
+        duration_ms: 1000,
+        steps_total: 0,
+        steps_failed: 0,
+      },
+    );
+
+    expect(harness.spans()).toHaveLength(1);
+    expect(spanNamed(harness.spans(), RUN_SPAN_NAME).events).toEqual([]);
   });
 
   it('omits the deleted-segment attribute on a roll that retired nothing', () => {
@@ -411,9 +472,8 @@ describe('OTel sink — attributes', () => {
     );
 
     const root = spanNamed(harness.spans(), RUN_SPAN_NAME);
-    const rotateEvent = root.events.find((event) => event.name === 'log.rotate');
-    expect(rotateEvent).toBeDefined();
-    expect(rotateEvent!.attributes).not.toHaveProperty(OTEL_ATTRIBUTE.LOG_ROTATE_DELETED_SEGMENT);
+    const rotateEvent = spanEventNamed(root, 'log.rotate');
+    expect(rotateEvent.attributes).not.toHaveProperty(OTEL_ATTRIBUTE.LOG_ROTATE_DELETED_SEGMENT);
   });
 });
 
@@ -496,10 +556,9 @@ describe('OTel sink — failures', () => {
       code: 'E_REFUSED',
     });
 
-    const exception = child.events.find((event) => event.name === 'exception');
-    expect(exception).toBeDefined();
-    expect(exception!.attributes?.['exception.message']).toBe('the handler refused');
-    expect(hrTimeToMs(exception!.time)).toBe(Date.parse('2026-08-09T10:00:00.103Z'));
+    const exception = spanEventNamed(child, 'exception');
+    expect(exception.attributes?.['exception.message']).toBe('the handler refused');
+    expect(hrTimeToMs(exception.time)).toBe(Date.parse('2026-08-09T10:00:00.103Z'));
 
     // A step outcome is not a run outcome: this run reported `ok`.
     expect(spanNamed(harness.spans(), RUN_SPAN_NAME).status.code).toBe(SpanStatusCode.OK);
@@ -555,6 +614,48 @@ describe('OTel sink — failures', () => {
     const child = spanNamed(harness.spans(), 'boom');
     expect(child.attributes['error.type']).toBe('rawbox.step.error');
     expect(child.attributes[OTEL_ATTRIBUTE.STEP_TIMED_OUT]).toBeUndefined();
+  });
+
+  /** Runs one failing step whose handler declared `error`, and returns its span. */
+  function failedStepSpan(error: Record<string, unknown>): ReadableSpan {
+    const harness = makeHarness();
+    harness.emit(
+      { ...envelope('2026-08-09T10:00:00.000Z'), event: 'run.start', format: RUN_EVENT_FORMAT },
+      { ...envelope('2026-08-09T10:00:00.100Z'), event: 'step.start', step: step(0, 0, 'boom') },
+      {
+        ...envelope('2026-08-09T10:00:00.103Z'),
+        event: 'step.end',
+        step: step(0, 0, 'boom'),
+        outcome: 'error',
+        duration_ms: 3,
+        error,
+      },
+    );
+    return spanNamed(harness.spans(), 'boom');
+  }
+
+  it('describes an error record with no string message by its JSON', () => {
+    const span = failedStepSpan({ message: 404, code: 'E_GONE' });
+
+    expect(span.status.message).toBe('{"message":404,"code":"E_GONE"}');
+    expect(span.attributes[OTEL_ATTRIBUTE.ERROR_RECORD]).toBe('{"message":404,"code":"E_GONE"}');
+  });
+
+  it('still fails the span when the error record cannot be encoded', () => {
+    const span = failedStepSpan({ size: 1n });
+
+    expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: '[object Object]' });
+    expect(span.attributes).not.toHaveProperty(OTEL_ATTRIBUTE.ERROR_RECORD);
+  });
+
+  it("puts a failure's stack on the exception event, and only a string one", () => {
+    const exception = (stack: unknown) =>
+      spanEventNamed(failedStepSpan({ message: 'boom', stack }), 'exception').attributes;
+
+    expect(exception('Error: boom\n    at handler')).toMatchObject({
+      'exception.stacktrace': 'Error: boom\n    at handler',
+    });
+    expect(exception(42)).not.toHaveProperty('exception.stacktrace');
   });
 
   it('sets ERROR status on the root span when the run itself ends in error', () => {
@@ -682,6 +783,21 @@ describe('OTel sink — log events', () => {
     const child = spanNamed(harness.spans(), 'noisy');
     expect(record.spanContext?.traceId).toBe(child.spanContext().traceId);
     expect(record.spanContext?.spanId).toBe(child.spanContext().spanId);
+  });
+
+  it.each([
+    { level: 'debug', severityNumber: SeverityNumber.DEBUG },
+    { level: 'info', severityNumber: SeverityNumber.INFO },
+    { level: 'warn', severityNumber: SeverityNumber.WARN },
+    { level: 'error', severityNumber: SeverityNumber.ERROR },
+  ] as const)('maps level $level to its OTel severity', ({ level, severityNumber }) => {
+    const harness = makeHarness();
+
+    harness.emit({ ...envelope('2026-08-09T10:00:00.000Z'), event: 'log', level, message: 'm' });
+
+    expect(harness.logRecords()).toMatchObject([
+      { severityNumber, severityText: level.toUpperCase(), body: 'm' },
+    ]);
   });
 
   it('correlates a step-less log record to the run span instead', () => {
@@ -816,10 +932,9 @@ describe('OTel sink — run.heartbeat / step.progress', () => {
     // Still exactly the root + one child — a heartbeat never opens a span.
     expect(harness.spans()).toHaveLength(2);
     const child = spanNamed(harness.spans(), 'long');
-    const heartbeatEvent = child.events.find((event) => event.name === 'run.heartbeat');
-    expect(heartbeatEvent).toBeDefined();
-    expect(heartbeatEvent!.attributes?.[OTEL_ATTRIBUTE.DURATION_MS]).toBe(5000);
-    expect(hrTimeToMs(heartbeatEvent!.time)).toBe(Date.parse('2026-08-09T10:00:05.100Z'));
+    const heartbeatEvent = spanEventNamed(child, 'run.heartbeat');
+    expect(heartbeatEvent.attributes?.[OTEL_ATTRIBUTE.DURATION_MS]).toBe(5000);
+    expect(hrTimeToMs(heartbeatEvent.time)).toBe(Date.parse('2026-08-09T10:00:05.100Z'));
     // Never an alarm: no log record either.
     expect(harness.logRecords()).toHaveLength(0);
   });
@@ -855,10 +970,9 @@ describe('OTel sink — run.heartbeat / step.progress', () => {
     );
 
     const child = spanNamed(harness.spans(), 'long');
-    const progressEvent = child.events.find((event) => event.name === 'step.progress');
-    expect(progressEvent).toBeDefined();
-    expect(progressEvent!.attributes?.['message']).toBe('halfway there');
-    expect(JSON.parse(String(progressEvent!.attributes?.['data']))).toEqual({
+    const progressEvent = spanEventNamed(child, 'step.progress');
+    expect(progressEvent.attributes?.['message']).toBe('halfway there');
+    expect(JSON.parse(String(progressEvent.attributes?.['data']))).toEqual({
       processed: 5,
       total: 10,
     });
@@ -885,9 +999,8 @@ describe('OTel sink — run.heartbeat / step.progress', () => {
     );
 
     const root = spanNamed(harness.spans(), RUN_SPAN_NAME);
-    const progressEvent = root.events.find((event) => event.name === 'step.progress');
-    expect(progressEvent).toBeDefined();
-    expect(progressEvent!.attributes?.['message']).toBe('ambient progress');
+    const progressEvent = spanEventNamed(root, 'step.progress');
+    expect(progressEvent.attributes?.['message']).toBe('ambient progress');
   });
 
   it('silently drops a heartbeat/progress with no matching span rather than fabricating one', () => {

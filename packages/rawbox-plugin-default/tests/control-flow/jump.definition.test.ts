@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import jumpDefinition from '../../src/control-flow/jump.definition.js';
+import { inputIssues, missing } from '../support/input-issues.js';
 
 describe('jump.definition', () => {
   it('should return the next step label successfully', async () => {
@@ -20,6 +21,6 @@ describe('jump.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({});
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([missing('label')]);
   });
 });

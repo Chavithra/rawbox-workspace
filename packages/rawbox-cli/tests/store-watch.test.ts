@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BoxStoreLmdb } from '@rawbox/store/box-store-lmdb';
@@ -21,7 +22,7 @@ import { storeWatchCommand } from '../src/commands/store/watch.js';
 // ---------------------------------------------------------------------------
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const rootDir = path.join(__dirname, 'temp-store-watch-test');
+let rootDir = '';
 const WRITER_SCRIPT_PATH = path.join(__dirname, 'fixtures', 'store-writer.mjs');
 
 interface ReaderRow {
@@ -50,13 +51,19 @@ interface WriterConfig {
   readyFile?: string;
 }
 
-function runWriter(config: WriterConfig): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [WRITER_SCRIPT_PATH, JSON.stringify(config)], {
+interface WriterHandle {
+  readonly done: Promise<void>;
+  kill(): void;
+}
+
+function runWriter(config: WriterConfig): WriterHandle {
+  let child!: ReturnType<typeof spawn>;
+  const done = new Promise<void>((resolve, reject) => {
+    child = spawn(process.execPath, [WRITER_SCRIPT_PATH, JSON.stringify(config)], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
-    child.stderr.on('data', (chunk: Buffer) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
       stderr += chunk.toString();
     });
     child.on('error', reject);
@@ -68,6 +75,14 @@ function runWriter(config: WriterConfig): Promise<void> {
       }
     });
   });
+  return {
+    done,
+    kill: () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+      }
+    },
+  };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -75,15 +90,10 @@ function sleep(ms: number): Promise<void> {
 }
 
 beforeEach(async () => {
-  await fs.rm(rootDir, { recursive: true, force: true });
-  await fs.mkdir(rootDir, { recursive: true });
+  rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rawbox-store-watch-'));
 });
 
 afterEach(async () => {
-  await fs.rm(rootDir, { recursive: true, force: true });
-});
-
-afterAll(async () => {
   await fs.rm(rootDir, { recursive: true, force: true });
 });
 
@@ -134,9 +144,14 @@ describe('store watch', () => {
 
     // Give the watch loop time to take its baseline poll before the writer starts.
     await sleep(50);
-    await runWriter(writerConfig);
-
-    await watchPromise;
+    const writer = runWriter(writerConfig);
+    try {
+      await writer.done;
+      await watchPromise;
+    } finally {
+      writer.kill();
+      await writer.done.catch(() => undefined);
+    }
 
     const combined = writes.join('');
     expect(combined).toContain('writer:writer_state changed');
@@ -155,29 +170,34 @@ describe('store watch', () => {
         sleepMs: 90, // ~45s of sustained writing
       };
 
-      const writerDone = runWriter(writerConfig);
+      const writer = runWriter(writerConfig);
 
       const readerRowSnapshots: ReaderRow[][] = [];
       let sawChange = false;
 
-      await storeWatchCommand(workspaceDir, ['writer:writer_state'], {
-        cwd: rootDir,
-        interval: 50,
-        maxPolls: 1000, // 1000 * 50ms = 50s, comfortably covering the writer's ~45s run
-        write: (text) => {
-          if (text.includes('changed')) {
-            sawChange = true;
-          }
-        },
-        onPoll: (observer: BoxObserverLmdb) => {
-          const readerListResult = observer.readerListSync();
-          if (readerListResult.isOk()) {
-            readerRowSnapshots.push(parseReaderList(readerListResult.value));
-          }
-        },
-      });
+      try {
+        await storeWatchCommand(workspaceDir, ['writer:writer_state'], {
+          cwd: rootDir,
+          interval: 50,
+          maxPolls: 1000, // 1000 * 50ms = 50s, comfortably covering the writer's ~45s run
+          write: (text) => {
+            if (text.includes('changed')) {
+              sawChange = true;
+            }
+          },
+          onPoll: (observer: BoxObserverLmdb) => {
+            const readerListResult = observer.readerListSync();
+            if (readerListResult.isOk()) {
+              readerRowSnapshots.push(parseReaderList(readerListResult.value));
+            }
+          },
+        });
 
-      await writerDone;
+        await writer.done;
+      } finally {
+        writer.kill();
+        await writer.done.catch(() => undefined);
+      }
 
       expect(sawChange).toBe(true);
       expect(readerRowSnapshots.length).toBeGreaterThan(100);

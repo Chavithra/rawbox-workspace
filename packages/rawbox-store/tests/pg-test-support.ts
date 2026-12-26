@@ -11,6 +11,8 @@ import {
 export interface PgTestHandle {
   readonly connection: string;
   readonly pool: PgPool;
+  /** A cache that serves `pool` for `connection`. */
+  createPoolCache(): PgPoolCache;
   cleanupWorkspace(workspacePrefix: string): Promise<void>;
   dispose(): Promise<void>;
 }
@@ -54,14 +56,11 @@ function toPgPoolFromPglite(pglite: PGlite): PgPool {
   };
 }
 
-let testCounter = 0;
-
 /**
- * Creates a clean PostgreSQL test environment for `@rawbox/store`, `@rawbox/runner`,
- * or `@rawbox/cli` tests:
+ * Creates a clean PostgreSQL test environment:
  * - Uses `process.env.PG_URL` directly when a live PostgreSQL server is provided.
- * - Otherwise starts an isolated in-memory `@electric-sql/pglite` engine and
- *   registers it with `PgPoolCache.registerTestPool(...)` under a unique URI.
+ * - Otherwise starts an isolated in-memory `@electric-sql/pglite` engine, which
+ *   `createPoolCache` serves in place of a server.
  */
 export async function createPgTestEnvironment(): Promise<PgTestHandle> {
   const externalUrl = process.env['PG_URL'];
@@ -71,6 +70,7 @@ export async function createPgTestEnvironment(): Promise<PgTestHandle> {
     return {
       connection: externalUrl,
       pool,
+      createPoolCache: () => new PgPoolCache(),
       async cleanupWorkspace(workspacePrefix: string): Promise<void> {
         try {
           await pool.query(
@@ -87,15 +87,13 @@ export async function createPgTestEnvironment(): Promise<PgTestHandle> {
     };
   }
 
-  testCounter += 1;
-  const connection = `postgresql://pglite:pglite@127.0.0.1:5432/rawbox_test_${Date.now()}_${testCounter}`;
   const pglite = new PGlite();
   const pool = toPgPoolFromPglite(pglite);
-  PgPoolCache.registerTestPool(connection, pool);
 
   return {
-    connection,
+    connection: 'postgresql://pglite/rawbox_test',
     pool,
+    createPoolCache: () => new PgPoolCache(() => ({ pool, isOwned: false })),
     async cleanupWorkspace(workspacePrefix: string): Promise<void> {
       try {
         await pool.query(
@@ -107,7 +105,6 @@ export async function createPgTestEnvironment(): Promise<PgTestHandle> {
       }
     },
     async dispose(): Promise<void> {
-      PgPoolCache.unregisterTestPool(connection);
       await pglite.close();
     },
   };

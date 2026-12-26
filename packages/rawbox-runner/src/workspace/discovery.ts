@@ -1,10 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { getErrorMessage } from '../utils/error.js';
+import { getErrorCode, getErrorMessage } from '../utils/error.js';
 import { parseConfig } from '../utils/config.js';
 import { DOCUMENT_KIND } from '../workflow/workflow-types.js';
 import { resolveWorkspaceWorkflowPath } from './workflow-path.js';
+import { isPlainObject } from '../utils/guards.js';
 
 // ---------------------------------------------------------------------------
 // Workspace discovery
@@ -36,10 +37,6 @@ const MAX_CANDIDATE_BYTES = 256 * 1024;
 /** How far up the tree discovery walks before giving up. */
 const MAX_DISCOVERY_DEPTH = 8;
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /** One `kind: Workspace` document found in a candidate directory. */
 interface WorkspaceDocumentMatch {
   /** Absolute path to the workspace document. */
@@ -70,7 +67,7 @@ async function findWorkspaceDocuments(
     // folding it into "nothing found" sends the author to `--workspace <file>`
     // when the fix is a permission. Recorded, never thrown: discovery is a
     // walk over eight ancestors and one of them being locked down is normal.
-    const code = (e as NodeJS.ErrnoException).code;
+    const code = getErrorCode(e);
     if (code !== 'ENOENT' && code !== 'ENOTDIR') {
       unreadableList.push(`${directory}: ${getErrorMessage(e)}`);
     }
@@ -80,64 +77,85 @@ async function findWorkspaceDocuments(
   const matchList: WorkspaceDocumentMatch[] = [];
 
   for (const entry of entryList) {
-    const lowered = entry.toLowerCase();
-    if (!CONFIG_EXTENSION_LIST.some((extension) => lowered.endsWith(extension))) {
-      continue;
-    }
-    if (NON_DOCUMENT_FILENAME_PATTERN.test(entry)) {
+    if (!isCandidateFilename(entry)) {
       continue;
     }
 
-    const fullPath = path.join(directory, entry);
-    try {
-      const stats = await fs.stat(fullPath);
-      if (!stats.isFile() || stats.size > MAX_CANDIDATE_BYTES) {
-        continue;
-      }
-      const parsed = parseConfig(await fs.readFile(fullPath, 'utf-8'), fullPath);
-      if (parsed.isErr()) {
-        // Unparseable — by definition not a workspace document.
-        continue;
-      }
-      const data = parsed.value;
-      if (isPlainObject(data) && data.kind === DOCUMENT_KIND.WORKSPACE) {
-        const rawWorkflowPathList = Array.isArray(data.workflowPathList)
-          ? data.workflowPathList
-          : [];
-        matchList.push({
-          file: fullPath,
-          workflowPathList: rawWorkflowPathList
-            .filter((value): value is string => typeof value === 'string')
-            .map((entryPath) => resolveWorkspaceWorkflowPath(directory, entryPath)),
-        });
-      }
-    } catch {
-      // Unreadable or unparseable — by definition not a workspace document.
+    const match = await readWorkspaceDocument(directory, path.join(directory, entry));
+    if (match !== undefined) {
+      matchList.push(match);
     }
   }
 
   return matchList.sort((a, b) => a.file.localeCompare(b.file));
 }
 
-export interface WorkspaceDiscovery {
-  /** The single workspace document found, if discovery succeeded. */
-  file?: string;
-  /** Set when one directory held several — the author must disambiguate. */
-  ambiguousList?: string[];
-  /** Directories inspected, reported when nothing was found. */
-  searchedList: string[];
-  /**
-   * Directories that exist but could not be listed, as `<dir>: <reason>`.
-   * Present only when non-empty, and only on the nothing-found outcome: a
-   * workspace found lower down makes an unreadable ancestor irrelevant, but
-   * one found nowhere may be sitting behind exactly that permission.
-   */
-  unreadableList?: string[];
+/** A config-format file that is not a well-known non-document such as `package.json`. */
+function isCandidateFilename(entry: string): boolean {
+  const lowered = entry.toLowerCase();
+  return (
+    CONFIG_EXTENSION_LIST.some((extension) => lowered.endsWith(extension)) &&
+    !NON_DOCUMENT_FILENAME_PATTERN.test(entry)
+  );
 }
 
 /**
+ * The `kind: Workspace` document at `fullPath`, or `undefined` when the file is
+ * unreadable, too large, unparseable or of another kind — by definition not a
+ * workspace document.
+ */
+async function readWorkspaceDocument(
+  directory: string,
+  fullPath: string,
+): Promise<WorkspaceDocumentMatch | undefined> {
+  try {
+    const stats = await fs.stat(fullPath);
+    if (!stats.isFile() || stats.size > MAX_CANDIDATE_BYTES) {
+      return undefined;
+    }
+    const parsed = parseConfig(await fs.readFile(fullPath, 'utf-8'), fullPath);
+    if (parsed.isErr()) {
+      return undefined;
+    }
+    const data = parsed.value;
+    if (!isPlainObject(data) || data.kind !== DOCUMENT_KIND.WORKSPACE) {
+      return undefined;
+    }
+
+    const rawWorkflowPathList = Array.isArray(data.workflowPathList)
+      ? data.workflowPathList
+      : [];
+    return {
+      file: fullPath,
+      workflowPathList: rawWorkflowPathList
+        .filter((value): value is string => typeof value === 'string')
+        .map((entryPath) => resolveWorkspaceWorkflowPath(directory, entryPath)),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What discovery concluded. `searchedList` names every directory inspected.
+ *
+ * `unreadableList` (directories that exist but could not be listed, as
+ * `<dir>: <reason>`) is reported only when nothing was found: a workspace found
+ * lower down makes an unreadable ancestor irrelevant, but one found nowhere may
+ * be sitting behind exactly that permission.
+ */
+export type WorkspaceDiscovery =
+  | { readonly kind: 'found'; readonly file: string; readonly searchedList: string[] }
+  | { readonly kind: 'ambiguous'; readonly ambiguousList: string[]; readonly searchedList: string[] }
+  | {
+      readonly kind: 'not-found';
+      readonly searchedList: string[];
+      readonly unreadableList: string[];
+    };
+
+/**
  * Walks up from the workflow's own directory looking for a `kind: Workspace`
- * document, then falls back to the process's working directory.
+ * document, then falls back to the given working directory.
  *
  * Upward first, because the conventional layout is
  * `workspaces/<name>/workflows/<workflow>.yaml` with the workspace document one
@@ -162,11 +180,13 @@ export interface WorkspaceDiscovery {
  * @param workflowPath - Path to the workflow document to discover a workspace
  *   for. Both the starting directory (its parent) and the tie-break
  *   (`workflowPathList` membership) are derived from this one path.
- * @returns The discovery outcome: a single `file`, an `ambiguousList`, or
- *   neither (with `searchedList` naming every directory inspected).
+ * @param cwd - The working directory searched after the upward walk; the
+ *   caller passes `process.cwd()`.
+ * @returns The discovery outcome: `found`, `ambiguous`, or `not-found`.
  */
 export async function discoverWorkspace(
   workflowPath: string,
+  cwd: string,
 ): Promise<WorkspaceDiscovery> {
   const resolvedWorkflowPath = path.resolve(workflowPath);
   const searchedList: string[] = [];
@@ -186,8 +206,9 @@ export async function discoverWorkspace(
     if (matchList.length === 0) {
       return undefined;
     }
-    if (matchList.length === 1) {
-      return { file: matchList[0]!.file, searchedList };
+    const [onlyMatch] = matchList;
+    if (onlyMatch !== undefined && matchList.length === 1) {
+      return { kind: 'found', file: onlyMatch.file, searchedList };
     }
 
     // Several candidates at this level — the one(s) that actually declare
@@ -195,8 +216,9 @@ export async function discoverWorkspace(
     const listedList = matchList.filter((match) =>
       match.workflowPathList.includes(resolvedWorkflowPath),
     );
-    if (listedList.length === 1) {
-      return { file: listedList[0]!.file, searchedList };
+    const [onlyListed] = listedList;
+    if (onlyListed !== undefined && listedList.length === 1) {
+      return { kind: 'found', file: onlyListed.file, searchedList };
     }
 
     // Still ambiguous: report whichever set is actually tied — the listing
@@ -205,7 +227,7 @@ export async function discoverWorkspace(
     const ambiguousList = (listedList.length > 1 ? listedList : matchList).map(
       (match) => match.file,
     );
-    return { ambiguousList, searchedList };
+    return { kind: 'ambiguous', ambiguousList, searchedList };
   };
 
   let directory = path.dirname(resolvedWorkflowPath);
@@ -221,15 +243,12 @@ export async function discoverWorkspace(
     directory = parent;
   }
 
-  const found = await inspect(process.cwd());
+  const found = await inspect(cwd);
   if (found) {
     return found;
   }
 
-  return {
-    searchedList,
-    ...(unreadableList.length > 0 ? { unreadableList } : {}),
-  };
+  return { kind: 'not-found', searchedList, unreadableList };
 }
 
 /**
@@ -262,5 +281,6 @@ export async function findWorkspaceDocumentIn(
   directory: string,
 ): Promise<string | undefined> {
   const matchList = await findWorkspaceDocuments(directory);
-  return matchList.length === 1 ? matchList[0]!.file : undefined;
+  const [only] = matchList;
+  return matchList.length === 1 ? only?.file : undefined;
 }

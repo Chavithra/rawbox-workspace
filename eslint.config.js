@@ -29,6 +29,25 @@ export default tseslint.config(
     },
   },
 
+  // `observe/` only reads what runs left behind; execution code must not depend on it.
+  {
+    files: ['packages/rawbox-runner/src/**/*.ts'],
+    ignores: ['packages/rawbox-runner/src/observe/**'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['**/observe', '**/observe/**'],
+              message: 'Only src/observe/ may import from observe/.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+
   // Node.js specific packages (CLI, Plugin, Plugin-Default, Runner, Store)
   {
     files: [

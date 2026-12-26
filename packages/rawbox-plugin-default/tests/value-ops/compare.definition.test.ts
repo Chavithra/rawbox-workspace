@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import compareDefinition from '../../src/value-ops/compare.definition.js';
+import { inputIssues, notAnyOf } from '../support/input-issues.js';
 
 describe('compare.definition', () => {
   it('should return true for gt when a > b', async () => {
@@ -58,7 +59,7 @@ describe('compare.definition', () => {
     if (result.isOk()) {
       expect(result.value.isErr()).toBe(true);
       if (result.value.isErr()) {
-        expect(typeof result.value.error.message).toBe('string');
+        expect(result.value.error.message).toBe('Cannot order number against string');
       }
     }
   });
@@ -68,7 +69,7 @@ describe('compare.definition', () => {
     // @ts-expect-error intentionally testing invalid operator
     const result = await handler({ a: 1, b: 2, operator: 'between' });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toContainEqual(notAnyOf('/operator'));
   });
 
   it('should treat NaN eq as false, following JS semantics', async () => {
@@ -121,5 +122,40 @@ describe('compare.definition', () => {
         expect(result.value.value).toEqual({ result: false });
       }
     }
+  });
+
+  it.each([
+    ['ne', 1, 2, true],
+    ['ne', 2, 2, false],
+    ['gt', 2, 2, false],
+    ['gte', 2, 2, true],
+    ['gte', 1, 2, false],
+    ['lt', 2, 2, false],
+    ['lte', 2, 2, true],
+    ['lte', 3, 2, false],
+    ['gt', 'b', 'a', true],
+    ['lte', 'b', 'a', false],
+  ] as const)('should evaluate %s on %j and %j as %s', async (operator, a, b, expected) => {
+    const result = await compareDefinition.validatedHandler({ a, b, operator });
+
+    expect(result._unsafeUnwrap()._unsafeUnwrap()).toEqual({ result: expected });
+  });
+
+  it.each([
+    [true, false, 'boolean against boolean'],
+    [null, null, 'object against object'],
+    [undefined, 1, 'undefined against number'],
+  ])('should refuse to order %j against %j', async (a, b, described) => {
+    const result = await compareDefinition.validatedHandler({ a, b, operator: 'lt' });
+
+    expect(result._unsafeUnwrap()._unsafeUnwrapErr()).toEqual({
+      message: `Cannot order ${described}`,
+    });
+  });
+
+  it('should compare mismatched types with ne without error', async () => {
+    const result = await compareDefinition.validatedHandler({ a: 1, b: '1', operator: 'ne' });
+
+    expect(result._unsafeUnwrap()._unsafeUnwrap()).toEqual({ result: true });
   });
 });

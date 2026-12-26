@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import assertDefinition from '../../src/value-ops/assert.definition.js';
+import { inputIssues, wrongType } from '../support/input-issues.js';
 
 describe('assert.definition', () => {
   it('should pass when condition is true', async () => {
@@ -59,6 +60,6 @@ describe('assert.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ condition: 1 });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/condition', 'boolean')]);
   });
 });

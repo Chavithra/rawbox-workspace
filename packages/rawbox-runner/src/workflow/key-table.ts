@@ -1,6 +1,7 @@
 import type { BoxStorage, BoxStrategy } from '@rawbox/store';
 
 import type { Storage } from './workflow-types.js';
+import { isPlainObject } from '../utils/guards.js';
 
 // ---------------------------------------------------------------------------
 // The key table — one canonical view of what `storage:` says about a key
@@ -25,7 +26,7 @@ import type { Storage } from './workflow-types.js';
 // module: every per-key rule — the size checks, the resolver's `strategyFor`,
 // the budget, the CLI's key report — is expressed against `ResolvedStorageKey`
 // and against nothing else, so that `storage.defaultStrategy`'s fallback, the
-// `hasSeed`-versus-`seed` distinction and the `declaredAt` paths are each
+// seed-or-no-seed distinction and the `declaredAt` paths are each
 // decided once rather than in each of them.
 //
 // Two things this table deliberately does **not** contain:
@@ -84,10 +85,9 @@ export function keyPath(prefix: string, key: string): string {
  * is a genuine alternative for `strategy` (below) and because `keyPath`'s
  * quoting must be identical everywhere.
  *
- * All four fields are always present, `seed` and `workflow` carrying `undefined`
- * when the key states neither, so that a reader reaches the paths uniformly and
- * the "is there a seed" question has exactly one answer
- * ({@link ResolvedStorageKey.hasSeed}).
+ * The seed's and the owner's paths travel with those facts instead
+ * ({@link ResolvedStorageKey.seed}, {@link ResolvedStorageKey.owner}), so a
+ * path exists exactly when its fact does.
  */
 export interface StorageKeyDeclaration {
   /** Where the key itself is named — `storage.keys.x`. */
@@ -102,71 +102,42 @@ export interface StorageKeyDeclaration {
    * "raise it" is telling the author to change a default.
    */
   readonly strategy: string;
-  /**
-   * Where the seed value is written — `storage.keys.x.seed` — and `undefined`
-   * exactly when the key has no seed.
-   */
-  readonly seed: string | undefined;
-  /**
-   * Where the key's owning workflow is declared — `storage.keys.x.workflow`,
-   * and `undefined` exactly when the key declares none (i.e. it belongs to the
-   * workflow that declares it).
-   *
-   * Reached often, because the write boundary (`validateStorageOwnership`,
-   * `validation.ts`) has to name the site an author must edit to make a rejected
-   * write legal.
-   */
-  readonly workflow: string | undefined;
+}
+
+/** A key's initial value and where it is written — `storage.keys.x.seed`. */
+export interface StorageKeySeed {
+  readonly value: unknown;
+  readonly declaredAt: string;
 }
 
 /**
  * Everything a `storage:` block says about one key, with
  * `keys[key].strategy ?? defaultStrategy` already applied.
  *
- * ## `hasSeed` is not `seed !== undefined`
+ * ## A seed is boxed
  *
- * A seed is **arbitrary data** — that is the whole reason `seed` has no long
- * form, since no wrapper could be distinguished from an intended literal
- * object — so "the author seeded this
- * key with a value that happens to read as absent" and "the author seeded
- * nothing" are two different documents, and only one of them supplies the key.
- * `exactOptionalPropertyTypes` is on, so `seed` is present on this object
- * exactly when `hasSeed` is `true` and the two cannot drift; a reader that
- * branches on `entry.seed !== undefined` instead of on `hasSeed` is asking the
- * wrong question and will read an explicit seed as no seed.
- *
- * The case is not hypothetical in either direction: `sleep_ms:` written bare in
- * YAML parses as `null`, which is a *seeded* key holding `null` — a value the
- * store will write and a step will read — and it must not be confused with a key
- * the document merely declares.
+ * A seed is **arbitrary data**, so "seeded with a value that reads as absent"
+ * and "not seeded" are different documents: `sleep_ms:` written bare in YAML
+ * parses as `null`, a *seeded* key holding `null`. `seed` is therefore
+ * `{ value }` or `undefined`, and `seed !== undefined` is the one question.
  */
 export interface ResolvedStorageKey {
   readonly key: string;
   /** `keys[key].strategy ?? defaultStrategy`. */
   readonly strategy: BoxStrategy;
-  /** Whether the document supplies an initial value for this key at all. */
-  readonly hasSeed: boolean;
-  /** The initial value. Present exactly when {@link hasSeed}; see above. */
-  readonly seed?: unknown;
+  /** The document's initial value for this key, or `undefined` when it gives none. */
+  readonly seed: StorageKeySeed | undefined;
   /**
    * The workflow whose store holds this key's box, when `keys.<key>.workflow`
    * names one — i.e. **present exactly when the box is another workflow's**.
    *
-   * There is no `hasWorkflow` companion, and the asymmetry with `seed` above is
-   * deliberate rather than an oversight: a seed is arbitrary data, so `undefined`
-   * is a value an author can mean, whereas a workflow name is a non-empty string
-   * (`StorageKeyEntry`, `workflow-types.ts`) and absence has exactly one reading.
-   * `entry.workflow !== undefined` is therefore the whole of "is this key
-   * foreign", and every rule that used to walk step bindings looking for
-   * `{ key, workflow }` asks it as a field read instead.
-   *
-   * A key naming *this* workflow never reaches here: `validateStorageKeyTable`
-   * rejects it, so that "declares `workflow:`" and "is foreign" stay the same
-   * question and no reader has to compare the name against the running
-   * workflow's. That is also why this module needs no `Workflow` — it is handed
-   * a `storage:` block and nothing else.
+   * A key naming *this* workflow never reaches here as foreign:
+   * `validateStorageKeyTable` rejects it, so "declares `workflow:`" and "is
+   * foreign" stay the same question.
    */
-  readonly workflow?: string;
+  readonly owner: StorageKeyOwner | undefined;
+  /** How often this key should be written, when `keys.<key>.maxAgeMs` says. */
+  readonly maxAgeMs: number | undefined;
   readonly declaredAt: StorageKeyDeclaration;
 }
 
@@ -193,10 +164,6 @@ export interface StorageKeyTable {
 
 function hasOwn(record: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Who owns a key's box, and where the document says so. */
@@ -264,7 +231,7 @@ export function resolveKeyOwnerMap(
  *
  * **This is the only place `keys:` is read.** Everything downstream is meant to
  * consume {@link StorageKeyTable}, so the fallback to `storage.defaultStrategy`,
- * the `hasSeed`-versus-`seed` distinction and the `declaredAt` paths are decided
+ * the seed-or-no-seed distinction and the `declaredAt` paths are decided
  * once, here, and answered for good.
  *
  * @param storage - a **schema-valid** `storage:` block. This reads
@@ -294,32 +261,21 @@ export function resolveKeyTable(storage: Storage): StorageKeyTable {
     // `seed:` is the opposite case, and is tested with `hasOwnProperty`.
     const entryStrategy = entry.strategy;
 
-    const hasSeed = hasOwn(entry, 'seed');
-    const owner = ownerMap.get(key);
-
-    const declaredAt: StorageKeyDeclaration = {
-      key: entryPath,
-      strategy:
-        entryStrategy === undefined
-          ? 'storage.defaultStrategy'
-          : `${entryPath}.strategy`,
-      seed: hasSeed ? `${entryPath}.seed` : undefined,
-      workflow: owner?.declaredAt,
-    };
-
     const resolved: ResolvedStorageKey = {
       key,
       strategy: entryStrategy ?? storage.defaultStrategy,
-      hasSeed,
-      // Spread rather than assigned, because `exactOptionalPropertyTypes` makes
-      // "no `seed` property" and "`seed` property holding undefined" two
-      // different objects — and that difference is the whole of `hasSeed`.
-      ...(hasSeed ? { seed: entry.seed } : {}),
-      // Spread for the `exactOptionalPropertyTypes` reason above, though here it
-      // is presence alone that carries the meaning: a key with this property is
-      // another workflow's, and one without it is this workflow's.
-      ...(owner === undefined ? {} : { workflow: owner.workflow }),
-      declaredAt,
+      seed: hasOwn(entry, 'seed')
+        ? { value: entry.seed, declaredAt: `${entryPath}.seed` }
+        : undefined,
+      owner: ownerMap.get(key),
+      maxAgeMs: entry.maxAgeMs,
+      declaredAt: {
+        key: entryPath,
+        strategy:
+          entryStrategy === undefined
+            ? 'storage.defaultStrategy'
+            : `${entryPath}.strategy`,
+      },
     };
 
     entryList.push(resolved);
@@ -379,7 +335,7 @@ export function resolveKeyTable(storage: Storage): StorageKeyTable {
  * `strategies[key] ?? defaultStrategy` fallback, still applied on the far side
  * of this call, is a no-op for every key named here and reaches only a
  * `boundKeyList` key that `keys:` did not declare. `seed` carries exactly the
- * keys with `hasSeed: true`, each holding `entry.seed`, in `entryList`'s order —
+ * seeded keys, each holding `entry.seed.value`, in `entryList`'s order —
  * which is `keys:`'s document order, so the budget's per-key report comes back
  * in the order the author wrote.
  *
@@ -418,11 +374,11 @@ export function boxStorageFor(
   for (const entry of entryList) {
     // Another workflow's box: its bytes are that workflow's budget, not this
     // one's. See the note above.
-    if (entry.workflow !== undefined) continue;
+    if (entry.owner !== undefined) continue;
 
     strategies[entry.key] = entry.strategy;
-    if (entry.hasSeed) {
-      seed[entry.key] = entry.seed;
+    if (entry.seed !== undefined) {
+      seed[entry.key] = entry.seed.value;
     }
   }
 

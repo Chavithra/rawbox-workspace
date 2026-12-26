@@ -1,6 +1,6 @@
 /**
- * `workspace logs [path] [-f] [--workflow w…] [--since t] [--run id…]
- * [--output json]` — NDJSON event streams merged by timestamp, one line per
+ * `workspace logs [path] [-f] [--workflow w…] [--since t] [--until t]
+ * [--run id…] [--verbose] [--output json]` — NDJSON event streams merged by timestamp, one line per
  * event, prefixed and coloured per workflow (OBSERVABILITY.md, "CLI surfaces",
  * the `docker compose logs` shape).
  *
@@ -17,8 +17,11 @@
  *    post-mortem path, and it is not optional**: reconstructing what
  *    happened across several already-finished workflows is the scenario
  *    this command exists for, and it must merge those runs exactly as it
- *    would merge live ones (`../../workspace/log-merge.js`'s own framing).
- * 3. Neither given (the default) — every run the registry reports
+ *    would merge live ones (`@rawbox/runner/observe`'s own framing).
+ *    `--until <t>`, with or without `--since`, ends the window at `t`: a run
+ *    that started later is left out and so is every later event. It cannot be
+ *    combined with `--run` or `-f`.
+ * 3. None of these given (the default) — every run the registry reports
  *    `running`/`bootstrapping` **with a verified live pid**, i.e. "what is
  *    happening right now".
  *
@@ -26,7 +29,7 @@
  * registry's own `workflow` field.
  *
  * `-f`/`--follow` keeps polling every selected run's log for appended lines
- * (see `../../workspace/log-merge.js`'s `readNewEvents`) and, for the
+ * (see `readNewEvents` in `@rawbox/runner/observe`) and, for the
  * default/`--since` selection modes, re-scans the registry each poll so a
  * new matching run joins the merge instead of being missed — `--run` is a
  * fixed, explicit list and never grows.
@@ -34,16 +37,14 @@
 
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
+import { ok, err, type Result } from 'neverthrow';
 
 import { getErrorMessage } from '../../utils/error.js';
-import { classifyDisplayStatus } from '../../runs/classify.js';
-import type { ProbeFn } from '../../runs/pid-probe.js';
-import { probeProcess } from '../../runs/pid-probe.js';
-import { listRegistryEntries } from '../../runs/registry-io.js';
-import { DISPLAY_STATUS, type RunRegistryEntry } from '../../runs/types.js';
-import { resolveStoreTarget } from '../../store/target.js';
-import { ensureEpipeGuard } from '../../render/terminal-sink.js';
 import {
+  listRegistryEntries,
+  classifyDisplayStatus,
+  DISPLAY_STATUS,
+  type RunRegistryEntry,
   initTailState,
   parseSince,
   readAllMerged,
@@ -52,12 +53,22 @@ import {
   type LogSource,
   type MergedEvent,
   type TailState,
-} from '../../workspace/log-merge.js';
+} from '@rawbox/runner/observe';
+import type { ProbeFn } from '@rawbox/runner';
+import { probeProcess } from '@rawbox/runner';
+import { resolveStoreTarget, type StoreTarget } from '../../store/target.js';
+import { openCommandOutput } from '../../render/terminal-sink.js';
+import { clockOf, summarizeEvent } from '../../workspace/event-summary.js';
+import type { ExitCode } from '../../utils/exit.js';
+import { sleep } from '../../utils/sleep.js';
 
-export interface WorkspaceLogsOptions {
+interface WorkspaceLogsOptions {
   follow?: boolean;
   workflowList?: string[];
   since?: string;
+  until?: string;
+  /** Text output also shows each step's input, output and error record. */
+  verbose?: boolean;
   runIdList?: string[];
   output?: 'text' | 'json';
   cwd?: string;
@@ -69,13 +80,9 @@ export interface WorkspaceLogsOptions {
   maxPolls?: number;
 }
 
-type SelectionMode = 'run' | 'since' | 'live';
+type SelectionMode = 'run' | 'window' | 'live';
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** A run's lifetime end, for `--since` overlap: `ended_at` if terminal, "now" if still live. */
+/** A run's lifetime end, for window overlap: `ended_at` if terminal, "now" if still live. */
 function runEndMs(entry: RunRegistryEntry, nowMs: number): number {
   return entry.ended_at !== undefined ? Date.parse(entry.ended_at) : nowMs;
 }
@@ -97,48 +104,121 @@ function applyWorkflowFilter(
   return entryList.filter((entry) => workflowSet.has(entry.workflow));
 }
 
+/** The `--since`/`--until` bounds; an absent one is unbounded. */
+interface TimeWindow {
+  sinceMs?: number;
+  untilMs?: number;
+}
+
 interface Selection {
   mode: SelectionMode;
   entryList: RunRegistryEntry[];
-  sinceMs?: number;
+  window: TimeWindow;
+}
+
+/** The flag given beside `--until` that it cannot be combined with, if any. */
+function untilConflictOf(
+  options: Pick<WorkspaceLogsOptions, 'runIdList' | 'follow'>,
+): '--run' | '--follow' | undefined {
+  if (options.runIdList !== undefined && options.runIdList.length > 0) {
+    return '--run';
+  }
+  return options.follow ? '--follow' : undefined;
+}
+
+/** One window flag as the bound it sets; no bound when the flag was not given. */
+function parseBound(
+  flag: '--since' | '--until',
+  raw: string | undefined,
+  bound: keyof TimeWindow,
+  nowMs: number,
+): Result<TimeWindow, string> {
+  if (raw === undefined) {
+    return ok({});
+  }
+  const instantMs = parseSince(raw, nowMs);
+  return instantMs === undefined
+    ? err(
+        `${flag} "${raw}" is not a recognised instant — use ISO-8601 (e.g. "2026-08-09T10:00:00Z") or a relative shorthand ("15m", "2h", "90s", "1d").`,
+      )
+    : ok({ [bound]: instantMs });
+}
+
+/** Parses and validates the window flags, including what `--until` cannot be combined with. */
+function resolveWindow(
+  options: Pick<WorkspaceLogsOptions, 'since' | 'until' | 'runIdList' | 'follow'>,
+): Result<TimeWindow, string> {
+  const { since, until } = options;
+  const conflict = until === undefined ? undefined : untilConflictOf(options);
+  if (conflict !== undefined) {
+    return err(`--until cannot be combined with ${conflict}.`);
+  }
+
+  const nowMs = Date.now();
+  return parseBound('--since', since, 'sinceMs', nowMs).andThen((start) =>
+    parseBound('--until', until, 'untilMs', nowMs).andThen((end) => {
+      const { sinceMs = -Infinity, untilMs = Infinity } = { ...start, ...end };
+      return untilMs < sinceMs
+        ? err(`--until "${until}" is earlier than --since "${since}".`)
+        : ok({ ...start, ...end });
+    }),
+  );
+}
+
+function overlapsWindow(entry: RunRegistryEntry, window: TimeWindow, nowMs: number): boolean {
+  const { sinceMs = -Infinity, untilMs = Infinity } = window;
+  return runEndMs(entry, nowMs) >= sinceMs && Date.parse(entry.started_at) <= untilMs;
 }
 
 function selectEntries(
   entryList: readonly RunRegistryEntry[],
-  options: Pick<WorkspaceLogsOptions, 'runIdList' | 'since' | 'workflowList'>,
+  options: Pick<WorkspaceLogsOptions, 'runIdList' | 'since' | 'until' | 'follow' | 'workflowList'>,
   probe: ProbeFn,
 ): { ok: true; selection: Selection } | { ok: false; error: string } {
+  const windowResult = resolveWindow(options);
+  if (windowResult.isErr()) {
+    return { ok: false, error: windowResult.error };
+  }
+  const window = windowResult.value;
+
   if (options.runIdList !== undefined && options.runIdList.length > 0) {
     const byId = new Map(entryList.map((entry) => [entry.run_id, entry]));
-    const missing = options.runIdList.filter((id) => !byId.has(id));
+    const selected: RunRegistryEntry[] = [];
+    const missing: string[] = [];
+    for (const id of options.runIdList) {
+      const entry = byId.get(id);
+      if (entry === undefined) {
+        missing.push(id);
+      } else {
+        selected.push(entry);
+      }
+    }
     if (missing.length > 0) {
       return {
         ok: false,
         error: `No run registry entry found for: ${missing.join(', ')}.`,
       };
     }
-    const selected = options.runIdList.map((id) => byId.get(id)!);
-    return { ok: true, selection: { mode: 'run', entryList: applyWorkflowFilter(selected, options.workflowList) } };
-  }
-
-  if (options.since !== undefined) {
-    const sinceMs = parseSince(options.since);
-    if (sinceMs === undefined) {
-      return {
-        ok: false,
-        error: `--since "${options.since}" is not a recognised instant — use ISO-8601 (e.g. "2026-08-09T10:00:00Z") or a relative shorthand ("15m", "2h", "90s", "1d").`,
-      };
-    }
-    const nowMs = Date.now();
-    const overlapping = entryList.filter((entry) => runEndMs(entry, nowMs) >= sinceMs);
     return {
       ok: true,
-      selection: { mode: 'since', entryList: applyWorkflowFilter(overlapping, options.workflowList), sinceMs },
+      selection: { mode: 'run', entryList: applyWorkflowFilter(selected, options.workflowList), window },
+    };
+  }
+
+  if (window.sinceMs !== undefined || window.untilMs !== undefined) {
+    const nowMs = Date.now();
+    const overlapping = entryList.filter((entry) => overlapsWindow(entry, window, nowMs));
+    return {
+      ok: true,
+      selection: { mode: 'window', entryList: applyWorkflowFilter(overlapping, options.workflowList), window },
     };
   }
 
   const live = entryList.filter((entry) => isLive(entry, probe));
-  return { ok: true, selection: { mode: 'live', entryList: applyWorkflowFilter(live, options.workflowList) } };
+  return {
+    ok: true,
+    selection: { mode: 'live', entryList: applyWorkflowFilter(live, options.workflowList), window },
+  };
 }
 
 function toSource(entry: RunRegistryEntry): LogSource {
@@ -156,132 +236,61 @@ function makeColourFor(): (workflow: string) => (text: string) => string {
   return (workflow: string) => {
     let colour = assigned.get(workflow);
     if (colour === undefined) {
-      colour = PALETTE[assigned.size % PALETTE.length]!;
+      colour = PALETTE[assigned.size % PALETTE.length] ?? pc.cyan;
       assigned.set(workflow, colour);
     }
     return colour;
   };
 }
 
-/** `HH:MM:SS.mmm` out of an ISO-8601 UTC instant — a plain substring, since `ts` is always that shape. */
-function clockOf(tsIso: string): string {
-  if (tsIso.length >= 23) {
-    return tsIso.slice(11, 23);
-  }
-  const parsed = new Date(tsIso);
-  return Number.isNaN(parsed.getTime()) ? '??:??:??.???' : parsed.toISOString().slice(11, 23);
-}
-
-function stepLabelOf(step: unknown): string {
-  if (typeof step !== 'object' || step === null) {
-    return '?';
-  }
-  const record = step as Record<string, unknown>;
-  if (typeof record['label'] === 'string') {
-    return record['label'];
-  }
-  return typeof record['index'] === 'number' ? `step-${record['index']}` : '?';
-}
-
-function errorMessageOf(errorField: unknown): string | undefined {
-  if (typeof errorField !== 'object' || errorField === null) {
-    return undefined;
-  }
-  const message = (errorField as Record<string, unknown>)['message'];
-  return typeof message === 'string' ? message : undefined;
-}
-
-/** One event reduced to the summary `workspace logs` prints after `[workflow]`. */
-export function summarizeEvent(event: Record<string, unknown>): string {
-  const kind = typeof event['event'] === 'string' ? event['event'] : 'unknown';
-
-  switch (kind) {
-    case 'run.start':
-      return 'run.start';
-
-    case 'run.end': {
-      const total = event['steps_total'];
-      const failed = event['steps_failed'];
-      const partList = [`outcome=${event['outcome'] ?? '?'}`];
-      if (typeof total === 'number') {
-        partList.push(`steps=${total - (typeof failed === 'number' ? failed : 0)}/${total}`);
-      }
-      if (typeof event['duration_ms'] === 'number') {
-        partList.push(`${event['duration_ms']}ms`);
-      }
-      const message = errorMessageOf(event['error']);
-      if (message !== undefined) {
-        partList.push(`error="${message}"`);
-      }
-      return `run.end ${partList.join(' ')}`;
-    }
-
-    case 'step.start':
-      return `step.start ${stepLabelOf(event['step'])}`;
-
-    case 'step.end': {
-      const partList = [stepLabelOf(event['step']), `outcome=${event['outcome'] ?? '?'}`];
-      if (typeof event['duration_ms'] === 'number') {
-        partList.push(`${event['duration_ms']}ms`);
-      }
-      const message = errorMessageOf(event['error']);
-      if (message !== undefined) {
-        partList.push(`error="${message}"`);
-      }
-      return `step.end ${partList.join(' ')}`;
-    }
-
-    case 'storage.seed':
-      return `storage.seed keys=${event['key_count'] ?? '?'} writes=${event['seed_count'] ?? '?'}`;
-
-    case 'bootstrap.error': {
-      const message = typeof event['message'] === 'string' ? event['message'].split('\n')[0] : '';
-      return `bootstrap.error stage=${event['stage'] ?? '?'} ${message}`;
-    }
-
-    case 'log':
-      return `log[${event['level'] ?? '?'}] ${event['message'] ?? ''}`;
-
-    default:
-      return kind;
-  }
-}
-
 function formatTextLine(
   line: MergedEvent,
   colourFor: (workflow: string) => (text: string) => string,
+  verbose: boolean,
 ): string {
   const colour = colourFor(line.workflow);
-  return `${clockOf(line.ts)} [${colour(line.workflow)}] ${summarizeEvent(line.event)}`;
+  return `${clockOf(line.ts)} [${colour(line.workflow)}] ${summarizeEvent(line.event, verbose)}`;
+}
+
+function emptySelectionReason({ mode, window }: Selection): string {
+  switch (mode) {
+    case 'run':
+      return 'none of the requested runs matched';
+    case 'window': {
+      const flagList = [
+        ...(window.sinceMs === undefined ? [] : ['--since']),
+        ...(window.untilMs === undefined ? [] : ['--until']),
+      ];
+      return `no run overlaps the requested ${flagList.join('/')} window`;
+    }
+    case 'live':
+      return 'no live runs (registry: running/bootstrapping with a verified pid) were found';
+  }
+}
+
+function makeEmit(
+  { output, verbose = false }: Pick<WorkspaceLogsOptions, 'output' | 'verbose'>,
+  write: (text: string) => void,
+  colourFor: (workflow: string) => (text: string) => string,
+): (line: MergedEvent) => void {
+  return (line) => {
+    write(output === 'json' ? `${JSON.stringify(line.event)}\n` : `${formatTextLine(line, colourFor, verbose)}\n`);
+  };
 }
 
 // ---------------------------------------------------------------------------
 // The command
 // ---------------------------------------------------------------------------
 
-export async function workspaceLogsCommand(
+async function loadLogsContext(
   pathArg: string | undefined,
-  options: WorkspaceLogsOptions = {},
-): Promise<void> {
-  // `workspace logs … | head` closing its read end early is the ordinary
-  // shape of piping a line-oriented, "stays pipeable" stream into something
-  // else — install the same one-time EPIPE-swallowing guard `workflow run`'s
-  // terminal sink uses, rather than letting Node's default reaction crash
-  // the process.
-  if (options.write === undefined) {
-    ensureEpipeGuard();
-  }
-
+  options: WorkspaceLogsOptions,
+  probe: ProbeFn,
+): Promise<Result<{ target: StoreTarget; selection: Selection }, string>> {
   const cwd = options.cwd ?? process.cwd();
-  const probe = options.probe ?? probeProcess;
-  const write = options.write ?? ((text: string) => process.stdout.write(text));
-  const colourFor = makeColourFor();
-
   const targetResult = await resolveStoreTarget(pathArg ?? '.', cwd);
   if (targetResult.isErr()) {
-    p.log.error(pc.red(targetResult.error));
-    process.exit(1);
-    return;
+    return err(targetResult.error);
   }
   const target = targetResult.value;
 
@@ -289,81 +298,114 @@ export async function workspaceLogsCommand(
   try {
     entryList = await listRegistryEntries(target.targetFolder);
   } catch (error) {
-    p.log.error(pc.red(`Failed to read the run registry: ${getErrorMessage(error)}`));
-    process.exit(1);
-    return;
+    return err(`Failed to read the run registry: ${getErrorMessage(error)}`);
   }
 
   const selectionResult = selectEntries(entryList, options, probe);
   if (!selectionResult.ok) {
-    p.log.error(pc.red(selectionResult.error));
-    process.exit(1);
-    return;
+    return err(selectionResult.error);
   }
-  const { selection } = selectionResult;
+  return ok({ target, selection: selectionResult.selection });
+}
+
+export async function workspaceLogsCommand(
+  pathArg: string | undefined,
+  options: WorkspaceLogsOptions = {},
+): Promise<ExitCode> {
+  const probe = options.probe ?? probeProcess;
+  const { write, isClosed } = openCommandOutput(options.write);
+
+  const contextResult = await loadLogsContext(pathArg, options, probe);
+  if (contextResult.isErr()) {
+    p.log.error(pc.red(contextResult.error));
+    return 1;
+  }
+  const { target, selection } = contextResult.value;
 
   if (selection.entryList.length === 0) {
-    const reason =
-      selection.mode === 'run'
-        ? 'none of the requested runs matched'
-        : selection.mode === 'since'
-          ? 'no run overlaps the requested --since window'
-          : 'no live runs (registry: running/bootstrapping with a verified pid) were found';
+    const reason = emptySelectionReason(selection);
     p.log.info(`No log lines to show for workspace "${target.workspaceName}" — ${reason}.`);
-    return;
+    return 0;
   }
 
-  const emit = (line: MergedEvent): void => {
-    if (options.output === 'json') {
-      write(`${JSON.stringify(line.event)}\n`);
-      return;
-    }
-    write(`${formatTextLine(line, colourFor)}\n`);
-  };
+  const emit = makeEmit(options, write, makeColourFor());
 
   // `--since` selects *runs* whose lifetime overlaps the window — once a run
   // is selected, its whole log is shown. Trimming individual events older
   // than the window would cut the very context a post-mortem read needs
   // (a still-live run's `run.start` from long before the window, say).
+  // `--until` does trim: nothing later than it is shown. An event with no
+  // readable timestamp (`tsMs` 0) is never later, so it stays.
+  const { untilMs = Infinity } = selection.window;
   const sourceList = selection.entryList.map(toSource);
   const { eventList, stateMap } = await readAllMerged(sourceList);
-  for (const line of eventList) {
+  for (const line of eventList.filter(({ tsMs }) => tsMs <= untilMs)) {
     emit(line);
   }
 
   if (!options.follow) {
-    return;
+    return 0;
   }
 
+  await followPolls({
+    targetFolder: target.targetFolder,
+    selection,
+    options,
+    probe,
+    stateMap,
+    emit,
+    isClosed,
+  });
+  return 0;
+}
+
+interface FollowContext {
+  targetFolder: string;
+  selection: Selection;
+  options: WorkspaceLogsOptions;
+  probe: ProbeFn;
+  stateMap: Map<string, TailState>;
+  emit: (line: MergedEvent) => void;
+  isClosed: () => boolean;
+}
+
+/** Registers every run the registry now selects that the merge is not yet tailing. */
+async function admitNewRuns(context: FollowContext): Promise<void> {
+  let freshEntryList: RunRegistryEntry[];
+  try {
+    freshEntryList = await listRegistryEntries(context.targetFolder);
+  } catch {
+    freshEntryList = [];
+  }
+  const freshSelection = selectEntries(freshEntryList, context.options, context.probe);
+  if (!freshSelection.ok) {
+    return;
+  }
+  for (const entry of freshSelection.selection.entryList) {
+    if (!context.stateMap.has(entry.run_id)) {
+      context.stateMap.set(entry.run_id, initTailState(toSource(entry)));
+    }
+  }
+}
+
+async function followPolls(context: FollowContext): Promise<void> {
+  const { options, stateMap, emit } = context;
   const pollIntervalMs = options.pollIntervalMs ?? 500;
   // `--run` is a fixed, explicit list: it never grows during `-f`. The other
   // two modes describe a *query* ("what's live", "what overlaps this
   // window"), so a run appearing mid-follow that now matches joins the merge
   // — see the module doc.
-  const dynamicMembership = selection.mode !== 'run';
+  const dynamicMembership = context.selection.mode !== 'run';
   let pollIndex = 0;
 
-  // No `maxPolls`: follows until the process is stopped (Ctrl+C), the
-  // conventional `-f` contract shared with `runs tail`/`store watch`. Tests
-  // bound this.
-  while (options.maxPolls === undefined || pollIndex < options.maxPolls) {
+  // No `maxPolls`: follows until the process is stopped (Ctrl+C) or stdout's
+  // pipe closes, the conventional `-f` contract shared with `runs tail`/`store
+  // watch`. Tests bound this.
+  while (!context.isClosed() && (options.maxPolls === undefined || pollIndex < options.maxPolls)) {
     await sleep(pollIntervalMs);
 
     if (dynamicMembership) {
-      let freshEntryList: RunRegistryEntry[];
-      try {
-        freshEntryList = await listRegistryEntries(target.targetFolder);
-      } catch {
-        freshEntryList = [];
-      }
-      const freshSelection = selectEntries(freshEntryList, options, probe);
-      if (freshSelection.ok) {
-        for (const entry of freshSelection.selection.entryList) {
-          if (!stateMap.has(entry.run_id)) {
-            stateMap.set(entry.run_id, initTailState(toSource(entry)));
-          }
-        }
-      }
+      await admitNewRuns(context);
     }
 
     const batch: MergedEvent[] = [];

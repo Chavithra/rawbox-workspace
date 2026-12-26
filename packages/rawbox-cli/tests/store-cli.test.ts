@@ -8,6 +8,7 @@ import type { BoxLocation, BoxStrategy } from '@rawbox/store';
 
 import { storeListCommand } from '../src/commands/store/list.js';
 import { storeGetCommand } from '../src/commands/store/get.js';
+import { storeWatchCommand } from '../src/commands/store/watch.js';
 
 // ---------------------------------------------------------------------------
 // `store list`/`store get`, over a fixture built with the real @rawbox/store
@@ -25,13 +26,13 @@ const KV: BoxStrategy = { name: 'lmdb-kv', valueSizeMax: 1900 };
 const FIFO: BoxStrategy = { name: 'lmdb-fifo', queueSizeMax: 4, valueSizeMax: 1900 };
 
 let logSpy: ReturnType<typeof vi.spyOn>;
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 beforeEach(async () => {
   await fs.rm(rootDir, { recursive: true, force: true });
   await fs.mkdir(rootDir, { recursive: true });
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-  exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  exitCode = undefined;
   vi.spyOn(p.log, 'error').mockImplementation((() => undefined) as never);
   vi.spyOn(p.log, 'info').mockImplementation((() => undefined) as never);
 });
@@ -51,8 +52,6 @@ const WORKFLOW_DOC = `
 kind: Workflow
 formatVersion: "1.0"
 name: example
-plugins:
-  "@rawbox/plugin-fixture": "^0.0.1"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -74,6 +73,7 @@ storage:
 steps:
   - label: sleep-step
     plugin: "@rawbox/plugin-fixture"
+    specifier: "^0.0.1"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -83,6 +83,7 @@ steps:
       message: sleep_error
   - label: done
     plugin: "@rawbox/plugin-fixture"
+    specifier: "^0.0.1"
     operation: control-flow/halt
     inputs:
       reason: halt_reason
@@ -156,9 +157,9 @@ describe('store list', () => {
   it('classifies declared, bound and undeclared keys, and both fifo/kv strategies (text)', async () => {
     const fixture = await makeFixture('list-classify');
 
-    await storeListCommand(fixture.workspaceDir, { cwd: rootDir });
+    exitCode = await storeListCommand(fixture.workspaceDir, { cwd: rootDir });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const text = loggedText();
     expect(text).toContain('declared_kv');
     expect(text).toContain('declared');
@@ -173,7 +174,7 @@ describe('store list', () => {
   it('renders declared-vs-actual with the declared valueSizeMax and queueSizeMax joined per key (json)', async () => {
     const fixture = await makeFixture('list-json');
 
-    await storeListCommand(fixture.workspaceDir, { cwd: rootDir, output: 'json' });
+    exitCode = await storeListCommand(fixture.workspaceDir, { cwd: rootDir, output: 'json' });
 
     const rows = JSON.parse(logSpy.mock.calls[0]![0] as string) as Array<{
       key: string;
@@ -211,7 +212,7 @@ describe('store list', () => {
   it('filters to one workflow with --workflow', async () => {
     const fixture = await makeFixture('list-filter');
 
-    await storeListCommand(fixture.workspaceDir, {
+    exitCode = await storeListCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       workflow: 'no-such-workflow',
@@ -230,15 +231,15 @@ describe('store list', () => {
       'utf-8',
     );
 
-    await storeListCommand(emptyWsDir, { cwd: rootDir, output: 'json' });
+    exitCode = await storeListCommand(emptyWsDir, { cwd: rootDir, output: 'json' });
 
-    expect(exitSpy).toHaveBeenCalledWith(0);
+    expect(exitCode).toBe(0);
     expect(JSON.parse(logSpy.mock.calls[0]![0] as string)).toEqual([]);
   });
 
   it('rejects a traversal attempt in the workspace argument', async () => {
-    await storeListCommand('a/b', { cwd: rootDir });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    exitCode = await storeListCommand('a/b', { cwd: rootDir });
+    expect(exitCode).toBe(1);
   });
 });
 
@@ -246,12 +247,12 @@ describe('store get', () => {
   it('prints a kv value', async () => {
     const fixture = await makeFixture('get-kv');
 
-    await storeGetCommand(fixture.workspaceDir, 'example', 'declared_kv', {
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'declared_kv', {
       cwd: rootDir,
       output: 'json',
     });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const [result] = JSON.parse(logSpy.mock.calls[0]![0] as string) as Array<{ value: unknown }>;
     expect(result!.value).toEqual({ level: 7 });
   });
@@ -259,7 +260,7 @@ describe('store get', () => {
   it('prints a fifo\'s elements oldest-first via peekAll, including across a ring wrap', async () => {
     const fixture = await makeFixture('get-fifo-wrap');
 
-    await storeGetCommand(fixture.workspaceDir, 'example', 'wrapped_queue', {
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'wrapped_queue', {
       cwd: rootDir,
       output: 'json',
     });
@@ -287,9 +288,9 @@ describe('store get', () => {
     const depthBefore = beforeStore.depthSync(location)._unsafeUnwrap();
     await beforeStore.dbiCache.env.close();
 
-    await storeGetCommand(fixture.workspaceDir, 'example', 'plain_queue', { cwd: rootDir });
-    await storeGetCommand(fixture.workspaceDir, 'example', 'plain_queue', { cwd: rootDir });
-    await storeGetCommand(fixture.workspaceDir, 'example', 'plain_queue', {
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'plain_queue', { cwd: rootDir });
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'plain_queue', { cwd: rootDir });
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'plain_queue', {
       cwd: rootDir,
       output: 'json',
     });
@@ -313,9 +314,9 @@ describe('store get', () => {
   it('exits non-zero with a clean message for a missing key', async () => {
     const fixture = await makeFixture('get-missing-key');
 
-    await storeGetCommand(fixture.workspaceDir, 'example', 'does-not-exist', { cwd: rootDir });
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'does-not-exist', { cwd: rootDir });
 
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(exitCode).toBe(1);
   });
 
   it('exits non-zero for a workspace with no data yet, unlike `list`', async () => {
@@ -327,13 +328,133 @@ describe('store get', () => {
       'utf-8',
     );
 
-    await storeGetCommand(emptyWsDir, 'example', 'whatever', { cwd: rootDir });
+    exitCode = await storeGetCommand(emptyWsDir, 'example', 'whatever', { cwd: rootDir });
 
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(exitCode).toBe(1);
   });
 
   it('rejects a traversal attempt in the workspace argument', async () => {
-    await storeGetCommand('../x', 'example', 'k', { cwd: rootDir });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    exitCode = await storeGetCommand('../x', 'example', 'k', { cwd: rootDir });
+    expect(exitCode).toBe(1);
+  });
+});
+
+describe('store get — text rendering and refusals', () => {
+  it('prints a kv value as key/workflow/strategy/value lines', async () => {
+    const fixture = await makeFixture('get-text-kv');
+
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'declared_kv', { cwd: rootDir });
+
+    expect(exitCode).toBe(0);
+    expect(loggedText()).toBe(
+      ['key        declared_kv', 'workflow   example', 'strategy   lmdb-kv', 'value      {\n  "level": 7\n}', ''].join('\n'),
+    );
+  });
+
+  it('prints a queue as depth plus indexed elements, oldest first', async () => {
+    const fixture = await makeFixture('get-text-fifo');
+
+    exitCode = await storeGetCommand(fixture.workspaceDir, 'example', 'plain_queue', { cwd: rootDir });
+
+    expect(exitCode).toBe(0);
+    const text = loggedText();
+    expect(text).toContain('strategy   lmdb-fifo\ndepth      2\n');
+    expect(text).toContain('elements (oldest first, index 0 is the next dequeue):\n  [0] "p1"\n  [1] "p2"');
+  });
+
+  it('truncates a long value in text mode unless --full is passed', async () => {
+    const fixture = await makeFixture('get-text-long');
+    const store = BoxStoreLmdb.create(
+      'get-text-long',
+      pathToFileURL(`${path.join(fixture.workspaceDir, '.rawbox', 'data')}/`),
+    )._unsafeUnwrap();
+    const big: BoxStrategy = { name: 'lmdb-kv', valueSizeMax: 8000 };
+    store.putSync({
+      content: 'z'.repeat(3000),
+      location: { workspace: 'get-text-long', workflow: 'example', key: 'big_kv', strategy: big },
+    });
+    await store.dbiCache.env.close();
+
+    await storeGetCommand(fixture.workspaceDir, 'example', 'big_kv', { cwd: rootDir });
+    const truncated = loggedText();
+    expect(truncated).toContain('… truncated at 2000 characters (pass --full to see the whole value)');
+    expect(truncated).not.toContain('z'.repeat(2500));
+
+    logSpy.mockClear();
+    await storeGetCommand(fixture.workspaceDir, 'example', 'big_kv', { cwd: rootDir, full: true });
+    expect(loggedText()).toContain('z'.repeat(3000));
+    expect(loggedText()).not.toContain('truncated');
+  });
+
+  it('names the key, workflow and workspace in its refusals', async () => {
+    const fixture = await makeFixture('get-messages');
+
+    await storeGetCommand(fixture.workspaceDir, 'example', 'nope', { cwd: rootDir });
+    expect(p.log.error).toHaveBeenLastCalledWith(
+      expect.stringContaining('Key "nope" does not exist in workflow "example" of workspace "get-messages".'),
+    );
+
+    await storeGetCommand(fixture.workspaceDir, 'no-such-workflow', 'k', { cwd: rootDir });
+    expect(p.log.error).toHaveBeenLastCalledWith(
+      expect.stringContaining('Workflow "no-such-workflow" has no storage state in workspace "get-messages"'),
+    );
+  });
+});
+
+describe('store list — text table cells', () => {
+  it('shows declared max with queue size, and depth over capacity, per row', async () => {
+    const fixture = await makeFixture('list-cells');
+
+    exitCode = await storeListCommand(fixture.workspaceDir, { cwd: rootDir });
+
+    const lineList = loggedText().split('\n');
+    const wrapped = lineList.find((line) => line.startsWith('wrapped_queue'));
+    expect(wrapped).toMatch(/1900 \/ q4\s+declared\s+3\/3$/);
+    const plainQueue = lineList.find((line) => line.startsWith('plain_queue'));
+    expect(plainQueue).toMatch(/\s-\s+undeclared\s+2$/);
+    const declaredKv = lineList.find((line) => line.startsWith('declared_kv'));
+    expect(declaredKv).toMatch(/\s500\s+declared\s+-$/);
+    const orphan = lineList.find((line) => line.startsWith('orphan_kv'));
+    expect(orphan).toMatch(/\bundeclared\s+-$/);
+  });
+
+  it('says no keys were found for a workflow filter that matches nothing', async () => {
+    const fixture = await makeFixture('list-no-match');
+
+    exitCode = await storeListCommand(fixture.workspaceDir, { cwd: rootDir, workflow: 'other' });
+
+    expect(exitCode).toBe(0);
+    expect(p.log.info).toHaveBeenLastCalledWith('No storage keys found for workflow "other" in workspace "list-no-match".');
+  });
+});
+
+describe('store watch — error diagnostics with --output json', () => {
+  it.each([
+    ['invalid --interval', 'any', [], { interval: 0 }, '--interval'],
+    ['unresolved workspace', 'empty-dir', [], {}, 'No workspace document'],
+    ['bad selector', 'exists', ['badselector'], {}, 'must be "<workflow>:<key>"'],
+  ])('writes %s errors to writeErr only and exits 1', async (_label, workspaceArg, keyArgList, extraOptions, expected) => {
+    if (workspaceArg === 'exists') {
+      const fixture = await makeFixture('watch-err-selector');
+      workspaceArg = fixture.workspaceDir;
+    } else if (workspaceArg === 'empty-dir') {
+      workspaceArg = path.join(rootDir, 'not-a-workspace');
+      await fs.mkdir(workspaceArg, { recursive: true });
+    }
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+
+    exitCode = await storeWatchCommand(workspaceArg, keyArgList, {
+      cwd: rootDir,
+      output: 'json',
+      maxPolls: 1,
+      ...extraOptions,
+      write: (text) => stdout.push(text),
+      writeErr: (text) => stderr.push(text),
+    });
+
+    expect(exitCode).toBe(1);
+    expect(stdout.join('')).toBe('');
+    expect(stderr.join('')).toContain(expected);
   });
 });

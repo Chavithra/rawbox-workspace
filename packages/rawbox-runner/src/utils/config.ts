@@ -10,11 +10,7 @@ import { getErrorMessage } from './error.js';
  * YAML; anything else tries JSON first and YAML second) and names the file in
  * the message. Without one, JSON is tried first and YAML second.
  *
- * An `Err`, never a throw, on malformed content. Every caller — five in this
- * package, ten in `@rawbox/cli` — used to wrap this in its own `try/catch`
- * just to turn the parser's exception back into a sentence, and the `.yaml`
- * path did not even reach this module's own wrapper, so a tab-indented
- * document surfaced as a raw `YAMLParseError`. The value is `unknown`: this
+ * An `Err`, never a throw, on malformed content. The value is `unknown`: this
  * parses, it does not validate, and the caller's schema check is what narrows.
  */
 export function parseConfig(

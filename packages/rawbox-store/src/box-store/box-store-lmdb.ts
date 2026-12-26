@@ -14,9 +14,11 @@ import { type BoxStore, type BoxTransactionBatch } from './box-store.js';
 import { fileURLToPath } from 'node:url';
 import {
   measureKeySize,
-  measureValueSize,
   readMaxKeySize,
 } from '../box-size.js';
+import { errorMessage } from '../error-message.js';
+import { descriptorFor } from '../strategy/descriptor.js';
+import { checkValueSize } from './store-guards.js';
 // `budgetForKey` lives with the strategy registry, not with the page model it
 // dispatches to — see the module comment in `strategy/budget.ts`. This file is
 // free to import either side; the one-way rule it must not break is
@@ -28,10 +30,13 @@ import {
   fifoHeadKey,
   fifoTailKey,
   inspectStatic,
+  missingTailEntryMessage,
   peekAllStatic,
   peekStatic,
+  readFifoCursors,
   type BoxInspection,
   type BoxQueueDepth,
+  type FifoCursorPair,
 } from './box-peek.js';
 
 // ---------------------------------------------------------------------------
@@ -83,46 +88,6 @@ import {
  * `valueSizeMax` bounds a single encoded value (see {@link checkValueSize}).
  * That bounds one value, not the store, and is unrelated to the budget.
  */
-
-/**
- * Shared write-side guard: measures `content` against the live
- * encoder for `db` (falling back to a standalone `Packr` when `db` is
- * omitted or lacks one — see `measureValueSize`) and compares it against
- * `strategy.valueSizeMax`. Names the *key*, not just the strategy, because a
- * workflow declares many keys and the strategy object alone would not say
- * which value was rejected.
- *
- * Not applied on the read path: a value written under a larger
- * `valueSizeMax` must stay readable after the declaration shrinks.
- *
- * This is a bound on **one value**, not on the store. It is the only size
- * constraint the write path enforces; the workspace-level budget is a figure
- * to provision with (see the module comment above).
- */
-function checkValueSize(
-  content: unknown,
-  strategy: BoxStrategy,
-  key: string,
-  db?: Database<unknown, string>,
-): Result<void, string> {
-  const valueSizeMax = strategy.valueSizeMax;
-
-  const sizeResult = measureValueSize(content, db);
-
-  if (sizeResult.isErr()) {
-    return err(sizeResult.error);
-  }
-
-  const size = sizeResult.value;
-
-  if (size > valueSizeMax) {
-    return err(
-      `Value for key '${key}' exceeds valueSizeMax: ${size} bytes encoded, limit ${valueSizeMax}`,
-    );
-  }
-
-  return ok();
-}
 
 /**
  * Write-side key-length guard. Past LMDB's maximum key size a `put` throws —
@@ -292,8 +257,7 @@ export class LmdbDbiCache<TValue = unknown, TKey extends Key = string> {
           result = err(`DBI '${dbiIdentifier}' does not exist`);
         }
       } catch (e: unknown) {
-        const error = e instanceof Error ? e.message : String(e);
-        result = err(`Failed to open/create DBI '${dbiIdentifier}': ${error}`);
+        result = err(`Failed to open/create DBI '${dbiIdentifier}': ${errorMessage(e)}`);
       }
     }
 
@@ -356,9 +320,8 @@ export class LmdbEnvCache<TValue, TKey extends Key> {
         envMap.set(envIdentifier, env);
         result = ok(env);
       } catch (e: unknown) {
-        const error = e instanceof Error ? e.message : String(e);
         result = err(
-          `Failed to open environment '${envIdentifier}' at ${envFolderPath}: ${error}`,
+          `Failed to open environment '${envIdentifier}' at ${envFolderPath}: ${errorMessage(e)}`,
         );
       }
     }
@@ -367,63 +330,100 @@ export class LmdbEnvCache<TValue, TKey extends Key> {
   }
 }
 
-class BoxStoreLmdbKv implements Pick<BoxStore, 'get' | 'put'> {
+abstract class SyncBackedBoxStore implements Pick<BoxStore, 'get' | 'put'> {
+  public constructor(public readonly dbiCache: LmdbDbiCache<unknown, string>) {}
+
+  public abstract getSync(boxLocation: BoxLocation): Result<unknown, string>;
+  public abstract putSync(box: Box<unknown>): Result<void, string>;
+
+  public async get(boxLocation: BoxLocation): Promise<Result<unknown, string>> {
+    return this.getSync(boxLocation);
+  }
+
+  public async put(box: Box<unknown>): Promise<Result<void, string>> {
+    return this.putSync(box);
+  }
+}
+
+/**
+ * Validates that `boxLocation` targets `lmdb-fifo` and resolves its workflow
+ * DBI before a transaction opens — an `Err` (`openDB` threw, e.g.
+ * `MDB_DBS_FULL` past lmdb-js's default 12 databases) is returned as itself
+ * rather than caught and mislabelled a transaction failure.
+ */
+function resolveFifoDbi(
+  dbiCache: LmdbDbiCache<unknown, string>,
+  boxLocation: BoxLocation,
+): Result<
+  {
+    readonly dbi: Database<unknown, string>;
+    readonly strategy: Extract<BoxStrategy, { name: 'lmdb-fifo' }>;
+  },
+  string
+> {
+  const strategy = boxLocation.strategy;
+
+  if (strategy.name !== 'lmdb-fifo') {
+    return err(`Invalid strategyName '${strategy.name}'`);
+  }
+
+  return dbiCache
+    .getOrCreateDbi(boxLocation.workflow)
+    .map((dbi) => ({ dbi, strategy }));
+}
+
+class BoxStoreLmdbKv extends SyncBackedBoxStore {
   public static getStatic(
     dbi: Database<unknown, string>,
     boxLocation: BoxLocation,
   ): Result<unknown, string> {
-    let result: Result<unknown, string>;
-
     const key = boxLocation.key;
     const strategyName = boxLocation.strategy.name;
 
-    if (strategyName == 'lmdb-kv') {
-      const value = dbi.get(key);
-
-      result = value !== undefined ? ok(value) : err('Value not found');
-    } else {
-      result = err(`Invalid strategyName '${strategyName}'`);
+    if (strategyName !== 'lmdb-kv') {
+      return err(`Invalid strategyName '${strategyName}'`);
     }
 
-    return result;
+    try {
+      const value = dbi.get(key);
+
+      return value !== undefined
+        ? ok(value)
+        : err(descriptorFor(boxLocation.strategy).emptyReadMessage);
+    } catch (e: unknown) {
+      return err(`Read failed for key '${key}': ${errorMessage(e)}`);
+    }
   }
 
   public static putStatic(
     dbi: Database<unknown, string>,
     box: Box<unknown>,
   ): Result<void, string> {
-    let result: Result<void, string>;
-
     const content = box.content;
     const key = box.location.key;
     const strategyName = box.location.strategy.name;
 
-    if (strategyName == 'lmdb-kv') {
-      // Key length first: `dbi.putSync` with an over-long key throws, and an
-      // exception out of `putSync` would cross this package's API boundary.
-      const keySizeCheckResult = checkKeySize(dbi, box.location.strategy, key);
-      const sizeCheckResult = keySizeCheckResult.isErr()
-        ? keySizeCheckResult
-        : checkValueSize(content, box.location.strategy, key, dbi);
-
-      if (sizeCheckResult.isErr()) {
-        result = err(sizeCheckResult.error);
-      } else {
-        dbi.putSync(key, content);
-
-        result = ok();
-      }
-    } else {
-      result = err(`Invalid strategyName '${strategyName}'`);
+    if (strategyName !== 'lmdb-kv') {
+      return err(`Invalid strategyName '${strategyName}'`);
     }
 
-    return result;
-  }
+    // Key length first: `dbi.putSync` with an over-long key throws, and an
+    // exception out of `putSync` would cross this package's API boundary.
+    const sizeCheckResult = checkKeySize(dbi, box.location.strategy, key).andThen(
+      () => checkValueSize(content, box.location.strategy.valueSizeMax, key, dbi),
+    );
 
-  public constructor(public readonly dbiCache: LmdbDbiCache<unknown, string>) {}
+    if (sizeCheckResult.isErr()) {
+      return err(sizeCheckResult.error);
+    }
 
-  public async get(boxLocation: BoxLocation): Promise<Result<unknown, string>> {
-    return this.getSync(boxLocation);
+    try {
+      dbi.putSync(key, content);
+
+      return ok();
+    } catch (e: unknown) {
+      return err(`Write failed for key '${key}': ${errorMessage(e)}`);
+    }
   }
 
   // `getOrCreateDbi` is a `Result` because `openDB` can throw — most plainly
@@ -437,18 +437,22 @@ class BoxStoreLmdbKv implements Pick<BoxStore, 'get' | 'put'> {
       .andThen((dbi) => BoxStoreLmdbKv.getStatic(dbi, boxLocation));
   }
 
-  public async put(box: Box<unknown>): Promise<Result<void, string>> {
-    return this.putSync(box);
-  }
-
   public putSync(box: Box<unknown>): Result<void, string> {
     return this.dbiCache
       .getOrCreateDbi(box.location.workflow)
-      .andThen((dbi) => BoxStoreLmdbKv.putStatic(dbi, box));
+      .andThen((dbi) => {
+        try {
+          return this.dbiCache.env.transactionSync(() =>
+            BoxStoreLmdbKv.putStatic(dbi, box),
+          );
+        } catch (e: unknown) {
+          return err(`Transaction failed for put: ${errorMessage(e)}`);
+        }
+      });
   }
 }
 
-class BoxStoreLmdbFifo implements Pick<BoxStore, 'get' | 'put'> {
+class BoxStoreLmdbFifo extends SyncBackedBoxStore {
   /**
    * Queue head, tail, and data items are stored using namespaced string keys,
    * built by `fifoHeadKey` / `fifoTailKey` / `fifoDataKey` in `box-peek.ts`.
@@ -461,58 +465,62 @@ class BoxStoreLmdbFifo implements Pick<BoxStore, 'get' | 'put'> {
    * dangerous rather than merely wrong. One definition, two callers.
    */
 
+  /**
+   * Runs `body` with the queue's validated cursors inside one write
+   * transaction. An `Err` aborts the transaction and is returned unchanged.
+   */
+  private static withCursors<TValue>(
+    dbiCache: LmdbDbiCache<unknown, string>,
+    dbi: Database<unknown, string>,
+    queue: { readonly key: string; readonly queueSizeMax: number },
+    operation: 'get' | 'put',
+    body: (cursors: FifoCursorPair) => Result<TValue, string>,
+  ): Result<TValue, string> {
+    try {
+      let result: Result<TValue, string> | undefined;
+
+      dbiCache.env.transactionSync(() => {
+        result = readFifoCursors(dbi, queue.key, queue.queueSizeMax).andThen(body);
+        return result.isErr() ? ABORT : undefined;
+      });
+
+      return result ?? err('Transaction aborted');
+    } catch (e: unknown) {
+      return err(`Transaction failed for ${operation}: ${errorMessage(e)}`);
+    }
+  }
+
   public static getStatic(
     dbiCache: LmdbDbiCache<unknown, string>,
     boxLocation: BoxLocation,
   ): Result<unknown, string> {
     const key = boxLocation.key;
-    const strategyName = boxLocation.strategy.name;
-    const workflow = boxLocation.workflow;
 
-    let result: Result<unknown, string> = err('Unknown error');
+    return resolveFifoDbi(dbiCache, boxLocation).andThen(({ dbi, strategy }) => {
+      const queueSizeMax = strategy.queueSizeMax;
 
-    if (strategyName == 'lmdb-fifo') {
-      // Resolved before the transaction opens, as `putStatic` does: a cache
-      // lookup that opens no transaction, and an `Err` (`openDB` threw —
-      // `MDB_DBS_FULL` past lmdb-js's default 12 databases) is returned as
-      // itself rather than caught below and mislabelled a transaction failure.
-      const dbiResult = dbiCache.getOrCreateDbi(workflow);
-
-      if (dbiResult.isErr()) {
-        return err(dbiResult.error);
-      }
-
-      const dbi = dbiResult.value;
-      const headDbiKey = fifoHeadKey(key);
-      const tailDbiKey = fifoTailKey(key);
-      const queueSizeMax = boxLocation.strategy.queueSizeMax;
-
-      try {
-        dbiCache.env.transactionSync(() => {
-          const head = (dbi.get(headDbiKey) as number) || 0;
-          const tail = (dbi.get(tailDbiKey) as number) || 0;
-
-          if (head !== tail) {
-            const tailDataDbiKey = fifoDataKey(key, tail);
-            const content = dbi.get(tailDataDbiKey);
-            const nextTail = (tail + 1) % queueSizeMax;
-
-            dbi.put(tailDbiKey, nextTail);
-            dbi.remove(tailDataDbiKey);
-            result = ok(content);
-          } else {
-            result = err(`Queue empty`);
+      return BoxStoreLmdbFifo.withCursors<unknown>(
+        dbiCache,
+        dbi,
+        { key, queueSizeMax },
+        'get',
+        ({ head, tail }) => {
+          if (head === tail) {
+            return err(descriptorFor(strategy).emptyReadMessage);
           }
-        });
-      } catch (e: unknown) {
-        const error = e instanceof Error ? e.message : String(e);
-        result = err(`Transaction failed for get: ${error}`);
-      }
-    } else {
-      result = err(`Invalid strategyName '${strategyName}'`);
-    }
 
-    return result;
+          const tailDataDbiKey = fifoDataKey(key, tail);
+          const content = dbi.get(tailDataDbiKey);
+          if (content === undefined) {
+            return err(missingTailEntryMessage(key, tail));
+          }
+
+          dbi.putSync(fifoTailKey(key), (tail + 1) % queueSizeMax);
+          dbi.removeSync(tailDataDbiKey);
+          return ok(content);
+        },
+      );
+    });
   }
 
   public static putStatic(
@@ -521,89 +529,43 @@ class BoxStoreLmdbFifo implements Pick<BoxStore, 'get' | 'put'> {
   ): Result<void, string> {
     const content = box.content;
     const key = box.location.key;
-    const strategyName = box.location.strategy.name;
-    const workflow = box.location.workflow;
 
-    let result: Result<void, string> = err('Unknown error');
-
-    if (strategyName == 'lmdb-fifo') {
-      // Guarded before the transaction opens: an oversized value
-      // or an over-long derived key is a caller error, not a storage
-      // failure, and must not take a write lock only to abort.
-      // `getOrCreateDbi` is a cache lookup, safe to call outside a
-      // transaction. Its `Err` is returned, never unwrapped: `openDB` throws
-      // past lmdb-js's default `maxDbs` of 12, and that must reach the caller
-      // as a `Result` like every other failure on this path.
-      const dbiResult = dbiCache.getOrCreateDbi(workflow);
-
-      if (dbiResult.isErr()) {
-        return err(dbiResult.error);
-      }
-
-      const dbi = dbiResult.value;
-
-      const keySizeCheckResult = checkKeySize(dbi, box.location.strategy, key);
-
-      if (keySizeCheckResult.isErr()) {
-        return err(keySizeCheckResult.error);
-      }
-
-      const valueSizeCheckResult = checkValueSize(
-        content,
-        box.location.strategy,
-        key,
-        dbi,
+    // Guarded before the transaction opens: an oversized value or an over-long
+    // derived key is a caller error, not a storage failure, and must not take a
+    // write lock only to abort.
+    return resolveFifoDbi(dbiCache, box.location).andThen(({ dbi, strategy }) => {
+      const queueSizeMax = strategy.queueSizeMax;
+      const guardResult = checkKeySize(dbi, strategy, key).andThen(() =>
+        checkValueSize(content, strategy.valueSizeMax, key, dbi),
       );
 
-      if (valueSizeCheckResult.isErr()) {
-        return err(valueSizeCheckResult.error);
+      if (guardResult.isErr()) {
+        return err(guardResult.error);
       }
 
-      const headDbiKey = fifoHeadKey(key);
-      const tailDbiKey = fifoTailKey(key);
-      const queueSizeMax = box.location.strategy.queueSizeMax;
-
-      try {
-        dbiCache.env.transactionSync(() => {
-          const head = (dbi.get(headDbiKey) as number) || 0;
-          const tail = (dbi.get(tailDbiKey) as number) || 0;
-
+      return BoxStoreLmdbFifo.withCursors<void>(
+        dbiCache,
+        dbi,
+        { key, queueSizeMax },
+        'put',
+        ({ head, tail }) => {
           const nextHead = (head + 1) % queueSizeMax;
 
-          if (nextHead !== tail) {
-            const headDataDbiKey = fifoDataKey(key, head);
-
-            dbi.putSync(headDataDbiKey, content);
-            dbi.putSync(headDbiKey, nextHead);
-
-            result = ok();
-          } else {
-            result = err(`Queue is full '${strategyName}'`);
+          if (nextHead === tail) {
+            return err(`Queue is full '${strategy.name}'`);
           }
-        });
-      } catch (e: unknown) {
-        const error = e instanceof Error ? e.message : String(e);
-        result = err(`Transaction failed for put: ${error}`);
-      }
-    } else {
-      result = err(`Invalid strategyName '${strategyName}'`);
-    }
 
-    return result;
-  }
+          dbi.putSync(fifoDataKey(key, head), content);
+          dbi.putSync(fifoHeadKey(key), nextHead);
 
-  public constructor(public readonly dbiCache: LmdbDbiCache<unknown, string>) {}
-
-  public async get(boxLocation: BoxLocation): Promise<Result<unknown, string>> {
-    return this.getSync(boxLocation);
+          return ok();
+        },
+      );
+    });
   }
 
   public getSync(boxLocation: BoxLocation): Result<unknown, string> {
     return BoxStoreLmdbFifo.getStatic(this.dbiCache, boxLocation);
-  }
-
-  public async put(box: Box<unknown>): Promise<Result<void, string>> {
-    return this.putSync(box);
   }
 
   public putSync(box: Box<unknown>): Result<void, string> {
@@ -671,15 +633,33 @@ export class BoxStoreLmdb implements BoxStore {
 
     return envCache
       .getOrCreateEnv(workspace)
-      .map((env) => new BoxStoreLmdb(new LmdbDbiCache<unknown, string>(env)));
+      .map(
+        (env) => new BoxStoreLmdb(new LmdbDbiCache<unknown, string>(env), workspace),
+      );
   }
 
-  public constructor(public readonly dbiCache: LmdbDbiCache<unknown, string>) {
+  public constructor(
+    public readonly dbiCache: LmdbDbiCache<unknown, string>,
+    public readonly workspace: string,
+  ) {
     this.boxStoreLmdbFifo = new BoxStoreLmdbFifo(dbiCache);
     this.boxStoreLmdbKv = new BoxStoreLmdbKv(dbiCache);
   }
 
+  private checkWorkspace(boxLocation: BoxLocation): Result<void, string> {
+    return boxLocation.workspace === this.workspace
+      ? ok()
+      : err(
+          `Workspace mismatch: store is for '${this.workspace}', box location specifies '${boxLocation.workspace}'`,
+        );
+  }
+
   public putSync(box: Box<unknown>): Result<void, string> {
+    const wsResult = this.checkWorkspace(box.location);
+    if (wsResult.isErr()) {
+      return err(wsResult.error);
+    }
+
     const strategyName = box.location.strategy.name;
 
     switch (strategyName) {
@@ -697,6 +677,11 @@ export class BoxStoreLmdb implements BoxStore {
   }
 
   public getSync(boxLocation: BoxLocation): Result<unknown, string> {
+    const wsResult = this.checkWorkspace(boxLocation);
+    if (wsResult.isErr()) {
+      return err(wsResult.error);
+    }
+
     const strategyName = boxLocation.strategy.name;
 
     switch (strategyName) {
@@ -782,9 +767,7 @@ export class BoxStoreLmdb implements BoxStore {
     try {
       return operation(dbiResult.value);
     } catch (e: unknown) {
-      const error = e instanceof Error ? e.message : String(e);
-
-      return err(`Observation failed for workflow '${workflow}': ${error}`);
+      return err(`Observation failed for workflow '${workflow}': ${errorMessage(e)}`);
     }
   }
 
@@ -831,20 +814,15 @@ export class BoxStoreLmdb implements BoxStore {
    *    environment reclaiming the pages it references — so an `await` inside
    *    the callback makes a busy store grow without bound, in another process.
    *    That failure mode, and the lmdb-js source behind it, is documented at
-   *    length on {@link BoxObserverLmdb} (`box-observer-lmdb.ts:29-105`).
+   *    length on {@link BoxObserverLmdb} (`box-observer-lmdb.ts`).
    *
    * This is also why `getSync`/`putSync` must continue to exist alongside the
    * Promise-returning `get`/`put`: they are the forms the callback calls.
    *
-   * **A note for future backends.** A callback that must be synchronous on LMDB
-   * and asynchronous on a network or async backend cannot be one interface —
-   * which is why `transaction` is *not* on the {@link BoxStore} interface. All
-   * three runner call sites do the same shape of work (write a set of boxes,
-   * optionally read a set of locations, atomically), so the portable primitive
-   * is likely that work expressed as **data** — `{writes, reads}` — which each
-   * backend executes its own way (`transactionSync` here, or a backend-specific
-   * atomic batch on a future store). That change belongs with a future
-   * multi-backend store layer, not here.
+   * The callback must be synchronous here and could not be on a network backend,
+   * which is why `transaction` is *not* on the {@link BoxStore} interface. The
+   * portable primitive is {@link transact}, which takes the same work as data
+   * (`{ puts, gets }`) and which each backend executes its own way.
    *
    * ## Abort semantics
    *
@@ -852,41 +830,25 @@ export class BoxStoreLmdb implements BoxStore {
    * **unchanged**. The specific error matters: it is what every storage
    * diagnostic in the runner reports — which key, which strategy, which size
    * limit. `'Transaction aborted'` is a fallback for the unreachable case where
-   * lmdb-js returned `ABORT` but the callback's `Result` was somehow never
-   * recorded, and must not become the general answer.
+   * lmdb-js returned without the callback's `Result` having been recorded, and
+   * must not become the general answer.
    */
   public async transaction<T>(
     callback: (boxStore: BoxStoreLmdb) => Result<T, string>,
   ): Promise<Result<T, string>> {
-    let methodResult: Result<T, string>;
-
     try {
       let callbackResult: Result<T, string> | undefined;
 
-      const txResult = this.dbiCache.env.transactionSync(() => {
+      this.dbiCache.env.transactionSync(() => {
         callbackResult = callback(this);
 
-        if (callbackResult.isErr()) {
-          return ABORT;
-        }
-
-        return callbackResult;
+        return callbackResult.isErr() ? ABORT : undefined;
       });
 
-      if (txResult === ABORT) {
-        methodResult =
-          callbackResult && callbackResult.isErr()
-            ? callbackResult
-            : err('Transaction aborted');
-      } else {
-        methodResult = txResult as Result<T, string>;
-      }
+      return callbackResult ?? err('Transaction aborted');
     } catch (e: unknown) {
-      const errorMsg = e instanceof Error ? e.message : String(e);
-      methodResult = err(`Transaction failed: ${errorMsg}`);
+      return err(`Transaction failed: ${errorMessage(e)}`);
     }
-
-    return methodResult;
   }
 
   /**
@@ -903,11 +865,15 @@ export class BoxStoreLmdb implements BoxStore {
     // aborted transaction does not roll back `mdb_dbi_open` while leaving a
     // stale DBI handle cached in `this.dbiCache`.
     const workflows = new Set<string>();
-    for (const box of puts) {
-      workflows.add(box.location.workflow);
-    }
-    for (const boxLocation of Object.values(gets)) {
-      workflows.add(boxLocation.workflow);
+    for (const location of [
+      ...puts.map((box) => box.location),
+      ...Object.values(gets),
+    ]) {
+      const wsResult = this.checkWorkspace(location);
+      if (wsResult.isErr()) {
+        return err(wsResult.error);
+      }
+      workflows.add(location.workflow);
     }
     for (const workflow of workflows) {
       const dbiResult = this.dbiCache.getOrCreateDbi(workflow);
@@ -931,6 +897,16 @@ export class BoxStoreLmdb implements BoxStore {
           return err(getResult.error);
         }
         outputRecord[inputKey] = getResult.value;
+      }
+
+      if (batch.afterGets) {
+        const postPuts = batch.afterGets(outputRecord);
+        for (const box of postPuts) {
+          const putResult = txStore.putSync(box);
+          if (putResult.isErr()) {
+            return err(putResult.error);
+          }
+        }
       }
 
       return ok(outputRecord);

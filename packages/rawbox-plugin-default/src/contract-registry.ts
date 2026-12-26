@@ -1,6 +1,6 @@
 import { Type } from '@rawbox/plugin/typebox';
 import type { TOptional, TUnknown } from '@rawbox/plugin/typebox';
-import { setupPluginRegistry } from '@rawbox/plugin';
+import { setupPluginRegistry, TIMEOUT_MS_MAX } from '@rawbox/plugin';
 import { SNAPSHOT_VALUE_FIELD_LIST } from './observability/snapshot-fields.js';
 
 /**
@@ -10,10 +10,9 @@ import { SNAPSHOT_VALUE_FIELD_LIST } from './observability/snapshot-fields.js';
  * iterates at run time — see that file for why these are fixed fields rather
  * than one `Type.Record`.
  */
-const snapshotValueProperties: Record<
-  (typeof SNAPSHOT_VALUE_FIELD_LIST)[number],
-  TOptional<TUnknown>
-> = Object.fromEntries(
+// `Object.fromEntries` yields a string-indexed record; the cast restores the
+// per-field keys, which the list above is the source of.
+const snapshotValueProperties = Object.fromEntries(
   SNAPSHOT_VALUE_FIELD_LIST.map((field) => [field, Type.Optional(Type.Unknown())]),
 ) as Record<(typeof SNAPSHOT_VALUE_FIELD_LIST)[number], TOptional<TUnknown>>;
 
@@ -22,7 +21,7 @@ const operationsRecord = {
     type: "operation",
     description: "Throttles the workflow execution for a specified duration in milliseconds",
     inputSchema: Type.Object({
-      ms: Type.Number({ minimum: 0 }),
+      ms: Type.Number({ minimum: 0, maximum: TIMEOUT_MS_MAX }),
       lastTimestamp: Type.Optional(Type.Number()),
     }),
     outputSchema: Type.Object({
@@ -38,7 +37,7 @@ const operationsRecord = {
     type: 'operation',
     description: 'Pauses workflow execution for the given number of milliseconds',
     inputSchema: Type.Object({
-      ms: Type.Number({ minimum: 0 }),
+      ms: Type.Number({ minimum: 0, maximum: TIMEOUT_MS_MAX }),
     }),
     outputSchema: Type.Object({
       timestamp: Type.Number(),

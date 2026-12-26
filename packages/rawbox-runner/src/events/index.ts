@@ -13,8 +13,8 @@
  * - `otel-sink.ts` is the OpenTelemetry bridge: the same events as spans, log
  *   records and two metrics, using `@opentelemetry/api` only — a no-op until
  *   something (the CLI's `--otel`) registers an SDK.
- * - `producer.ts` is where events come from: it derives them from the XState
- *   machine's snapshot deltas and routes plugin-emitted `log` events into the
+ * - `producer.ts` is where events come from: it derives them from a
+ *   run's phase changes and routes plugin-emitted `log` events into the
  *   same stream.
  */
 
@@ -41,12 +41,16 @@ export {
   StepEndEvent,
   StepProgressEvent,
   StepStartEvent,
+  RunPlanEvent,
+  RunPlanStep,
   StorageSeedEvent,
   SeedOverrideAppliedEntry,
   SeedOverrideAppliedEvent,
   type BootstrapStage,
   type RunEventKind,
 } from './event-types.js';
+
+export { stepLabel } from './step-label.js';
 
 export {
   MemoryRunEventSink,
@@ -60,9 +64,9 @@ export {
   createNdjsonFileSink,
   createNdjsonStdoutSink,
   type NdjsonSinkOptions,
-  type SegmentRotationInfo,
   type StepDetail,
 } from './ndjson-file-sink.js';
+export type { SegmentRotationInfo } from './line-writer.js';
 
 export {
   OTEL_ATTRIBUTE,
@@ -77,8 +81,9 @@ export {
 export {
   DEFAULT_HEARTBEAT_MS,
   RunEventProducer,
+  buildRunPlan,
   buildStepDescriptorList,
   type RunEventProducerInput,
   type RunEventStepDescriptor,
-  type RunSnapshotView,
+  type StepHandlerContextHandle,
 } from './producer.js';

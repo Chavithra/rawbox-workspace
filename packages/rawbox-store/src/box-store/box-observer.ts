@@ -7,7 +7,7 @@ import { type BoxInspection, type BoxQueueDepth } from './box-peek.js';
  * A **read-only** view of one workspace, backend-agnostic: peek, enumerate,
  * measure. This is the seam a synchronous backend implements instead of the
  * concrete {@link BoxObserverLmdb} — see that class's own doc comment
- * (`box-observer-lmdb.ts:29-105`) for the full rationale this one condenses.
+ * (`box-observer-lmdb.ts`) for the full rationale this one condenses.
  *
  * ## Why every method here is synchronous
  *
@@ -37,8 +37,8 @@ import { type BoxInspection, type BoxQueueDepth } from './box-peek.js';
  * {@link BoxObserverAsync} (below, this file) is a **distinct** interface —
  * same five observation questions
  * (`listWorkflows`/`listKeys`/`peek`/`peekAll`/`depth`) plus `close`, every one
- * returning a `Promise` — intended as the observer seam for future async or
- * network backends, separate from anything that implements `BoxObserver`. No
+ * returning a `Promise` — the observer seam for network backends
+ * (`BoxObserverPg`), separate from anything that implements `BoxObserver`. No
  * type implements both, `BoxObserver` carries no optional or default method,
  * and no method on it returns `Promise<T> | T`. The two rejected alternatives,
  * and why each was worse:
@@ -65,7 +65,7 @@ import { type BoxInspection, type BoxQueueDepth } from './box-peek.js';
  *   can be passed there.
  *
  * The cost of the split is real and is paid deliberately: a caller that
- * observes both a synchronous LMDB workspace and a future async-backed one
+ * observes both a synchronous LMDB workspace and a PostgreSQL-backed one
  * holds two differently-shaped observers and merges their results itself,
  * rather than getting one polymorphic handle.
  *
@@ -114,8 +114,8 @@ export interface BoxObserver {
 
 /**
  * The async counterpart of {@link BoxObserver} — the same five observation
- * questions plus `close`, every one returning a `Promise`, intended as the
- * observer contract for future async or network backends. See this file's
+ * questions plus `close`, every one returning a `Promise`: the observer
+ * contract for network backends, implemented by `BoxObserverPg`. See this file's
  * own doc comment above for the decision that produced it and the two
  * alternatives rejected.
  *

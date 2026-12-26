@@ -4,7 +4,7 @@
  * (OBSERVABILITY.md, "CLI surfaces").
  *
  * "Its path" is a sequence of segments when the run rotated
- * (`../../workspace/log-segments.js`), and this command walks it the same way
+ * (`@rawbox/runner`'s `observe/log-segments.ts`), and this command walks it the same way
  * `workspace logs -f` does — through the one enumerator, so `runs tail` cannot
  * end up showing only the run's oldest file. What it does *not* do is parse:
  * bytes are written through verbatim, malformed lines included, which is the
@@ -14,16 +14,17 @@
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
 
-import { getErrorMessage } from '../../utils/error.js';
-import { readRegistryEntry } from '../../runs/registry-io.js';
-import { findRunRegistryFile } from '../../runs/scan.js';
+import { openCommandOutput } from '../../render/terminal-sink.js';
+import { loadRunEntry } from '../../runs/scan.js';
 import {
   INITIAL_SEGMENT_CURSOR,
   readNewSegmentBytes,
   type SegmentCursor,
-} from '../../workspace/log-segments.js';
+} from '@rawbox/runner/observe';
+import type { ExitCode } from '../../utils/exit.js';
+import { sleep } from '../../utils/sleep.js';
 
-export interface RunsTailOptions {
+interface RunsTailOptions {
   /** `-f`/`--follow`: keep printing appended lines until the process is stopped. */
   follow?: boolean;
   cwd?: string;
@@ -38,38 +39,19 @@ export interface RunsTailOptions {
   maxPolls?: number;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export async function runsTailCommand(
   runId: string,
   options: RunsTailOptions = {},
-): Promise<void> {
+): Promise<ExitCode> {
   const cwd = options.cwd ?? process.cwd();
-  const write = options.write ?? ((text: string) => process.stdout.write(text));
+  const { write, isClosed } = openCommandOutput(options.write);
 
-  let registryFilePath: string | undefined;
-  try {
-    registryFilePath = await findRunRegistryFile(runId, cwd);
-  } catch (error) {
-    p.log.error(pc.red(`Failed to search for run "${runId}": ${getErrorMessage(error)}`));
-    process.exit(1);
-    return;
+  const entryResult = await loadRunEntry(runId, cwd);
+  if (entryResult.isErr()) {
+    p.log.error(pc.red(entryResult.error));
+    return 1;
   }
-
-  if (registryFilePath === undefined) {
-    p.log.error(pc.red(`No run registry entry found for "${runId}" under ${cwd}.`));
-    process.exit(1);
-    return;
-  }
-
-  const entry = await readRegistryEntry(registryFilePath);
-  if (entry === undefined) {
-    p.log.error(pc.red(`Run registry entry "${registryFilePath}" could not be read.`));
-    process.exit(1);
-    return;
-  }
+  const entry = entryResult.value;
 
   const logFilePath = entry.log_path;
   let cursor: SegmentCursor = INITIAL_SEGMENT_CURSOR;
@@ -87,16 +69,18 @@ export async function runsTailCommand(
   await printNewContent();
 
   if (!options.follow) {
-    return;
+    return 0;
   }
 
   const pollIntervalMs = options.pollIntervalMs ?? 250;
   let pollCount = 0;
-  // No `maxPolls`: follows until the process is stopped (Ctrl+C), the
-  // conventional `tail -f` contract. Tests bound this with `maxPolls`.
-  while (options.maxPolls === undefined || pollCount < options.maxPolls) {
+  // No `maxPolls`: follows until the process is stopped (Ctrl+C) or stdout's
+  // pipe closes, the conventional `tail -f` contract. Tests bound this with
+  // `maxPolls`.
+  while (!isClosed() && (options.maxPolls === undefined || pollCount < options.maxPolls)) {
     await sleep(pollIntervalMs);
     await printNewContent();
     pollCount += 1;
   }
+  return 0;
 }

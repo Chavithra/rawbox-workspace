@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { discoverWorkspace } from '../../src/workspace/discovery.js';
+import { discoverWorkspace, findWorkspaceDocumentIn } from '../../src/workspace/discovery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.join(__dirname, 'sandbox', 'discovery-test');
@@ -48,10 +48,9 @@ describe('discoverWorkspace', () => {
     await fs.writeFile(workspacePath, workspaceYaml('found-ws'), 'utf-8');
     const workflowFile = path.join(workflowDir, 'workflow.yaml');
 
-    const result = await discoverWorkspace(workflowFile);
+    const result = await discoverWorkspace(workflowFile, rootDir);
 
-    expect(result.file).toBe(workspacePath);
-    expect(result.ambiguousList).toBeUndefined();
+    expect(result).toMatchObject({ kind: 'found', file: workspacePath });
     expect(result.searchedList).toContain(directory);
   });
 
@@ -65,14 +64,14 @@ describe('discoverWorkspace', () => {
     // it must be skipped by `kind`, not merely by name.
     await fs.writeFile(
       path.join(workflowDir, 'other.yaml'),
-      'kind: Workflow\nformatVersion: "1.0"\nname: other\nplugins: {}\nstorage: {}\nsteps: []\n',
+      'kind: Workflow\nformatVersion: "1.0"\nname: other\nstorage: {}\nsteps: []\n',
       'utf-8',
     );
     const workflowFile = path.join(workflowDir, 'workflow.yaml');
 
-    const result = await discoverWorkspace(workflowFile);
+    const result = await discoverWorkspace(workflowFile, rootDir);
 
-    expect(result.file).toBe(workspacePath);
+    expect(result).toMatchObject({ kind: 'found', file: workspacePath });
   });
 
   it('reports every searched directory and no file when none exists', async () => {
@@ -80,10 +79,9 @@ describe('discoverWorkspace', () => {
     await fs.mkdir(directory, { recursive: true });
     const workflowFile = path.join(directory, 'workflow.yaml');
 
-    const result = await discoverWorkspace(workflowFile);
+    const result = await discoverWorkspace(workflowFile, rootDir);
 
-    expect(result.file).toBeUndefined();
-    expect(result.ambiguousList).toBeUndefined();
+    expect(result.kind).toBe('not-found');
     expect(result.searchedList).toContain(directory);
     expect(result.searchedList.length).toBeGreaterThan(1);
   });
@@ -98,10 +96,9 @@ describe('discoverWorkspace', () => {
     await fs.writeFile(second, workspaceYaml('ambiguous-b'), 'utf-8');
     const workflowFile = path.join(workflowDir, 'workflow.yaml');
 
-    const result = await discoverWorkspace(workflowFile);
+    const result = await discoverWorkspace(workflowFile, rootDir);
 
-    expect(result.file).toBeUndefined();
-    expect(result.ambiguousList).toEqual([first, second].sort());
+    expect(result).toMatchObject({ kind: 'ambiguous', ambiguousList: [first, second].sort() });
   });
 
   it('prefers the one candidate whose `workflowPathList` lists the workflow being operated on', async () => {
@@ -111,7 +108,7 @@ describe('discoverWorkspace', () => {
     const workflowFile = path.join(workflowDir, 'workflow.yaml');
     await fs.writeFile(
       workflowFile,
-      'kind: Workflow\nformatVersion: "1.0"\nname: w\nplugins: {}\nstorage: {}\nsteps: []\n',
+      'kind: Workflow\nformatVersion: "1.0"\nname: w\nstorage: {}\nsteps: []\n',
       'utf-8',
     );
 
@@ -125,10 +122,9 @@ describe('discoverWorkspace', () => {
     );
     await fs.writeFile(notListing, workspaceYaml('other-ws'), 'utf-8');
 
-    const result = await discoverWorkspace(workflowFile);
+    const result = await discoverWorkspace(workflowFile, rootDir);
 
-    expect(result.file).toBe(listing);
-    expect(result.ambiguousList).toBeUndefined();
+    expect(result).toMatchObject({ kind: 'found', file: listing });
   });
 
   it('stays ambiguous when several candidates all list the workflow being operated on', async () => {
@@ -138,7 +134,7 @@ describe('discoverWorkspace', () => {
     const workflowFile = path.join(workflowDir, 'workflow.yaml');
     await fs.writeFile(
       workflowFile,
-      'kind: Workflow\nformatVersion: "1.0"\nname: w\nplugins: {}\nstorage: {}\nsteps: []\n',
+      'kind: Workflow\nformatVersion: "1.0"\nname: w\nstorage: {}\nsteps: []\n',
       'utf-8',
     );
 
@@ -156,10 +152,9 @@ describe('discoverWorkspace', () => {
       'utf-8',
     );
 
-    const result = await discoverWorkspace(workflowFile);
+    const result = await discoverWorkspace(workflowFile, rootDir);
 
-    expect(result.file).toBeUndefined();
-    expect(result.ambiguousList).toEqual([first, second].sort());
+    expect(result).toMatchObject({ kind: 'ambiguous', ambiguousList: [first, second].sort() });
   });
 
   it('bounds the upward walk — a workspace document past the depth limit is never found', async () => {
@@ -181,20 +176,16 @@ describe('discoverWorkspace', () => {
     );
     const workflowFile = path.join(deepDir, 'workflow.yaml');
 
-    const result = await discoverWorkspace(workflowFile);
+    const result = await discoverWorkspace(workflowFile, rootDir);
 
-    expect(result.file).toBeUndefined();
-    expect(result.ambiguousList).toBeUndefined();
+    expect(result.kind).toBe('not-found');
     // Exactly 8 bounded directories, plus the final `process.cwd()` fallback
     // inspection (deduped only if cwd happens to already be in the list).
     expect(result.searchedList.length).toBeGreaterThanOrEqual(8);
     expect(result.searchedList).not.toContain(directory);
   });
 
-  it('falls back to `process.cwd()` when the bounded walk finds nothing', async () => {
-    // A fresh, unrelated directory stands in for the process's cwd, via
-    // `chdir` — never the real repo checkout — so the assertion cannot be
-    // confused by, or corrupt, an actual file in this package's directory.
+  it('falls back to the given working directory when the bounded walk finds nothing', async () => {
     const cwdStandIn = path.join(rootDir, 'cwd-fallback', 'cwd');
     const workflowDir = path.join(rootDir, 'cwd-fallback', 'unrelated', 'workflows');
     await fs.mkdir(cwdStandIn, { recursive: true });
@@ -203,13 +194,125 @@ describe('discoverWorkspace', () => {
     await fs.writeFile(cwdWorkspace, workspaceYaml('cwd-ws'), 'utf-8');
     const workflowFile = path.join(workflowDir, 'workflow.yaml');
 
-    const originalCwd = process.cwd();
-    process.chdir(cwdStandIn);
-    try {
-      const result = await discoverWorkspace(workflowFile);
-      expect(result.file).toBe(cwdWorkspace);
-    } finally {
-      process.chdir(originalCwd);
+    const result = await discoverWorkspace(workflowFile, cwdStandIn);
+
+    expect(result).toMatchObject({ kind: 'found', file: cwdWorkspace });
+  });
+
+  describe('which files in a directory are candidates', () => {
+    /** A scenario with one real workspace document and `decoys` beside it. */
+    async function discoverBeside(
+      scenario: string,
+      decoys: Record<string, string | { directory: true }>,
+    ) {
+      const directory = path.join(rootDir, scenario);
+      await fs.mkdir(path.join(directory, 'workflows'), { recursive: true });
+      const workspacePath = path.join(directory, 'workspace.yaml');
+      await fs.writeFile(workspacePath, workspaceYaml(scenario), 'utf-8');
+      for (const [name, content] of Object.entries(decoys)) {
+        if (typeof content === 'string') {
+          await fs.writeFile(path.join(directory, name), content, 'utf-8');
+        } else {
+          await fs.mkdir(path.join(directory, name));
+        }
+      }
+      const result = await discoverWorkspace(
+        path.join(directory, 'workflows', 'workflow.yaml'),
+        rootDir,
+      );
+      return { result, workspacePath };
     }
+
+    it('ignores a second workspace document in a name the format never uses for documents', async () => {
+      const { result, workspacePath } = await discoverBeside('decoy-names', {
+        'package.json': JSON.stringify({ kind: 'Workspace', name: 'pkg' }),
+        'tsconfig.build.json': JSON.stringify({ kind: 'Workspace', name: 'ts' }),
+        'notes.txt': 'kind: Workspace\nname: text\n',
+      });
+
+      expect(result).toMatchObject({ kind: 'found', file: workspacePath });
+    });
+
+    it('ignores a directory with a document-like name, an unparseable file and a non-mapping', async () => {
+      const { result, workspacePath } = await discoverBeside('decoy-content', {
+        'dir.yaml': { directory: true },
+        'broken.yaml': 'kind: [unterminated\n',
+        'list.yaml': '- kind: Workspace\n',
+      });
+
+      expect(result).toMatchObject({ kind: 'found', file: workspacePath });
+    });
+
+    it('ignores a file past the size limit even when it is a workspace document', async () => {
+      const { result, workspacePath } = await discoverBeside('decoy-size', {
+        'huge.yaml': `${workspaceYaml('huge')}# ${'x'.repeat(300 * 1024)}\n`,
+      });
+
+      expect(result).toMatchObject({ kind: 'found', file: workspacePath });
+    });
+
+    it('matches extensions case-insensitively and takes non-string list entries as absent', async () => {
+      const directory = path.join(rootDir, 'upper-ext');
+      await fs.mkdir(directory, { recursive: true });
+      const workspacePath = path.join(directory, 'WORKSPACE.YAML');
+      await fs.writeFile(
+        workspacePath,
+        'kind: Workspace\nname: upper\nworkflowPathList: [7, null]\n',
+        'utf-8',
+      );
+
+      const result = await discoverWorkspace(path.join(directory, 'workflow.yaml'), rootDir);
+
+      expect(result).toMatchObject({ kind: 'found', file: workspacePath });
+    });
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'names a directory it could not list, and only when nothing was found',
+    async () => {
+      const locked = path.join(rootDir, 'unreadable', 'locked');
+      await fs.mkdir(path.join(locked, 'workflows'), { recursive: true });
+      await fs.chmod(locked, 0o000);
+      try {
+        const result = await discoverWorkspace(
+          path.join(locked, 'workflows', 'workflow.yaml'),
+          path.join(rootDir, 'unreadable'),
+        );
+
+        expect(result.kind).toBe('not-found');
+        if (result.kind !== 'not-found') return;
+        // Discovery starts inside the locked directory and walks up into it.
+        expect(result.unreadableList.some((line) => line.startsWith(`${locked}: `))).toBe(true);
+      } finally {
+        await fs.chmod(locked, 0o755);
+      }
+    },
+  );
+
+  describe('findWorkspaceDocumentIn', () => {
+    it('returns the one workspace document in a directory', async () => {
+      const directory = path.join(rootDir, 'in-one');
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, 'workspace.yaml'), workspaceYaml('in-one'), 'utf-8');
+
+      expect(await findWorkspaceDocumentIn(directory)).toBe(path.join(directory, 'workspace.yaml'));
+    });
+
+    it.each([
+      ['none', []],
+      ['two', ['a.yaml', 'b.yaml']],
+    ])('returns undefined when the directory holds %s', async (label, names) => {
+      const directory = path.join(rootDir, `in-${label}`);
+      await fs.mkdir(directory, { recursive: true });
+      for (const name of names) {
+        await fs.writeFile(path.join(directory, name), workspaceYaml(name), 'utf-8');
+      }
+
+      expect(await findWorkspaceDocumentIn(directory)).toBeUndefined();
+    });
+
+    it('returns undefined for a directory that does not exist', async () => {
+      expect(await findWorkspaceDocumentIn(path.join(rootDir, 'in-missing'))).toBeUndefined();
+    });
   });
 });

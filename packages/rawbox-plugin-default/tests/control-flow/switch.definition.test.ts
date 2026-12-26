@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import switchDefinition from '../../src/control-flow/switch.definition.js';
+import { inputIssues, missing, wrongType } from '../support/input-issues.js';
 
 describe('switch.definition', () => {
   it('should jump to the mapped label for a matching case', async () => {
@@ -75,7 +76,7 @@ describe('switch.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ value: 'buy', caseMap: { buy: 'buy-step' } });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([missing('defaultLabel')]);
   });
 
   it('should return validation error for a non-string caseMap value', async () => {
@@ -87,6 +88,19 @@ describe('switch.definition', () => {
       defaultLabel: 'skip',
     });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/caseMap/buy', 'string')]);
   });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'should fall back to defaultLabel for the inherited key %s',
+    async (value) => {
+      const result = await switchDefinition.validatedHandler({
+        value,
+        caseMap: { buy: 'buy-step' },
+        defaultLabel: 'skip',
+      });
+
+      expect(result._unsafeUnwrap()._unsafeUnwrap()).toEqual({ label: 'skip' });
+    },
+  );
 });

@@ -7,9 +7,8 @@ import {
   type KeyBudget,
   type KeyBudgetSource,
 } from '../box-size.js';
-// From `fifo-ring.js`, not `box-peek.js` where these used to live: `box-peek`
-// reads this module for `emptyReadMessage`/`hasDepth`, so importing it back
-// here would close a cycle. `fifo-ring.js` imports neither side.
+// From `fifo-ring.js`, never `box-peek.js`: `box-peek` reads this module for
+// `emptyReadMessage`/`hasDepth`, so importing it here would close a cycle.
 import { fifoDataKey, ringCapacity } from '../box-store/fifo-ring.js';
 import {
   LmdbFIFO,
@@ -33,8 +32,8 @@ import {
 //
 // It is deliberately the **pure** half. Nothing here opens, reads or writes a
 // database, and nothing here imports `lmdb` for a value — the modules it does
-// import take it type-only, which is erased (`box-size.ts:1`,
-// `box-store/box-peek.ts:1`). That is a requirement, not a coincidence: this
+// import take it type-only, which is erased (`box-size.ts`,
+// `box-store/box-peek.ts`). That is a requirement, not a coincidence: this
 // module lives in the package's main entry, and that entry must stay importable
 // for its types without dragging in an environment opener — see the comment
 // above the observation-surface exports in `src/index.ts`. Store
@@ -172,7 +171,7 @@ export interface StrategyDescriptor<S extends BoxStrategy> {
    * `true` for a strategy whose seed MUST be a list, each element becoming one
    * stored entry — the expansion `resolveWorkflow` performs so that a `Seed`
    * means exactly one write under every strategy, and so that each element is
-   * checked against the consuming step's `inputSchema` (`resolver.ts:511-556`).
+   * checked against the consuming step's `inputSchema` (`resolver.ts`).
    * `false` for a cell, where the authored value is the value.
    */
   readonly seedExpandsList: boolean;
@@ -236,7 +235,7 @@ export interface StrategyDescriptor<S extends BoxStrategy> {
    * the rule that a key read by a binding must be written by something prints
    * the same two words. That rule is only
    * worth having if the quoted sentence is the one the store really produces
-   * (`box-peek.ts:359, 372` and `box-store-lmdb.ts:326, 439`), so this field
+   * (`box-peek.ts` and `box-store-lmdb.ts`), so this field
    * exists to make that a single definition rather than four agreeing copies.
    */
   readonly emptyReadMessage: string;
@@ -245,7 +244,7 @@ export interface StrategyDescriptor<S extends BoxStrategy> {
    *
    * `false` is not "depth is zero": `depthStatic` returns an `Err` for a cell on
    * purpose, because answering `{used: 1}` invites a caller to treat the two
-   * strategies as one (`box-peek.ts:450-468`).
+   * strategies as one (`box-peek.ts`).
    */
   readonly hasDepth: boolean;
   /**
@@ -258,7 +257,7 @@ export interface StrategyDescriptor<S extends BoxStrategy> {
    * than inventing a figure, and a budget report then says the key is not
    * provisionable instead of printing a number nobody measured. Budgets are
    * informational throughout: nothing in this package refuses a write for
-   * exceeding one (`box-size.ts:74-79`).
+   * exceeding one (`box-size.ts`).
    */
   readonly budget?: (
     key: string,
@@ -293,7 +292,7 @@ export interface StrategyDescriptor<S extends BoxStrategy> {
   /**
    * The **widest** backend key this declaration derives from the author's key —
    * the quantity the store's write-time guard compares against what LMDB
-   * reports (`box-store-lmdb.ts:158`).
+   * reports (`box-store-lmdb.ts`).
    *
    * Not the quantity `RAWBOX_KEY_SIZE_MAX` bounds. That limit is on the author's
    * key and is fixed; this one moves with the strategy and, for `lmdb-fifo`,
@@ -358,9 +357,7 @@ const STRATEGY_DESCRIPTOR_TABLE: StrategyDescriptorTable = {
     // The sentence that explains the `- 1` above, in the author's diagnostic.
     // It lives here rather than in the verifier because it is specific to THIS
     // ring strategy — a future non-ring queue strategy would declare no note at
-    // all. Byte-identical to the clause `checkFifoSeedLength` used to hold as a
-    // literal, because `@rawbox/runner`'s `validation.test.ts` asserts this
-    // wording and moving the string must not reword it.
+    // all. `@rawbox/runner`'s `validation.test.ts` asserts this wording.
     seedCapacityNote:
       'one slot is permanently reserved to distinguish a full queue from an empty one',
     emptyReadMessage: 'Queue empty',
@@ -439,6 +436,7 @@ export function descriptorFor<S extends BoxStrategy>(
  * diagnostics that enumerate what an author may write — "expected one of …" —
  * and for tests sweeping every strategy.
  */
+// `Object.keys` answers `string[]`; the table's type fixes its keys to the names.
 export const STRATEGY_NAME_LIST: readonly BoxStrategy['name'][] = Object.keys(
   STRATEGY_DESCRIPTOR_TABLE,
 ) as readonly BoxStrategy['name'][];

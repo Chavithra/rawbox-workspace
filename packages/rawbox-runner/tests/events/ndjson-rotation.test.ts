@@ -8,17 +8,22 @@ import {
   OUTCOME,
   SEVERITY,
   createNdjsonFileSink,
+  createNdjsonStdoutSink,
   type RunEvent,
   type RunEventSink,
   type SegmentRotationInfo,
 } from '../../src/events/index.js';
+import type { RunPlanStep } from '../../src/events/event-types.js';
+import { RunEventProducer } from '../../src/events/producer.js';
+import { readAllMerged } from '../../src/observe/log-merge.js';
+import { summarizeRunLog } from '../../src/observe/log-summary.js';
 import { segmentPathFor } from '../../src/workspace/log-segment-path.js';
 
 // ---------------------------------------------------------------------------
 // Segment rotation, from the WRITING side.
 //
 // The contract under test is `workspace/logs.ts`'s `LogRotate`, and the reader
-// that has to agree with it is `@rawbox/cli`'s `log-segments.ts`. Three
+// that has to agree with it is `observe/log-segments.ts`. Three
 // properties are asserted over and over here because a reader depends on each
 // of them:
 //
@@ -386,6 +391,30 @@ describe('createNdjsonFileSink — rotation in buffered mode', () => {
     expect(allMarkersOf(log)).toEqual(Array.from({ length: 200 }, (_, index) => index));
   });
 
+  it('closes without writing the lines held by a seal that failed', async () => {
+    const log = casePath('run.ndjson');
+    const sink = createNdjsonFileSink(log, casePath('run.error.ndjson'), {
+      async: true,
+      rotate: { maxBytes: 2000, maxFiles: 100 },
+    });
+    vi.spyOn(fsSync, 'write').mockImplementation(((...args: unknown[]) => {
+      const callback = args.at(-1);
+      if (typeof callback === 'function') {
+        setImmediate(() => callback(new Error('ENOSPC: no space left on device')));
+      }
+    }) as typeof fsSync.write);
+    for (let index = 0; index < 15; index += 1) {
+      sink.emit(eventOfBytes(index, 200));
+    }
+
+    await sink.close?.();
+
+    expect(errorList).toEqual([
+      `[rawbox] failed to write "${log}", further writes disabled: ENOSPC: no space left on device`,
+    ]);
+    expect(segmentIndexListOf(log)).toEqual([0]);
+  });
+
   it('completes a roll that was still in flight when the run ended', async () => {
     const log = casePath('run.ndjson');
     const sink = createNdjsonFileSink(log, casePath('run.error.ndjson'), {
@@ -518,6 +547,40 @@ describe('createNdjsonFileSink — segments already on disk', () => {
     expect(markerListOf(segmentPathFor(log, 1))).toEqual([91, 0]);
   });
 
+  it('starts at segment 0 when the log directory cannot be listed', async () => {
+    const log = casePath('run.ndjson');
+    const readdirSync = vi.spyOn(fsSync, 'readdirSync').mockImplementationOnce(() => {
+      throw new Error('EACCES, permission denied');
+    });
+    const sink = createNdjsonFileSink(log, casePath('run.error.ndjson'));
+    sink.emit(eventOfBytes(0, 200));
+    await sink.close?.();
+    readdirSync.mockRestore();
+
+    expect(markerListOf(log)).toEqual([0]);
+    expect(errorList).toEqual([]);
+  });
+
+  it('starts a fresh line when the recovered segment ends mid-line', async () => {
+    // A run that crashed mid-write leaves a torn final line. Appending straight
+    // after it would glue the next event onto the damage, losing both.
+    const log = casePath('run.ndjson');
+    const torn = JSON.stringify(eventOfBytes(90, 200)).slice(0, 120);
+    fsSync.writeFileSync(log, torn, 'utf-8');
+
+    const sink = createNdjsonFileSink(log, casePath('run.error.ndjson'), {
+      rotate: { maxBytes: 2000, maxFiles: 8 },
+    });
+    sink.emit(eventOfBytes(0, 200));
+    await sink.close?.();
+
+    const lineList = fsSync.readFileSync(log, 'utf-8').split('\n');
+    expect(lineList).toHaveLength(3);
+    expect(lineList[0]).toBe(torn);
+    expect((JSON.parse(lineList[1]!) as { message: string }).message).toMatch(/^#0:/);
+    expect(lineList[2]).toBe('');
+  });
+
   it('opens the next segment on the first line when the existing one is already over maxBytes', async () => {
     // Deliberate, and it needs no special case: the recovered segment's real
     // size seeds the byte count, so the ordinary between-lines check fires on
@@ -637,6 +700,20 @@ function sinkWithRotateMarkers(
   return { sink, rotationList };
 }
 
+/** Makes the writer fail after `limit` opens, so one that rolls forever ends the test. */
+function limitOpens(limit: number): { count: number } {
+  const openSync = fsSync.openSync;
+  const opens = { count: 0 };
+  vi.spyOn(fsSync, 'openSync').mockImplementation((...args) => {
+    opens.count += 1;
+    if (opens.count > limit) {
+      throw new Error(`opened more than ${limit} segments`);
+    }
+    return openSync(...args);
+  });
+  return opens;
+}
+
 describe('createNdjsonFileSink — the log.rotate marker', () => {
   it('a rotation with no deletion emits the marker naming sealed and live segments', async () => {
     const log = casePath('run.ndjson');
@@ -741,7 +818,7 @@ describe('createNdjsonFileSink — the log.rotate marker', () => {
     });
     // A tight synchronous loop: every rotation in here fires `onSegmentRotate`
     // re-entrantly from inside this very `emit()` call, exactly the hazard
-    // `ndjson-file-sink.ts`'s "The log.rotate marker" section describes.
+    // `line-writer.ts`'s "The log.rotate marker" section describes.
     // Finishing at all (no stack overflow, no hang) is part of what this
     // asserts; the rest checks the file it produced is not corrupted.
     for (let index = 0; index < total; index += 1) {
@@ -799,6 +876,39 @@ describe('createNdjsonFileSink — the log.rotate marker', () => {
     }
   });
 
+  it.each([
+    { mode: 'sync', async: false },
+    { mode: 'buffered', async: true },
+  ])('a line longer than maxBytes rolls once, not forever, in $mode mode', async ({ async }) => {
+    // The marker already occupies the new segment when the line that caused the
+    // roll is written, so the bound must not be applied to that line again.
+    const log = casePath('run.ndjson');
+    const { sink, rotationList } = sinkWithRotateMarkers(
+      log,
+      casePath('run.error.ndjson'),
+      { maxBytes: 2000, maxFiles: 100 },
+      async,
+    );
+    const opens = limitOpens(50);
+
+    sink.emit(eventOfBytes(0, 200));
+    sink.emit(eventOfBytes(1, 5000));
+    sink.emit(eventOfBytes(2, 200));
+    await sink.close?.();
+
+    expect(opens.count).toBe(3);
+    expect(rotationList.map((info) => info.liveSegment)).toEqual([1, 2]);
+    expect(rawLinesOf(segmentPathFor(log, 1)).map((line) => line['event'])).toEqual([
+      'log.rotate',
+      'log',
+    ]);
+    expect(
+      allLinesOf(log)
+        .filter((line) => line['event'] === 'log')
+        .map(markerOf),
+    ).toEqual([0, 1, 2]);
+  });
+
   it('a run that never rotates emits no log.rotate marker at all', async () => {
     const log = casePath('run.ndjson');
     const { sink, rotationList } = sinkWithRotateMarkers(log, casePath('run.error.ndjson'), {
@@ -841,5 +951,276 @@ describe('createNdjsonFileSink — the log.rotate marker', () => {
     expect(mainSegmentCount).toBeGreaterThan(1);
     expect(rotationList).toHaveLength(mainSegmentCount - 1);
     expect(allLinesOf(errorLog).some((line) => line['event'] === 'log.rotate')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// `run.plan`, repeated after every `log.rotate`
+//
+// Driven through the real `RunEventProducer`, wired to the file sink as
+// `run-workflow.ts` wires it, because the producer is what repeats the plan.
+// ---------------------------------------------------------------------------
+
+/** A one-step plan whose encoded line is a little over `bytes` long. */
+function planOfBytes(bytes: number): RunPlanStep[] {
+  return [{ index: 0, input: { data: `wf:${'k'.repeat(bytes)}` }, output: {}, error: {} }];
+}
+
+const SMALL_PLAN = planOfBytes(10);
+
+function rotatingProducer(
+  logPath: string,
+  rotate: { maxBytes: number; maxFiles: number },
+  options: { async?: boolean; observer?: RunEventSink } = {},
+): RunEventProducer {
+  const fileSink = createNdjsonFileSink(logPath, casePath('run.error.ndjson'), {
+    async: options.async ?? false,
+    rotate,
+    onSegmentRotate: (info) => producer.logRotate(info),
+  });
+  const producer: RunEventProducer = new RunEventProducer({
+    runId: ENVELOPE.run_id,
+    sinkList: [fileSink, ...(options.observer === undefined ? [] : [options.observer])],
+    heartbeatMs: 0,
+  });
+  return producer;
+}
+
+/** Emits the marked `log` lines `from`..`to - 1`, each a little over 200 bytes. */
+function logMarked(producer: RunEventProducer, from: number, to: number): void {
+  for (let index = from; index < to; index += 1) {
+    producer.warn(`#${index}:${'a'.repeat(100)}`);
+  }
+}
+
+function kindListOf(lineList: Record<string, unknown>[]): unknown[] {
+  return lineList.map((line) => line['event']);
+}
+
+function logMarkersOf(lineList: Record<string, unknown>[]): number[] {
+  return lineList.filter((line) => line['event'] === 'log').map(markerOf);
+}
+
+const BOTH_MODES = [
+  { mode: 'sync', async: false },
+  { mode: 'buffered', async: true },
+];
+
+describe('createNdjsonFileSink — run.plan in every segment', () => {
+  it.each(BOTH_MODES)(
+    'follows log.rotate, ahead of the event that rolled, losing none, in $mode mode',
+    async ({ async }) => {
+      const log = casePath('run.ndjson');
+      const producer = rotatingProducer(log, { maxBytes: 2000, maxFiles: 1000 }, { async });
+      producer.start('ws', 'wf');
+      producer.runPlan(SMALL_PLAN);
+      logMarked(producer, 0, 100);
+      producer.end('ok');
+      await producer.close();
+
+      const segmentList = segmentIndexListOf(log);
+      expect(segmentList.length).toBeGreaterThan(5);
+      expect(kindListOf(rawLinesOf(log)).slice(0, 3)).toEqual(['run.start', 'run.plan', 'log']);
+      for (const index of segmentList.slice(1)) {
+        const [marker, plan, ...rest] = rawLinesOf(segmentPathFor(log, index));
+        expect(marker).toMatchObject({ event: 'log.rotate', live_segment: index });
+        expect(plan).toMatchObject({
+          run_id: ENVELOPE.run_id,
+          workspace: 'ws',
+          workflow: 'wf',
+          event: 'run.plan',
+          steps: SMALL_PLAN,
+        });
+        expect(rest.length).toBeGreaterThan(0);
+        expect(kindListOf(rest)).not.toContain('run.plan');
+      }
+      const all = allLinesOf(log);
+      expect(logMarkersOf(all)).toEqual(Array.from({ length: 100 }, (_, index) => index));
+      expect(all.at(-1)).toMatchObject({ event: 'run.end' });
+    },
+  );
+
+  it('is still on disk, and readable, once segment 0 is deleted', async () => {
+    const log = casePath('run.ndjson');
+    const producer = rotatingProducer(log, { maxBytes: 2000, maxFiles: 2 });
+    producer.start('ws', 'wf');
+    producer.runPlan(SMALL_PLAN);
+    logMarked(producer, 0, 100);
+    producer.end('ok');
+    await producer.close();
+
+    expect(fsSync.existsSync(log)).toBe(false);
+    const { eventList } = await readAllMerged([
+      { runId: ENVELOPE.run_id, workflow: 'wf', logPath: log },
+    ]);
+    const planList = eventList.filter(({ event }) => event['event'] === 'run.plan');
+    expect(planList.map(({ event }) => event['steps'])).toEqual([SMALL_PLAN, SMALL_PLAN]);
+    expect(await summarizeRunLog(log)).toMatchObject({
+      eventCounts: { 'log.rotate': 2, 'run.plan': 2, 'run.end': 1 },
+      lastEvent: { event: 'run.end' },
+      stepsOk: 0,
+      stepsFailed: 0,
+    });
+  });
+
+  it('carries the instant it was repeated, not the instant the plan was first emitted', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-01-01T00:00:00.000Z') });
+    try {
+      const log = casePath('run.ndjson');
+      const producer = rotatingProducer(log, { maxBytes: 2000, maxFiles: 100 });
+      producer.start('ws', 'wf');
+      producer.runPlan(SMALL_PLAN);
+      vi.setSystemTime(new Date('2026-01-01T01:00:00.000Z'));
+      logMarked(producer, 0, 10);
+      await producer.close();
+
+      expect(rawLinesOf(segmentPathFor(log, 1)).slice(0, 2)).toMatchObject([
+        { event: 'log.rotate', ts: '2026-01-01T01:00:00.000Z' },
+        { event: 'run.plan', ts: '2026-01-01T01:00:00.000Z' },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(BOTH_MODES)(
+    'a plan longer than maxBytes neither rolls again nor costs any retained event, in $mode mode',
+    async ({ async }) => {
+      const markersKeptWith = async (name: string, plan: RunPlanStep[]): Promise<number[][]> => {
+        const log = casePath(name);
+        const producer = rotatingProducer(log, { maxBytes: 2000, maxFiles: 3 }, { async });
+        producer.start('ws', 'wf');
+        producer.runPlan(plan);
+        // Rolls here whatever the plan's size, so both runs segment alike from now on.
+        producer.warn(`#0:${'a'.repeat(3000)}`);
+        logMarked(producer, 1, 60);
+        await producer.close();
+        return segmentIndexListOf(log).map((index) => {
+          const lineList = rawLinesOf(segmentPathFor(log, index));
+          expect(kindListOf(lineList).slice(0, 3)).toEqual(['log.rotate', 'run.plan', 'log']);
+          return logMarkersOf(lineList);
+        });
+      };
+      limitOpens(100);
+
+      const keptWithHugePlan = await markersKeptWith('huge.ndjson', planOfBytes(5000));
+
+      expect(errorList).toEqual([]);
+      expect(keptWithHugePlan).toHaveLength(3);
+      expect(keptWithHugePlan.flat().at(-1)).toBe(59);
+      expect(keptWithHugePlan).toEqual(await markersKeptWith('small.ndjson', SMALL_PLAN));
+    },
+  );
+
+  it.each(BOTH_MODES)(
+    'gives each event one segment when no two lines fit in one, in $mode mode',
+    async ({ async }) => {
+      const log = casePath('run.ndjson');
+      const producer = rotatingProducer(log, { maxBytes: 1, maxFiles: 1000 }, { async });
+      limitOpens(50);
+      producer.start('ws', 'wf');
+      await new Promise((resolve) => setImmediate(resolve));
+      producer.runPlan(SMALL_PLAN);
+      logMarked(producer, 0, 3);
+      producer.end('ok');
+      await producer.close();
+
+      expect(errorList).toEqual([]);
+      const kindListBySegment = segmentIndexListOf(log).map((index) =>
+        kindListOf(rawLinesOf(segmentPathFor(log, index))),
+      );
+      expect(kindListBySegment).toHaveLength(6);
+      expect(kindListBySegment[0]).toEqual(['run.start']);
+      expect(kindListBySegment.slice(2)).toEqual([
+        ['log.rotate', 'run.plan', 'log'],
+        ['log.rotate', 'run.plan', 'log'],
+        ['log.rotate', 'run.plan', 'log'],
+        ['log.rotate', 'run.plan', 'run.end'],
+      ]);
+    },
+  );
+
+  it('repeats nothing before the plan exists, its own write included', async () => {
+    const log = casePath('run.ndjson');
+    const producer = rotatingProducer(log, { maxBytes: 1, maxFiles: 100 });
+    producer.start('ws', 'wf');
+    producer.warn('#0:');
+    producer.runPlan(SMALL_PLAN);
+    await producer.close();
+
+    expect(kindListOf(rawLinesOf(segmentPathFor(log, 1)))).toEqual(['log.rotate', 'log']);
+    expect(kindListOf(rawLinesOf(segmentPathFor(log, 2)))).toEqual(['log.rotate', 'run.plan']);
+    expect(segmentIndexListOf(log)).toEqual([0, 1, 2]);
+  });
+
+  it('a resumed run carries on in the same segments, repeating its own plan', async () => {
+    const log = casePath('run.ndjson');
+    const rotate = { maxBytes: 1000, maxFiles: 100 };
+    const crashed = rotatingProducer(log, rotate);
+    crashed.start('ws', 'wf');
+    crashed.runPlan(planOfBytes(20));
+    logMarked(crashed, 0, 3);
+    await crashed.close();
+    const liveBeforeResume = segmentIndexListOf(log).at(-1)!;
+
+    const resumed = rotatingProducer(log, rotate);
+    resumed.start('ws', 'wf');
+    resumed.runPlan(SMALL_PLAN);
+    logMarked(resumed, 3, 20);
+    resumed.end('ok');
+    await resumed.close();
+
+    const segmentList = segmentIndexListOf(log);
+    expect(segmentList.at(-1)).toBeGreaterThan(liveBeforeResume + 1);
+    for (const index of segmentList.filter((each) => each > liveBeforeResume + 1)) {
+      expect(rawLinesOf(segmentPathFor(log, index)).slice(0, 2)).toMatchObject([
+        { event: 'log.rotate' },
+        { event: 'run.plan', steps: SMALL_PLAN },
+      ]);
+    }
+    expect(logMarkersOf(allLinesOf(log))).toEqual(Array.from({ length: 20 }, (_, index) => index));
+  });
+
+  it("stays out of the error log, whose own rolls repeat nothing", async () => {
+    const log = casePath('run.ndjson');
+    const errorLog = casePath('run.error.ndjson');
+    const producer = rotatingProducer(log, { maxBytes: 2000, maxFiles: 100 });
+    producer.start('ws', 'wf');
+    producer.runPlan(SMALL_PLAN);
+    for (let index = 0; index < 30; index += 1) {
+      producer.bootstrapError('resolve', 'x'.repeat(100));
+    }
+    await producer.close();
+
+    expect(segmentIndexListOf(errorLog).length).toBeGreaterThan(1);
+    expect(new Set(kindListOf(allLinesOf(errorLog)))).toEqual(new Set(['bootstrap.error']));
+    // One original, then one per roll of the main log and none for the error log's.
+    expect(kindListOf(allLinesOf(log)).filter((kind) => kind === 'run.plan')).toHaveLength(
+      segmentIndexListOf(log).length,
+    );
+  });
+
+  it("keeps the stdout stream byte-for-byte the log file's own lines", async () => {
+    const log = casePath('run.ndjson');
+    const stdoutPath = casePath('stdout.txt');
+    const fd = fsSync.openSync(stdoutPath, 'a');
+    const producer = rotatingProducer(
+      log,
+      { maxBytes: 2000, maxFiles: 100 },
+      { observer: createNdjsonStdoutSink({}, fd) },
+    );
+    producer.start('ws', 'wf');
+    producer.runPlan(SMALL_PLAN);
+    logMarked(producer, 0, 30);
+    producer.end('ok');
+    await producer.close();
+    fsSync.closeSync(fd);
+
+    const segmentTextList = segmentIndexListOf(log).map((index) =>
+      fsSync.readFileSync(segmentPathFor(log, index), 'utf-8'),
+    );
+    expect(segmentTextList.length).toBeGreaterThan(2);
+    expect(segmentTextList.at(-1)).toContain('"run.plan"');
+    expect(fsSync.readFileSync(stdoutPath, 'utf-8')).toBe(segmentTextList.join(''));
   });
 });

@@ -23,6 +23,7 @@ import {
   collectStorageBindingList,
   validateWorkflowType,
   validateResolvedWorkflow,
+  validateCoTransactionalStore,
   validateStorageBoundaries,
   validateStorageSizes,
   validateSeedData,
@@ -45,7 +46,6 @@ function baseDocument(): Record<string, unknown> {
     kind: 'Workflow',
     formatVersion: '1.0',
     name: 'example',
-    plugins: { '@rawbox/rawbox-plugin-default': '^1.0.0' },
     // `sleep_ms` is seeded because the step below reads it, and a key that no
     // step writes and no seed sets is rejected. A base document every other
     // case is spliced from has to be valid on its own.
@@ -57,6 +57,7 @@ function baseDocument(): Record<string, unknown> {
       {
         label: 'sleep-step',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'sleep_ms' },
         outputs: { timestamp: 'sleep_done_at' },
@@ -75,6 +76,7 @@ function baseResolved(): ResolvedWorkflow {
         definitionLocation: {
           contractRegistryHash: 'hash-0',
           definitionPath: './time/sleep.definition.js',
+          contractRegistryPath: '/plugins/contract-registry.js',
         },
         storageLocation: {
           input: { ms: { key: 'sleep_ms', strategy: KV } },
@@ -92,14 +94,33 @@ function baseResolved(): ResolvedWorkflow {
 // ---------------------------------------------------------------------------
 
 describe('validateWorkflowType', () => {
-  it('accepts the YAML fixture', async () => {
-    const result = validateWorkflowType(await loadFixture('example.workflow.yaml'));
-    expect(result.isOk()).toBe(true);
+  it('accepts the YAML fixture, and refuses it once a step list is not a list', async () => {
+    const document = await loadFixture('example.workflow.yaml');
+
+    expect(validateWorkflowType(document)._unsafeUnwrap()).toBe(document);
+
+    const broken = { ...(document as object), steps: 'not-a-list' };
+    expect(validateWorkflowType(broken)._unsafeUnwrapErr().message).toContain(
+      'Workflow validation failed',
+    );
   });
 
   it('accepts the JSON fixture — the schema is over the parsed data model', async () => {
-    const result = validateWorkflowType(await loadFixture('example.workflow.json'));
-    expect(result.isOk()).toBe(true);
+    const document = await loadFixture('example.workflow.json');
+
+    expect(validateWorkflowType(document)._unsafeUnwrap()).toBe(document);
+
+    const broken = { ...(document as object), steps: 'not-a-list' };
+    expect(validateWorkflowType(broken).isErr()).toBe(true);
+  });
+
+  it('returns the accepted document as the workflow', async () => {
+    const document = await loadFixture('example.workflow.yaml');
+
+    const workflow = validateWorkflowType(document)._unsafeUnwrap();
+
+    expect(workflow).toBe(document);
+    expect(workflow?.name).toBe((document as { name: string }).name);
   });
 
   it('rejects a document with no `kind:` and says what was expected', async () => {
@@ -172,7 +193,7 @@ describe('validateWorkflowType', () => {
 
   it('reports schema violations once the document is identified as a workflow', () => {
     const document = baseDocument();
-    delete document.plugins;
+    delete document.steps;
 
     const result = validateWorkflowType(document);
 
@@ -205,6 +226,7 @@ describe('validateWorkflowType — a { value: … } input is rejected', () => {
         {
           ...(label === undefined ? {} : { label }),
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'control-flow/branch',
           inputs: { condition: 'is_ready', [field]: { value } },
         },
@@ -287,6 +309,7 @@ describe('validateWorkflowType — a { value: … } input is rejected', () => {
       steps: [
         {
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           outputs: { timestamp: { value: 1 } },
         },
@@ -312,13 +335,21 @@ describe('validateWorkflowType — a { value: … } input is rejected', () => {
         {
           label: 'check-ready',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'control-flow/branch',
           inputs: { condition: 'is_ready', thenLabel: 'then_label' },
         },
       ],
     };
 
-    expect(validateWorkflowType(document).isOk()).toBe(true);
+    expect(validateWorkflowType(document)._unsafeUnwrap()).toBe(document);
+
+    // Near miss: a control-flow step may not declare `outputs:`.
+    const withOutputs = {
+      ...document,
+      steps: [{ ...document.steps[0]!, outputs: { result: 'is_ready' } }],
+    };
+    expect(validateWorkflowType(withOutputs).isErr()).toBe(true);
   });
 });
 
@@ -350,14 +381,22 @@ describe('validateWorkflowType — how timeoutMs is spelled', () => {
   }
 
   it('accepts a whole number of milliseconds and the `unbounded` literal', () => {
-    expect(validateWorkflowType(withTimeout(30_000)).isOk()).toBe(true);
-    expect(validateWorkflowType(withTimeout('unbounded')).isOk()).toBe(true);
-    expect(validateWorkflowType(withTimeout(1)).isOk()).toBe(true);
-    expect(validateWorkflowType(withTimeout(2147483647)).isOk()).toBe(true);
+    for (const timeoutMs of [30_000, 'unbounded', 1, 2147483647]) {
+      const workflow = validateWorkflowType(withTimeout(timeoutMs))._unsafeUnwrap();
+      expect(workflow.steps[0]?.timeoutMs).toBe(timeoutMs);
+    }
+
+    // The values one step either side of the accepted range are refused.
+    expect(errorOf(withTimeout(0))).toContain('is 0');
+    expect(errorOf(withTimeout(2147483648))).toContain('exceeds the maximum of 2147483647');
   });
 
   it('accepts a step that declares nothing — absence inherits the contract', () => {
-    expect(validateWorkflowType(baseDocument()).isOk()).toBe(true);
+    const workflow = validateWorkflowType(baseDocument())._unsafeUnwrap();
+
+    expect(workflow.steps[0]).not.toHaveProperty('timeoutMs');
+    // Written but empty, it is a spelling error rather than an absence.
+    expect(errorOf(withTimeout(null))).toContain('is null');
   });
 
   it('rejects 0 and says why it is not "no bound"', () => {
@@ -388,8 +427,6 @@ describe('validateWorkflowType — how timeoutMs is spelled', () => {
         'kind: Workflow',
         'formatVersion: "1.0"',
         'name: example',
-        'plugins:',
-        '  "@rawbox/rawbox-plugin-default": "^1.0.0"',
         'storage:',
         '  defaultStrategy:',
         '    name: lmdb-kv',
@@ -400,6 +437,7 @@ describe('validateWorkflowType — how timeoutMs is spelled', () => {
         'steps:',
         '  - label: sleep-step',
         '    plugin: "@rawbox/rawbox-plugin-default"',
+        '    specifier: "^1.0.0"',
         '    operation: time/sleep',
         '    timeoutMs:',
         '    inputs:',
@@ -592,14 +630,29 @@ describe('validateWorkflowType — a field from the other strategy', () => {
     // Both LMDB strategies share one store (`validateCoTransactionalStore`,
     // FORMAT.md, "Strategies"), so one document exercises both and asserts that
     // every field is accepted on the strategy that owns it.
-    expect(
-      validateWorkflowType(
-        withStrategies({
-          queue_items: { name: 'lmdb-fifo', queueSizeMax: 4, valueSizeMax: 1900 },
-          plain_key: { name: 'lmdb-kv', valueSizeMax: 1900 },
-        }),
-      ).isOk(),
-    ).toBe(true);
+    const workflow = validateWorkflowType(
+      withStrategies({
+        queue_items: { name: 'lmdb-fifo', queueSizeMax: 4, valueSizeMax: 1900 },
+        plain_key: { name: 'lmdb-kv', valueSizeMax: 1900 },
+      }),
+    )._unsafeUnwrap();
+
+    expect(workflow.storage.keys?.queue_items?.strategy).toEqual({
+      name: 'lmdb-fifo',
+      queueSizeMax: 4,
+      valueSizeMax: 1900,
+    });
+    expect(workflow.storage.keys?.plain_key?.strategy?.name).toBe('lmdb-kv');
+
+    // The same two blocks with the fields swapped are each refused.
+    const swapped = errorOf(
+      withStrategies({
+        queue_items: { name: 'lmdb-fifo', queueSizeMax: 4, valueSizeMax: 1900 },
+        plain_key: { name: 'lmdb-kv', valueSizeMax: 1900, queueSizeMax: 4 },
+      }),
+    );
+    expect(swapped).toContain('storage.keys.plain_key.strategy sets "queueSizeMax"');
+    expect(swapped).not.toContain('storage.keys.queue_items');
   });
 
   it('rejects unknown strategy names through schema validation', () => {
@@ -630,6 +683,7 @@ describe('validateWorkflowType — structural storage boundaries', () => {
   const step = () => ({
     label: 's',
     plugin: '@rawbox/rawbox-plugin-default',
+    specifier: '^1.0.0',
     operation: 'time/sleep',
     inputs: {} as Record<string, unknown>,
     outputs: {} as Record<string, unknown>,
@@ -660,7 +714,14 @@ describe('validateWorkflowType — structural storage boundaries', () => {
     const s = step();
     s.inputs = { ms: { key: 'k', workflow: 'upstream-workflow' } };
 
-    expect(validateWorkflowType(withStep(s)).isOk()).toBe(true);
+    const workflow = validateWorkflowType(withStep(s))._unsafeUnwrap();
+    expect(workflow.steps[0]?.inputs).toEqual({
+      ms: { key: 'k', workflow: 'upstream-workflow' },
+    });
+
+    // `workspace:` beside it is the one thing that is not.
+    s.inputs = { ms: { key: 'k', workflow: 'upstream-workflow', workspace: 'w' } };
+    expect(validateWorkflowType(withStep(s)).isErr()).toBe(true);
   });
 
   it('rejects a stray `strategy:` on a location — strategy belongs to the key table', () => {
@@ -726,6 +787,19 @@ describe('validateStorageSizes', () => {
     for (const name of ['example.workflow.yaml', 'example.workflow.json']) {
       const document = (await loadFixture(name)) as Workflow;
       expect(validateStorageSizes(document).isOk()).toBe(true);
+
+      // The same document with one seed far past valueSizeMax is refused, so
+      // acceptance above is the size rules running, not their absence.
+      const oversized = {
+        ...document,
+        storage: {
+          ...document.storage,
+          keys: { ...document.storage.keys, huge: { seed: 'x'.repeat(5000) } },
+        },
+      } as Workflow;
+      expect(validateStorageSizes(oversized)._unsafeUnwrapErr().message).toContain(
+        'storage.keys.huge.seed',
+      );
     }
   });
 
@@ -738,6 +812,14 @@ describe('validateStorageSizes', () => {
     );
 
     expect(result.isOk()).toBe(true);
+
+    // Near miss: the same seed, one that no longer fits.
+    expect(
+      errorOf({
+        defaultStrategy: kv(1900),
+        keys: { sleep_ms: { seed: 500 }, greeting: { seed: 'h'.repeat(2000) } },
+      }),
+    ).toContain('storage.keys.greeting.seed');
   });
 
   it('T10: rejects an over-limit seed value, naming the key and both sizes', () => {
@@ -834,6 +916,14 @@ describe('validateStorageSizes', () => {
         }) as unknown as Workflow,
       ).isOk(),
     ).toBe(true);
+
+    // The one thing that is not a list is refused, so `[]` is accepted as a list.
+    expect(
+      errorOf({
+        defaultStrategy: kv(1900),
+        keys: { q: { strategy: fifo(1000, 1900), seed: 'not-a-list' } },
+      }),
+    ).toContain('storage.keys.q.seed is');
   });
 
   it('leaves an lmdb-kv seed free to be any shape — the rule is the strategy’s', () => {
@@ -845,6 +935,14 @@ describe('validateStorageSizes', () => {
         }) as unknown as Workflow,
       ).isOk(),
     ).toBe(true);
+
+    // The same scalar under lmdb-fifo is refused: the strategy decides.
+    expect(
+      errorOf({
+        defaultStrategy: kv(1900),
+        keys: { not_a_queue: { strategy: fifo(1000, 1900), seed: 5 } },
+      }),
+    ).toContain('storage.keys.not_a_queue.seed is');
   });
 
   // -- The list length against the ring's usable capacity --------------------
@@ -911,6 +1009,14 @@ describe('validateStorageSizes', () => {
         }) as unknown as Workflow,
       ).isOk(),
     ).toBe(true);
+
+    // One element that no longer fits is refused, whatever the others weigh.
+    expect(
+      errorOf({
+        defaultStrategy: kv(1900),
+        keys: { q: { strategy: fifo(1000, 100), seed: [item, 'x'.repeat(100)] } },
+      }),
+    ).toContain('storage.keys.q.seed');
   });
 
   it('reports the over-limit element by index, with the per-element rationale', () => {
@@ -1096,6 +1202,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'sleep-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'sleep_ms' },
           outputs: { timestamp: 'k'.repeat(RAWBOX_KEY_SIZE_MAX + 1) },
@@ -1120,6 +1227,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'drain-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: {
             prev: {
@@ -1135,6 +1243,13 @@ describe('validateStorageSizes', () => {
     // only reads it, and the workflow that declares it is where it must be
     // checked and charged.
     expect(validateStorageSizes(document as unknown as Workflow).isOk()).toBe(true);
+
+    // Bare, the same over-long key is this workflow's own and is refused.
+    const bare = {
+      ...document,
+      steps: [{ ...document.steps[0]!, inputs: { prev: 'k'.repeat(RAWBOX_KEY_SIZE_MAX + 1) } }],
+    };
+    expect(validateStorageSizes(bare as unknown as Workflow).isErr()).toBe(true);
   });
 
   // -- The key character set -------------------------------------------------
@@ -1194,6 +1309,11 @@ describe('validateStorageSizes', () => {
         }) as unknown as Workflow,
       ).isOk(),
     ).toBe(true);
+
+    // One character past the set is refused, so the set is what is checked.
+    expect(
+      errorOf({ defaultStrategy: kv(1900), keys: { [`${key}!`]: { seed: 1 } } }),
+    ).toContain('contains "!"');
   });
 
   it('checks the character set of a key bound only by a step, too', () => {
@@ -1204,6 +1324,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'sleep-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'sleep_ms' },
           outputs: { timestamp: 'slept/at' },
@@ -1227,6 +1348,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'drain-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { prev: { key: 'their/key', workflow: 'upstream-workflow' } },
         },
@@ -1234,6 +1356,15 @@ describe('validateStorageSizes', () => {
     };
 
     expect(validateStorageSizes(document as unknown as Workflow).isOk()).toBe(true);
+
+    // Without `workflow:` the same key is this workflow's own and is refused.
+    const bare = {
+      ...document,
+      steps: [{ ...document.steps[0]!, inputs: { prev: 'their/key' } }],
+    };
+    expect(
+      validateStorageSizes(bare as unknown as Workflow)._unsafeUnwrapErr().message,
+    ).toContain('contains "/"');
   });
 
   // -- A key read but never written ------------------------------------------
@@ -1254,6 +1385,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'reader',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: key },
         },
@@ -1325,6 +1457,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'drain-step',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { prev: { key: 'upstream_result', workflow: 'upstream-workflow' } },
         },
@@ -1334,6 +1467,15 @@ describe('validateStorageSizes', () => {
     // That key is `upstream-workflow`'s to write. Flagging it would reject a
     // legitimate document.
     expect(validateStorageSizes(document as unknown as Workflow).isOk()).toBe(true);
+
+    // The same read with no `workflow:` is this workflow's own, and is flagged.
+    const bare = {
+      ...document,
+      steps: [{ ...document.steps[0]!, inputs: { prev: 'upstream_result' } }],
+    };
+    expect(
+      validateStorageSizes(bare as unknown as Workflow)._unsafeUnwrapErr().message,
+    ).toContain('reads storage key "upstream_result"');
   });
 
   it('does not flag a key read at step 1 and written at step 5 — order is not analysed', () => {
@@ -1344,18 +1486,21 @@ describe('validateStorageSizes', () => {
         {
           label: 'read-first',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'accumulator' },
         },
         ...['b', 'c', 'd'].map((label) => ({
           label,
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: {},
         })),
         {
           label: 'write-last',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           outputs: { timestamp: 'accumulator' },
         },
@@ -1365,6 +1510,12 @@ describe('validateStorageSizes', () => {
     // Fails on the first run and works thereafter: a legitimate pattern for
     // state that accumulates across runs, so no order analysis is attempted.
     expect(validateStorageSizes(document as unknown as Workflow).isOk()).toBe(true);
+
+    // Remove the write and the same read has nothing behind it.
+    const unwritten = { ...document, steps: document.steps.slice(0, -1) };
+    expect(
+      validateStorageSizes(unwritten as unknown as Workflow)._unsafeUnwrapErr().message,
+    ).toContain('reads storage key "accumulator"');
   });
 
   it('counts an `errors:` binding as a write, like an `outputs:` one', () => {
@@ -1375,6 +1526,7 @@ describe('validateStorageSizes', () => {
         {
           label: 'reader',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'last_error' },
           errors: { message: 'last_error' },
@@ -1383,6 +1535,14 @@ describe('validateStorageSizes', () => {
     };
 
     expect(validateStorageSizes(document as unknown as Workflow).isOk()).toBe(true);
+
+    const withoutErrors = {
+      ...document,
+      steps: [{ ...document.steps[0]!, errors: undefined }],
+    };
+    expect(
+      validateStorageSizes(withoutErrors as unknown as Workflow)._unsafeUnwrapErr().message,
+    ).toContain('reads storage key "last_error"');
   });
 
   it('reports one line per unwritten key, not one per binding that reads it', () => {
@@ -1393,12 +1553,14 @@ describe('validateStorageSizes', () => {
         {
           label: 'first',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'missing' },
         },
         {
           label: 'second',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'missing' },
         },
@@ -1421,6 +1583,7 @@ describe('validateStorageSizes', () => {
       steps: [
         {
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: { ms: 'missing' },
         },
@@ -1465,18 +1628,28 @@ describe('validateWorkflowType — every key in one store', () => {
     // one `transactionSync` writes both — so a cell beside a queue is
     // co-transactional and must not be reported. This is the false positive a
     // per-strategy identity would produce.
+    const document = withStorage({
+      defaultStrategy: kv,
+      keys: {
+        queue_items: { strategy: fifo, seed: ['a', 'b'] },
+        plain_key: { strategy: kv },
+        sleep_ms: { seed: 500 },
+      },
+    });
+
+    expect(validateWorkflowType(document)._unsafeUnwrap()).toBe(document);
+
+    // A queue field on the cell is the one thing wrong with this near miss.
     expect(
-      validateWorkflowType(
-        withStorage({
-          defaultStrategy: kv,
-          keys: {
-            queue_items: { strategy: fifo, seed: ['a', 'b'] },
-            plain_key: { strategy: kv },
-            sleep_ms: { seed: 500 },
-          },
-        }),
-      ).isOk(),
-    ).toBe(true);
+      errorOf({
+        defaultStrategy: kv,
+        keys: {
+          queue_items: { strategy: fifo, seed: ['a', 'b'] },
+          plain_key: { strategy: { ...kv, queueSizeMax: 8 } },
+          sleep_ms: { seed: 500 },
+        },
+      }),
+    ).toContain('storage.keys.plain_key.strategy sets "queueSizeMax"');
   });
 
   it('does not reach a { key, workflow } cross-workflow read', () => {
@@ -1492,6 +1665,7 @@ describe('validateWorkflowType — every key in one store', () => {
         {
           label: 'read-upstream',
           plugin: '@rawbox/rawbox-plugin-default',
+          specifier: '^1.0.0',
           operation: 'time/sleep',
           inputs: {
             ms: 'sleep_ms',
@@ -1504,7 +1678,22 @@ describe('validateWorkflowType — every key in one store', () => {
       ],
     };
 
-    expect(validateWorkflowType(document).isOk()).toBe(true);
+    expect(validateWorkflowType(document)._unsafeUnwrap()).toBe(document);
+
+    // The same document with the foreign read made local needs a seed or a
+    // writer, and has neither.
+    const local = {
+      ...document,
+      steps: [
+        {
+          ...document.steps[0]!,
+          inputs: { ms: 'sleep_ms', other: 'their_cache' },
+        },
+      ],
+    };
+    expect(
+      validateStorageSizes(local as unknown as Workflow)._unsafeUnwrapErr().message,
+    ).toContain('reads storage key "their_cache"');
   });
 
   it('leaves a document the schema rejects to the schema', () => {
@@ -1761,8 +1950,13 @@ describe('collectBoundStorageKeys', () => {
 // ---------------------------------------------------------------------------
 
 describe('validateResolvedWorkflow', () => {
-  it('accepts a resolved workflow', () => {
+  it('accepts a resolved workflow, and refuses it once a required field is gone', () => {
     expect(validateResolvedWorkflow(baseResolved()).isOk()).toBe(true);
+
+    const { pluginPathList: _removed, ...incomplete } = baseResolved();
+    expect(validateResolvedWorkflow(incomplete)._unsafeUnwrapErr().message).toContain(
+      'Resolved workflow validation failed',
+    );
   });
 
   it('rejects a resolved workflow missing pluginPathList', () => {
@@ -1777,7 +1971,9 @@ describe('validateResolvedWorkflow', () => {
     expect(validateResolvedWorkflow(baseResolved()).isOk()).toBe(true);
     // The same object is *not* a valid authoring document, which is precisely why
     // the two models need separate entry points.
-    expect(validateWorkflowType(baseResolved()).isErr()).toBe(true);
+    expect(validateWorkflowType(baseResolved())._unsafeUnwrapErr().message).toContain(
+      'no "kind:" field',
+    );
   });
 });
 
@@ -1788,6 +1984,15 @@ describe('validateResolvedWorkflow', () => {
 describe('validateStorageBoundaries', () => {
   it('accepts a workflow whose locations stay inside their boundaries', () => {
     expect(validateStorageBoundaries(baseResolved(), 'test-workspace').isOk()).toBe(true);
+
+    // The same workflow with one output pointed at another workspace is refused.
+    const crossing = baseResolved();
+    crossing.stepList[0]!.storageLocation.output = {
+      timestamp: { key: 'k', strategy: KV, workspace: 'other-workspace' },
+    } as never;
+    expect(
+      validateStorageBoundaries(crossing, 'test-workspace')._unsafeUnwrapErr().message,
+    ).toContain('output "timestamp" declares a "workspace" property');
   });
 
   it('accepts a cross-workflow read on an input', () => {
@@ -1797,6 +2002,14 @@ describe('validateStorageBoundaries', () => {
     };
 
     expect(validateStorageBoundaries(workflow, 'test-workspace').isOk()).toBe(true);
+
+    // The same `workflow:` on an output is a write into another workflow.
+    workflow.stepList[0]!.storageLocation.output = {
+      timestamp: { key: 'k', strategy: KV, workflow: 'upstream-workflow' },
+    } as never;
+    expect(
+      validateStorageBoundaries(workflow, 'test-workspace')._unsafeUnwrapErr().message,
+    ).toContain('A step may only write into its own workflow');
   });
 
   it('REJECTS an output that names another workspace', () => {
@@ -1956,6 +2169,155 @@ describe('validateStorageBoundaries', () => {
   });
 });
 
+describe('validateStorageBoundaries — malformed resolved models', () => {
+  const boundaryError = (workflow: unknown, workspace = 'ws'): string =>
+    validateStorageBoundaries(workflow as ResolvedWorkflow, workspace)._unsafeUnwrapErr().message;
+
+  const withLocations = (storageLocation: unknown) =>
+    ({
+      name: 'wf',
+      pluginPathList: [],
+      stepList: [{ label: 'only', storageLocation }],
+    }) as unknown as ResolvedWorkflow;
+
+  it('refuses a step with no storage locations, naming the step', () => {
+    expect(boundaryError(withLocations(undefined))).toBe(
+      'Preflight Check: Storage boundary validation failed:\n' +
+        '  - Step "only" has no storage locations.',
+    );
+  });
+
+  it('refuses a role that is not a record of locations', () => {
+    expect(boundaryError(withLocations({ input: 'nope', output: {}, error: {} }))).toContain(
+      'Step "only": "input" is not a record of storage locations.',
+    );
+  });
+
+  it('accepts a step whose roles are all absent', () => {
+    expect(validateStorageBoundaries(withLocations({}), 'ws').isOk()).toBe(true);
+  });
+
+  it('refuses a location that is not an object', () => {
+    expect(boundaryError(withLocations({ output: { out: 'k' } }))).toContain(
+      'output "out" is not a storage location object.',
+    );
+  });
+
+  it('names the workspace a location crosses into, and says nothing extra for its own', () => {
+    const crossing = withLocations({ input: { a: { key: 'k', workspace: 'other' } } });
+    expect(boundaryError(crossing, 'ws')).toContain(
+      'input "a" declares a "workspace" property (it names workspace "other", but this workflow runs in "ws"). ' +
+        'A step may never read from another workspace',
+    );
+
+    const own = withLocations({ input: { a: { key: 'k', workspace: 'ws' } } });
+    expect(boundaryError(own, 'ws')).toContain('declares a "workspace" property. A step');
+  });
+
+  it('refuses an unknown location property, and an empty cross-workflow name on a read', () => {
+    expect(boundaryError(withLocations({ error: { e: { key: 'k', colour: 'red' } } }))).toContain(
+      'error "e" declares an unknown storage property "colour".',
+    );
+    expect(boundaryError(withLocations({ input: { a: { key: 'k', workflow: '' } } }))).toContain(
+      'input "a" declares an empty "workflow" property; omit it to read from the current workflow.',
+    );
+  });
+
+  it('names the workflow a write points at, and says nothing extra for its own', () => {
+    const other = withLocations({ output: { o: { key: 'k', workflow: 'elsewhere' } } });
+    expect(boundaryError(other)).toContain(
+      '(it names workflow "elsewhere", but this workflow is "wf")',
+    );
+    const own = withLocations({ output: { o: { key: 'k', workflow: 'wf' } } });
+    expect(boundaryError(own)).toContain('declares a "workflow" property. A step may only');
+  });
+});
+
+describe('collectStorageBindingList — tolerance of unvalidated documents', () => {
+  it('skips steps and records that are not objects, and bindings naming no key', () => {
+    expect(
+      collectStorageBindingList({
+        steps: ['x', { inputs: 'nope', outputs: { a: '', b: 7, c: { key: '' }, d: 'kept' } }],
+      }).map((binding) => binding.key),
+    ).toEqual(['kept']);
+  });
+
+  it('returns nothing for a document with no step list', () => {
+    expect(collectStorageBindingList({ steps: 'x' })).toEqual([]);
+    expect(collectStorageBindingList(null)).toEqual([]);
+  });
+
+  it('treats a non-string workflow as declared but unnamed', () => {
+    const [binding] = collectStorageBindingList({
+      steps: [{ inputs: { a: { key: 'k', workflow: 7 } } }],
+    });
+
+    expect(binding).toMatchObject({
+      key: 'k',
+      bindingWorkflow: undefined,
+      crossWorkflow: true,
+    });
+  });
+});
+
+describe('validateCoTransactionalStore — keys in different stores', () => {
+  const lmdb = { name: 'lmdb-kv', valueSizeMax: 100 };
+  const pg = (backend: string) => ({ name: 'pg-kv', backend, valueSizeMax: 100 });
+
+  const documentWith = (keys: Record<string, unknown>, defaultStrategy: unknown = lmdb) =>
+    ({ storage: { defaultStrategy, keys }, steps: [] }) as unknown as Workflow;
+
+  it('accepts several keys on one backend, and a default on that same backend', () => {
+    const document = documentWith(
+      { a: { strategy: pg('main'), seed: 1 }, b: { strategy: pg('main'), seed: 1 } },
+      pg('main'),
+    );
+
+    expect(validateCoTransactionalStore(document).isOk()).toBe(true);
+  });
+
+  it('names both sides, every other key in the divergent store, and the fields to change', () => {
+    const document = documentWith({
+      first: { strategy: pg('main'), seed: 1 },
+      second: { strategy: pg('main'), seed: 1 },
+      local: { seed: 1 },
+    });
+
+    const message = validateCoTransactionalStore(document, 'wf.yaml')._unsafeUnwrapErr().message;
+
+    expect(message).toContain(
+      'storage key "first" and storage key "local" are in different stores.',
+    );
+    expect(message).toContain(
+      'Also resolving to the PostgreSQL database named by backend: "main": "second".',
+    );
+    expect(message).toContain(
+      'change the strategy at storage.keys.first.strategy, or the one at storage.defaultStrategy.',
+    );
+  });
+
+  it('reports one problem per divergent store, not per key', () => {
+    const document = documentWith({
+      a: { strategy: pg('one'), seed: 1 },
+      b: { strategy: pg('two'), seed: 1 },
+    });
+
+    const message = validateCoTransactionalStore(document)._unsafeUnwrapErr().message;
+
+    expect(message.split('are in different stores.')).toHaveLength(3);
+  });
+});
+
+describe('validateCoTransactionalStore — tolerance of unvalidated documents', () => {
+  it.each([
+    ['no storage', {}],
+    ['a storage that is not an object', { storage: 'x' }],
+    ['no default strategy', { storage: { keys: { a: {} } } }],
+  ])('accepts %s without throwing', (_name, document) => {
+    expect(validateCoTransactionalStore(document as unknown as Workflow).isOk()).toBe(true);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // validateSeedData — the seed map, on resolver output
 // ---------------------------------------------------------------------------
@@ -2009,6 +2371,7 @@ describe('validateSeedData', () => {
           definitionLocation: {
             contractRegistryHash: registryHash,
             definitionPath: './sum.definition.js',
+            contractRegistryPath: '/path/to/registry.js',
           },
           storageLocation: {
             input: input ?? {
@@ -2032,6 +2395,16 @@ describe('validateSeedData', () => {
     ]);
 
     expect(validateSeedData(workflow, contractRegistryCache).isOk()).toBe(true);
+
+    // One field wrong is enough to fail, so the pass above is the schemas
+    // being applied: `b` is a string field.
+    const wrong = sumWorkflow([
+      { key: 'key-a', strategy: KV, value: 42 },
+      { key: 'key-b', strategy: KV, value: 7 },
+    ]);
+    expect(
+      validateSeedData(wrong, contractRegistryCache)._unsafeUnwrapErr().message,
+    ).toContain('input field "b"');
   });
 
   it('fails when a seed does not match its input field schema', () => {
@@ -2052,11 +2425,17 @@ describe('validateSeedData', () => {
     ]);
 
     expect(validateSeedData(workflow, contractRegistryCache).isOk()).toBe(true);
+
+    // The same value on a key a step does consume is checked and refused.
+    const consumed = sumWorkflow([{ key: 'key-a', strategy: KV, value: { foo: 'bar' } }]);
+    expect(validateSeedData(consumed, contractRegistryCache).isErr()).toBe(true);
   });
 
   it('returns ok when there is no seed data at all', () => {
     const workflow = sumWorkflow([]);
     expect(validateSeedData(workflow, contractRegistryCache).isOk()).toBe(true);
+    const { seedData: _omitted, ...unseeded } = workflow;
+    expect(validateSeedData(unseeded, contractRegistryCache).isOk()).toBe(true);
   });
 
   it('skips a seed whose matching input reads from another workflow', () => {
@@ -2128,6 +2507,10 @@ describe('validateSeedData', () => {
       expect(validateSeedData(sumWorkflow(queueSeed()), contractRegistryCache).isOk()).toBe(
         true,
       );
+      // One element makes it a seed, and a wrong one is caught.
+      expect(
+        validateSeedData(sumWorkflow(queueSeed(42)), contractRegistryCache).isErr(),
+      ).toBe(true);
     });
   });
 
@@ -2136,6 +2519,9 @@ describe('validateSeedData', () => {
     const emptyCache = new ContractRegistryCache(new Map());
 
     expect(validateSeedData(workflow, emptyCache).isOk()).toBe(true);
+    // With the registry loaded the same seed is a type error, so the pass above
+    // is the skip and not a lenient schema.
+    expect(validateSeedData(workflow, contractRegistryCache).isErr()).toBe(true);
   });
 
   // -------------------------------------------------------------------------
@@ -2162,7 +2548,6 @@ describe('validateSeedData', () => {
         kind: 'Workflow',
         formatVersion: '1.0',
         name: 'test-wf',
-        plugins: { [PLUGIN]: '^1.0.0' },
         storage: {
           defaultStrategy: KV,
           keys: { is_ready: { seed: true }, then_label: { seed: thenLabelSeed } },
@@ -2171,6 +2556,7 @@ describe('validateSeedData', () => {
           {
             label: 'check-ready',
             plugin: PLUGIN,
+            specifier: '^1.0.0',
             operation: 'control-flow/branch',
             inputs: { condition: 'is_ready', thenLabel: 'then_label' },
           },
@@ -2182,7 +2568,7 @@ describe('validateSeedData', () => {
       const result = resolveWorkflow(
         branchDocument(thenLabelSeed),
         contractRegistryCache,
-        { [PLUGIN]: registryHash },
+        { [PLUGIN]: { '^1.0.0': { registryHash, registryPath: '/path/to/registry.js' } } },
       );
       expect(result.isErr() ? result._unsafeUnwrapErr() : '').toBe('');
       return result._unsafeUnwrap();
@@ -2221,7 +2607,7 @@ describe('validateSeedData', () => {
       const resolved = resolveWorkflow(
         document as unknown as Workflow,
         contractRegistryCache,
-        { [PLUGIN]: registryHash },
+        { [PLUGIN]: { '^1.0.0': { registryHash, registryPath: '/path/to/registry.js' } } },
       )._unsafeUnwrap();
 
       const result = validateSeedData(resolved, contractRegistryCache);
@@ -2282,7 +2668,11 @@ describe('collectTimeoutWarnings', () => {
       pluginPathList: [],
       stepList: [
         {
-          definitionLocation: { contractRegistryHash: registryHash, definitionPath },
+          definitionLocation: {
+            contractRegistryHash: registryHash,
+            definitionPath,
+            contractRegistryPath: '/path/to/registry.js',
+          },
           storageLocation: { input: {}, output: {}, error: {} },
           label: 'the-step',
           ...(timeoutMs === undefined ? {} : { timeoutMs }),

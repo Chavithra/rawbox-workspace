@@ -2,6 +2,7 @@ import { Type, type Static } from 'typebox';
 import { err, ok, type Result } from 'neverthrow';
 
 import { StrictObject } from '@rawbox/store';
+import { isPlainObject } from '../utils/guards.js';
 
 // ---------------------------------------------------------------------------
 // `backends:` — how a workspace reaches a store that is not its own LMDB file
@@ -20,7 +21,7 @@ import { StrictObject } from '@rawbox/store';
 // environment's connection details are therefore the workspace's to state, once,
 // and a strategy names an **id** into that map. `backend: main` is a reference,
 // exactly as `plugin: "@rawbox/rawbox-plugin-default"` is a reference into
-// `plugins:` rather than a path.
+// `rawbox.lock` rather than a path.
 //
 // ## The consequence, stated rather than discovered
 //
@@ -84,7 +85,7 @@ export type BackendConnection = Static<typeof BackendConnection>;
  * `backends:` — backend id → connection descriptor.
  *
  * A `Type.Record`, not a `StrictObject`: the *keys* are the author's own ids,
- * exactly as `plugins:` and `storage.keys` are (see `StrictObject`'s note
+ * exactly as `storage.keys` is (see `StrictObject`'s note
  * on why it deliberately does not reach records). The **values** are closed.
  */
 export const BackendMap = Type.Record(Type.String(), BackendConnection);
@@ -313,11 +314,6 @@ export interface BackendReference {
   readonly path: string;
 }
 
-/** True for a value that is a plain object, mirroring `workflow/validation.ts`. */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /**
  * Every `backend:` id a workflow document names, in document order.
  *
@@ -488,11 +484,8 @@ export function collectUnknownBackendProblems(parameters: {
  * so a reader who sees it at run time sees a message they can act on rather
  * than a second, terser wording of the same problem.
  *
- * Nothing calls this yet — no remote store is wired in this version
- * (see `workflow/store-support.ts`, which is what refuses an unwired strategy). It is
- * defined here, next to the diagnostics it shares its wording with, so that the
- * store which does connect reads the map through one function rather than
- * reaching into `Workspace.backends` itself.
+ * The one way to read the map: the run's store router and the CLI's observers
+ * both connect through it.
  *
  * @param parameters.backends - The workspace's `backends:` map, if it has one.
  * @param parameters.backendId - The id a strategy named.

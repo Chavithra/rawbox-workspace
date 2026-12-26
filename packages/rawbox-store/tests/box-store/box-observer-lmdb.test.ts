@@ -53,6 +53,7 @@ interface WriterConfig {
   readonly valueSizeMax?: number;
   readonly payloadBytes?: number;
   readonly batchCount?: number;
+  readonly durationMsMin?: number;
   readonly batchSize?: number;
   readonly sleepMs?: number;
   readonly drainRatio?: number;
@@ -128,12 +129,13 @@ function dataFileSize(rootDirPath: string, workspace: string): number {
   return fs.statSync(path.join(rootDirPath, workspace, 'data.mdb')).size;
 }
 
-const DATA_DIR_PATH = fileURLToPath(new URL('./data/', PACKAGE_ROOT_URL));
+// Other suites run in parallel under `data/`; this one may only wipe its own subtree.
+const DATA_DIR_PATH = fileURLToPath(new URL('./data/test-observer/', PACKAGE_ROOT_URL));
 
 function makeRootDir(label: string): string {
   const rootDirPath = fileURLToPath(
     new URL(
-      `./data/test-observer-${label}-${Date.now()}-${Math.floor(Math.random() * 1e6)}/`,
+      `./data/test-observer/${label}-${Date.now()}-${Math.floor(Math.random() * 1e6)}/`,
       PACKAGE_ROOT_URL,
     ),
   );
@@ -198,9 +200,11 @@ describe('openSync guardrails', () => {
       rootDirUrl(rootDirPath),
     );
 
-    expect(result.isErr()).toBe(true);
-    expect(result._unsafeUnwrapErr()).toContain('never-existed');
-    expect(result._unsafeUnwrapErr()).toContain('data.mdb');
+    const envFolderPath = path.join(rootDirPath, 'never-existed', path.sep);
+    expect(result._unsafeUnwrapErr()).toBe(
+      `No LMDB environment for workspace 'never-existed': ${envFolderPath} has no data.mdb ` +
+        `(nothing has been written to this workspace yet)`,
+    );
 
     // Not incidental. `open()` mkdir -p's its path on the way to failing
     // (lmdb/open.js:138), so an observer that just called it would leave a
@@ -216,8 +220,9 @@ describe('openSync guardrails', () => {
       rootDirUrl(rootDirPath),
     );
 
-    expect(result.isErr()).toBe(true);
-    expect(result._unsafeUnwrapErr()).toContain('data.mdb');
+    expect(result._unsafeUnwrapErr()).toContain(
+      "No LMDB environment for workspace 'half-there'",
+    );
     expect(fs.readdirSync(path.join(rootDirPath, 'half-there'))).toEqual([]);
   });
 
@@ -417,7 +422,9 @@ describe('read-only inspection of a populated workspace', () => {
     expect(queue?.fifo?.tail).toBe(2);
     expect(queue?.fifo?.head).toBe(1); // wrapped: head is behind tail
     expect(queue?.fifo?.ringIndexMax).toBe(3);
-    expect(queue?.valueSizeBytes).toBeGreaterThan(0);
+    // Three elements of two characters, each behind a one-byte header.
+    expect(queue?.valueSizeBytes).toBe(9);
+    expect(queue?.valueSizeMaxBytes).toBe(3);
   });
 
   it('peeks a wrapped FIFO in enqueue order', () => {
@@ -446,8 +453,9 @@ describe('read-only inspection of a populated workspace', () => {
     };
 
     const result = observer.peekSync(foreign);
-    expect(result.isErr()).toBe(true);
-    expect(result._unsafeUnwrapErr()).toContain('paper-trading');
+    expect(result._unsafeUnwrapErr()).toBe(
+      `Location addresses workspace 'paper-trading' but this observer is open on '${WORKSPACE}'`,
+    );
   });
 
   it('keeps no MVCC snapshot pinned between calls', () => {
@@ -537,11 +545,12 @@ describe('read-only inspection of a populated workspace', () => {
     observer.closeSync();
     observer.closeSync();
 
-    expect(observer.peekSync(wrappedQueue())._unsafeUnwrapErr()).toContain(
-      'closed',
-    );
-    expect(observer.listWorkflowsSync()._unsafeUnwrapErr()).toContain('closed');
-    expect(observer.listKeysSync(GRID)._unsafeUnwrapErr()).toContain('closed');
+    const message = `Observer for workspace '${WORKSPACE}' is closed`;
+    expect(observer.peekSync(wrappedQueue())._unsafeUnwrapErr()).toBe(message);
+    expect(observer.peekAllSync(wrappedQueue())._unsafeUnwrapErr()).toBe(message);
+    expect(observer.depthSync(wrappedQueue())._unsafeUnwrapErr()).toBe(message);
+    expect(observer.listWorkflowsSync()._unsafeUnwrapErr()).toBe(message);
+    expect(observer.listKeysSync(GRID)._unsafeUnwrapErr()).toBe(message);
   });
 });
 
@@ -782,7 +791,7 @@ describe('observing a workspace a child process is writing to', () => {
 
       try {
         expect(observer.listWorkflowsSync()._unsafeUnwrap()).toEqual(['first']);
-        expect(observer.listKeysSync('second').isErr()).toBe(true);
+        expect(observer.listKeysSync('second')._unsafeUnwrapErr()).toContain("'second'");
 
         // A workflow's first run is the moment its database comes into
         // existence. An observer attached beforehand — the normal case for a
@@ -907,11 +916,11 @@ describe('interference: a polling observer must not unbound the store', () => {
     drainRatio: 1,
   } as const;
 
-  /** ~20 s of sustained writing at 2 ms per batch. */
-  const SUSTAINED_BATCH_COUNT = 1800;
+  /** Sustained writing: at least this many batches, and at least this long. */
+  const SUSTAINED = { batchCount: 1800, durationMsMin: 15_000 } as const;
 
   /** The pinned arm blows up in seconds; it does not need the full window. */
-  const PINNED_BATCH_COUNT = 300;
+  const PINNED = { batchCount: 300 } as const;
 
   beforeAll(() => {
     rootDirPath = makeRootDir('interference');
@@ -932,7 +941,7 @@ describe('interference: a polling observer must not unbound the store', () => {
 
   async function runArm(
     workspace: string,
-    batchCount: number,
+    length: Pick<WriterConfig, 'batchCount' | 'durationMsMin'>,
     mode: ObserverMode,
   ): Promise<ArmResult> {
     // Warm the environment up first so the measurement window starts from a
@@ -952,7 +961,7 @@ describe('interference: a polling observer must not unbound the store', () => {
       ...WRITER_BASE,
       rootDirPath,
       workspace,
-      batchCount,
+      ...length,
     });
 
     let observer: BoxObserverLmdb | undefined;
@@ -1053,17 +1062,11 @@ describe('interference: a polling observer must not unbound the store', () => {
   it(
     'matches a no-observer control, while a pinned reader does not',
     async () => {
-      const control = await runArm(
-        'arm-control',
-        SUSTAINED_BATCH_COUNT,
-        'none',
-      );
-      const polling = await runArm(
-        'arm-polling',
-        SUSTAINED_BATCH_COUNT,
-        'polling',
-      );
-      const pinned = await runArm('arm-pinned', PINNED_BATCH_COUNT, 'pinned');
+      const [control, polling, pinned] = await Promise.all([
+        runArm('arm-control', SUSTAINED, 'none'),
+        runArm('arm-polling', SUSTAINED, 'polling'),
+        runArm('arm-pinned', PINNED, 'pinned'),
+      ]);
 
       // Printed, not merely asserted: the three figures are the evidence the
       // README's growth claim rests on, and a reviewer should be able to read
@@ -1075,8 +1078,8 @@ describe('interference: a polling observer must not unbound the store', () => {
       );
 
       // The window really was sustained, and really was polled at ~50 ms.
-      expect(control.elapsedMs).toBeGreaterThan(15_000);
-      expect(polling.elapsedMs).toBeGreaterThan(15_000);
+      expect(control.elapsedMs).toBeGreaterThanOrEqual(SUSTAINED.durationMsMin);
+      expect(polling.elapsedMs).toBeGreaterThanOrEqual(SUSTAINED.durationMsMin);
       expect(polling.polls).toBeGreaterThan(200);
 
       // A churned ring reaches a steady state: the control does not grow.

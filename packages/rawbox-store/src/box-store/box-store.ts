@@ -7,6 +7,14 @@ export interface BoxTransactionBatch {
   readonly puts?: readonly Box<unknown>[];
   /** Named locations to read after `puts` have been applied. */
   readonly gets?: Readonly<Record<string, BoxLocation>>;
+  /**
+   * Optional boxes derived synchronously from the values returned by `gets`
+   * and written inside the SAME atomic transaction. If any post-get write
+   * fails, the entire transaction (including `puts` and FIFO pops in `gets`)
+   * is rolled back. Every target workflow should already be referenced by
+   * `puts` or `gets`.
+   */
+  readonly afterGets?: (got: Readonly<Record<string, unknown>>) => readonly Box<unknown>[];
 }
 
 export interface BoxStore {

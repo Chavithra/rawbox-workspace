@@ -1,18 +1,20 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { pruneOptionsFromResolvedLogs, pruneRuns } from '../src/runs/prune.js';
-import { segmentPathFor } from '../src/workspace/log-segments.js';
-import { listRegistryEntries, registryFilePathFor, runsDirFor } from '../src/runs/registry-io.js';
-import { START_TIME_TOLERANCE_MS, type ProbeFn, type ProcessProbe } from '../src/runs/pid-probe.js';
+import { segmentPathFor } from '@rawbox/runner';
+import { START_TIME_TOLERANCE_MS, type ProbeFn, type ProcessProbe } from '@rawbox/runner';
 import {
+  listRegistryEntries,
+  registryFilePathFor,
+  runsDirFor,
   RUN_REGISTRY_FORMAT,
   RUN_STATUS,
   type RunRegistryEntry,
   type RunStatus,
-} from '../src/runs/types.js';
+} from '@rawbox/runner/observe';
 import {
   DEFAULT_PRUNE_KEEP,
   resolveLogsConfig,
@@ -704,5 +706,34 @@ describe('pruneRuns — rotation-aware defaults (resolveLogsConfig → pruneOpti
       'run-3-------',
       'run-4-------',
     ]);
+  });
+});
+
+describe('pruneRuns — a deletion that fails', () => {
+  it('reports the failure, does not count the run as pruned, and still prunes the others', async () => {
+    const targetFolder = path.join(rootDir, 'delete-fails');
+    const now = Date.now();
+    await makeRun(targetFolder, 'run-stuck', isoAt(300, now), 10);
+    await makeRun(targetFolder, 'run-gone', isoAt(200, now), 10);
+    await makeRun(targetFolder, 'run-newest', isoAt(1, now), 10);
+
+    const realRm = fs.rm.bind(fs);
+    const rmSpy = vi.spyOn(fs, 'rm').mockImplementation(async (target, rmOptions) => {
+      if (String(target).includes('run-stuck')) {
+        throw new Error('EBUSY: resource busy');
+      }
+      return realRm(target, rmOptions);
+    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      const result = await pruneRuns(targetFolder, { keep: 1 });
+
+      expect(result.prunedList.map((pruned) => pruned.runId)).toEqual(['run-gone']);
+      expect(errorSpy).toHaveBeenCalledWith('[rawbox] failed to prune run "run-stuck": EBUSY: resource busy');
+    } finally {
+      rmSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });

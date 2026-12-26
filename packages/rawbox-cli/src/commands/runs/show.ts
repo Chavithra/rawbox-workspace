@@ -7,16 +7,21 @@
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
 
-import { getErrorMessage } from '../../utils/error.js';
-import { classifyDisplayStatus } from '../../runs/classify.js';
-import { colourStatus, formatAge, formatDurationMs } from '../../runs/format.js';
-import { summarizeRunLog } from '../../runs/log-summary.js';
-import type { ProbeFn } from '../../runs/pid-probe.js';
-import { probeProcess } from '../../runs/pid-probe.js';
-import { readRegistryEntry } from '../../runs/registry-io.js';
-import { findRunRegistryFile } from '../../runs/scan.js';
+import {
+  classifyDisplayStatus,
+  formatDurationMs,
+  summarizeRunLog,
+  type RunLogSummary,
+  type DisplayStatus,
+  type RunRegistryEntry,
+} from '@rawbox/runner/observe';
+import { colourStatus, formatAge } from '../../runs/format.js';
+import type { ProbeFn } from '@rawbox/runner';
+import { probeProcess } from '@rawbox/runner';
+import { loadRunEntry } from '../../runs/scan.js';
+import type { ExitCode } from '../../utils/exit.js';
 
-export interface RunsShowOptions {
+interface RunsShowOptions {
   output?: 'text' | 'json';
   probe?: ProbeFn;
   cwd?: string;
@@ -25,40 +30,32 @@ export interface RunsShowOptions {
 export async function runsShowCommand(
   runId: string,
   options: RunsShowOptions = {},
-): Promise<void> {
+): Promise<ExitCode> {
   const cwd = options.cwd ?? process.cwd();
   const probe = options.probe ?? probeProcess;
 
-  let registryFilePath: string | undefined;
-  try {
-    registryFilePath = await findRunRegistryFile(runId, cwd);
-  } catch (error) {
-    p.log.error(pc.red(`Failed to search for run "${runId}": ${getErrorMessage(error)}`));
-    process.exit(1);
-    return;
+  const entryResult = await loadRunEntry(runId, cwd);
+  if (entryResult.isErr()) {
+    p.log.error(pc.red(entryResult.error));
+    return 1;
   }
-
-  if (registryFilePath === undefined) {
-    p.log.error(pc.red(`No run registry entry found for "${runId}" under ${cwd}.`));
-    process.exit(1);
-    return;
-  }
-
-  const entry = await readRegistryEntry(registryFilePath);
-  if (entry === undefined) {
-    p.log.error(pc.red(`Run registry entry "${registryFilePath}" could not be read.`));
-    process.exit(1);
-    return;
-  }
+  const entry = entryResult.value;
 
   const displayStatus = classifyDisplayStatus(entry, probe);
   const summary = await summarizeRunLog(entry.log_path, entry.error_log_path);
 
   if (options.output === 'json') {
     console.log(JSON.stringify({ entry: { ...entry, displayStatus }, summary }, null, 2));
-    return;
+    return 0;
   }
 
+  printEntry(entry, displayStatus);
+  console.log('');
+  printLogSummary(summary);
+  return 0;
+}
+
+function printEntry(entry: RunRegistryEntry, displayStatus: DisplayStatus): void {
   console.log(`run           ${entry.run_id}`);
   console.log(`workspace     ${entry.workspace}`);
   console.log(`workflow      ${entry.workflow}`);
@@ -79,8 +76,9 @@ export async function runsShowCommand(
   if (entry.error !== undefined) {
     console.log(pc.red(`error         ${entry.error.message}`));
   }
+}
 
-  console.log('');
+function printLogSummary(summary: RunLogSummary): void {
   console.log(`log events    ${summary.totalEvents} total${summary.readable ? '' : ' (log not readable)'}`);
   for (const [kind, count] of Object.entries(summary.eventCounts)) {
     console.log(`  ${kind.padEnd(18)} ${count}`);

@@ -3,21 +3,17 @@ import path from 'node:path';
 import { Type, type Static } from 'typebox';
 import { err, ok, type Result } from 'neverthrow';
 
-import { descriptorFor, type BoxStrategy } from '@rawbox/store';
-
-import {
-  checkFifoSeedIsList,
-  checkFifoSeedLength,
-  checkValueSize,
-} from '../workflow/validation.js';
+import { collectSeedValueProblems } from '../workflow/validation.js';
 import { keyPath, resolveKeyTable } from '../workflow/key-table.js';
-import type { ResolvedStorageKey } from '../workflow/key-table.js';
+import type { ResolvedStorageKey, StorageKeyOwner } from '../workflow/key-table.js';
 import type {
   Storage,
   StorageKeyRecord,
   Workflow,
 } from '../workflow/workflow-types.js';
 import { resolveWorkspaceWorkflowPath } from './workflow-path.js';
+import { isPlainObject } from '../utils/guards.js';
+import { DETAIL } from '../workflow/validation-text.js';
 
 // ---------------------------------------------------------------------------
 // `seedOverrides:` — how a workspace replaces a workflow's starting values
@@ -76,19 +72,13 @@ import { resolveWorkspaceWorkflowPath } from './workflow-path.js';
 // keyed by the **path**, the identifier `workflowPathList` already uses, and
 // resolved the same way it is ({@link resolveWorkspaceWorkflowPath}).
 //
-// ### Why not the workflow's `name:` — the failure that keying bought
+// ### Why not the workflow's `name:`
 //
-// It was keyed by `name:` and that was wrong, for a reason worth stating
-// rather than rediscovering. A workspace lists workflows by *path*; a
-// workflow's *name* lives inside a **different file**. Keying by name put a
-// second identifier into the workspace document pointing at a value the
-// workspace cannot see, so "does this block name a workflow that exists" was
-// answerable only by a command holding every workflow document — which meant
-// `workspace verify` alone. Every other entry point,
-// {@link seedOverrideLayerFor} included, returned "no layer" for a name it did
-// not recognise, so `rawbox-cli run <flow>` with a misspelt block **silently
-// used the workflow's own seed**: a wrong value, on every run, with no
-// diagnostic anywhere.
+// A workspace lists workflows by *path*; a workflow's *name* lives inside a
+// **different file**. Keyed by name, "does this block name a workflow that
+// exists" is answerable only by a command holding every workflow document, so a
+// `rawbox-cli run <flow>` with a misspelt block would **silently use the
+// workflow's own seed**.
 //
 // Keyed by path, the same question is answerable from `workflowPathList` in
 // the same document. So {@link collectSeedOverridePathProblems} runs wherever
@@ -133,14 +123,6 @@ import { resolveWorkspaceWorkflowPath } from './workflow-path.js';
 // ---------------------------------------------------------------------------
 
 /**
- * The same continuation indent every storage diagnostic in
- * `workflow/validation.ts` uses for the extra lines of one problem, so an
- * override's diagnostic sits in a `verify` report indistinguishably from the
- * workflow's own.
- */
-const DETAIL = '\n    ';
-
-/**
  * One workflow's overrides — storage key → the value that key starts with.
  *
  * `Type.Unknown()` for exactly the reason a `storage.keys` entry's `seed` is
@@ -158,7 +140,7 @@ export type SeedOverrideRecord = Static<typeof SeedOverrideRecord>;
  *
  * A `Type.Record` of records, not a `StrictObject`: both levels of key are the
  * author's own strings — a `workflowPathList` entry and their own storage keys
- * — exactly as `plugins:`, `backends:` and `storage.keys` are (see
+ * — exactly as `backends:` and `storage.keys` are (see
  * `StrictObject`'s note on why it deliberately does not reach records). The
  * outer key is checked by {@link collectSeedOverridePathProblems} rather than
  * by the schema, because "is this one of the paths this document lists" is a
@@ -208,17 +190,13 @@ export interface SeedOverrideLayer {
   readonly source: string;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /**
  * The one sentence that states the keying rule, appended to every diagnostic
  * about an outer key. One constant rather than a phrase per message so the
  * three entry points that now report these ({@link seedOverrideLayerFor}'s
  * callers: `run-workflow.ts`, `workflow verify`, `workspace verify`) cannot
  * drift into three dialects of one rule — the same reasoning
- * {@link collectOverrideShapeProblems} gives for reusing the shared size
+ * {@link collectSeedValueProblems} gives for reusing the shared size
  * checks.
  */
 const KEYING_RULE =
@@ -272,15 +250,10 @@ function resolveOverrideBlockList(
  * written `workflows/a.yaml` against a `workflowPathList` entry
  * `./workflows/a.yaml` is the same workflow rather than a near miss.
  *
- * ## `undefined` here is no longer "no diagnostic"
- *
- * It still returns `undefined` when no block matches, but that is now only ever
- * one of two things: the workspace declares no block for this workflow (which
- * is the ordinary case), or it declares one matching nothing — and *that* case
- * is a document error {@link collectSeedOverridePathProblems} reports at the
- * same entry point, before this layer is ever applied. There is no longer a
- * state in which a misspelt block silently leaves the workflow's own seed in
- * place, which is the whole point of keying by path (see the module note).
+ * `undefined` means no block matches. Either the workspace declares none for
+ * this workflow, which is the ordinary case, or it declares one matching
+ * nothing — a document error {@link collectSeedOverridePathProblems} reports at
+ * the same entry point, before this layer is ever applied.
  *
  * @param parameters.seedOverrides - The workspace's block, if it has one.
  * @param parameters.workflowPath - The running/verifying workflow's own source
@@ -289,7 +262,7 @@ function resolveOverrideBlockList(
  *   the base every path in that document resolves against. `undefined` for a
  *   workspace with no document at all (an in-memory `WorkspaceSource` built by
  *   `--workspace-name`): there is no path base, so there is no block to select
- *   and no layer, exactly as before.
+ *   and no layer.
  * @param parameters.source - How the workspace document is named in a
  *   diagnostic (its path, or `run-workflow.ts`'s `workspaceLabel` for one that
  *   has none).
@@ -328,16 +301,14 @@ export function seedOverrideLayerFor(parameters: {
  * Every `seedOverrides:` key that names no workflow this workspace lists, plus
  * every pair of keys that name the *same* workflow twice.
  *
- * **The check the keying change exists to make possible.** Both questions are
- * answerable from `workflowPathList` in the same document, so this runs
- * wherever the workspace document is loaded — `runWorkflowInstance`,
- * `workflow verify` and `workspace verify` — rather than at the single command
- * that used to hold every workflow *document*. A block matching nothing is the
+ * Both questions are answerable from `workflowPathList` in the same document, so
+ * this runs wherever the workspace document is loaded — `runWorkflowInstance`,
+ * `workflow verify` and `workspace verify`. A block matching nothing is the
  * failure being designed out: an author writes
  * `seedOverrides: { ./workflows/my-flwo.yaml: { sleep_ms: 500 } }`, every
  * command passes, the run seeds 2000 anyway, and nothing anywhere says why.
  *
- * A **duplicate** is refused for the same reason and is new with path keying:
+ * A **duplicate** is refused for the same reason:
  * two spellings of one path are one workflow, so one of the two blocks would be
  * silently dropped by {@link seedOverrideLayerFor}'s first match. Normalisation
  * is what makes them equal; refusing the pair is what keeps the equality from
@@ -591,19 +562,14 @@ function describeUnseedableOverride(parameters: {
  */
 function describeForeignKeyOverride(parameters: {
   key: string;
-  entry: ResolvedStorageKey;
+  owner: StorageKeyOwner;
   overridePath: string;
   layer: SeedOverrideLayer;
   workflowName: string;
   workflowSource: string;
 }): string {
-  const { key, entry, overridePath, layer, workflowName, workflowSource } =
-    parameters;
-
-  // Both present by the caller's guard on `entry.workflow`
-  // (`StorageKeyDeclaration`, `key-table.ts`).
-  const owner = entry.workflow!;
-  const ownerPath = entry.declaredAt.workflow!;
+  const { key, overridePath, layer, workflowName, workflowSource } = parameters;
+  const { workflow: owner, declaredAt: ownerPath } = parameters.owner;
 
   return (
     `Seed override for storage key ${JSON.stringify(key)} cannot be applied: ` +
@@ -625,107 +591,6 @@ function describeForeignKeyOverride(parameters: {
     `(the identifier workflowPathList holds), so the owning block cannot be ` +
     `spelled out from this document alone.`
   );
-}
-
-/**
- * Re-validate one override value against the strategy the **workflow**
- * declares for the key, reusing the very checks the workflow's own seed goes
- * through.
- *
- * ## Why these checks are well defined here at all
- *
- * Because the strategy is **not overridable**. Every rule about a seed's shape
- * is a rule about its strategy — a list is mandatory exactly when
- * `descriptorFor(strategy).seedExpandsList` says one seed becomes N writes, the
- * element count is bounded by `seedCapacityOf(strategy)`, each value by
- * `strategy.valueSizeMax` — so a workspace that could also replace the strategy
- * would leave "is this value acceptable" with no fixed answer to give, and the
- * check would have to run against whatever the *merged* strategy turned out to
- * be. That is the payoff of the restriction stated at the top of this module,
- * and it is why this function can hand the workflow's own `strategy` and
- * `declaredAt.strategy` straight to the shared checks.
- *
- * ## Why the checks are the shared ones and not new ones
- *
- * {@link checkFifoSeedIsList}, {@link checkFifoSeedLength} and
- * {@link checkValueSize} are the same functions `validateStorageSizes` runs on
- * an authored seed, called with the same arguments except one: `subject`, which
- * names the override's field instead of the workflow's. So an override that
- * breaks a rule produces the *identical* sentence the workflow's own seed would
- * have produced, pointed at the document that actually holds the offending
- * value. A parallel implementation here would drift the first time either
- * message was reworded, and an author fixing two documents would be reading two
- * dialects of one rule.
- *
- * @returns One diagnostic per problem, empty when the value is acceptable.
- */
-function collectOverrideShapeProblems(parameters: {
-  value: unknown;
-  strategy: BoxStrategy;
-  overridePath: string;
-  strategyLabel: string;
-}): string[] {
-  const { value, strategy, overridePath, strategyLabel } = parameters;
-
-  const problemList: string[] = [];
-
-  if (!descriptorFor(strategy).seedExpandsList) {
-    // A cell: one seed, one stored value, measured whole — exactly
-    // `validateStorageSizes`'s non-expanding branch.
-    const problem = checkValueSize({
-      value,
-      strategy,
-      subject: overridePath,
-      strategyLabel,
-    });
-    if (problem) problemList.push(problem);
-    return problemList;
-  }
-
-  const shapeProblem = checkFifoSeedIsList({
-    value,
-    strategy,
-    subject: overridePath,
-    strategyLabel,
-  });
-  if (shapeProblem) {
-    // Nothing further is decidable: without the mandatory list there is no
-    // element to measure and no count to check. Same short-circuit as
-    // `validateStorageSizes`.
-    problemList.push(shapeProblem);
-    return problemList;
-  }
-
-  const entryList = value as readonly unknown[];
-
-  // The `in` test is on the **shape**, not on `strategy.name`, for the reason
-  // `validateStorageSizes` gives at its own call site: every queue strategy
-  // passes it, and a future list-expanding strategy declaring no ceiling is
-  // simply skipped with no name to add here.
-  if ('queueSizeMax' in strategy) {
-    const lengthProblem = checkFifoSeedLength({
-      entryList,
-      strategy,
-      subject: overridePath,
-      strategyLabel,
-    });
-    if (lengthProblem) problemList.push(lengthProblem);
-  }
-
-  entryList.forEach((element, elementIndex) => {
-    const problem = checkValueSize({
-      value: element,
-      strategy,
-      subject: `${overridePath}[${elementIndex}]`,
-      strategyLabel,
-      note:
-        `Each element of an ${strategy.name} seed becomes one queue entry, ` +
-        `so valueSizeMax bounds the element rather than the whole list.`,
-    });
-    if (problem) problemList.push(problem);
-  });
-
-  return problemList;
 }
 
 /**
@@ -762,8 +627,8 @@ function attributeToOverride(parameters: {
  * {@link summarizeAppliedSeedOverrides} (which needs only the *source*, to
  * report it). One implementation, so the two can never disagree about which
  * layer wins a given key — a second reduction beside this one is exactly the
- * drift risk `collectOverrideShapeProblems`'s own doc warns about for the
- * size checks, applied to the precedence rule instead.
+ * drift risk sharing `collectSeedValueProblems` avoids for the size checks,
+ * applied to the precedence rule instead.
  *
  * First-seen key order is preserved (`Map` insertion order), which is what
  * makes a workspace with several offending keys report them in the order they
@@ -805,7 +670,7 @@ export interface SeedOverrideApplication {
  * before producing a partial merge) — so there is no state in which some keys
  * in `layerList` were applied and others were not. That is what makes reading
  * the *input* layers back a correct description of what was *applied*,
- * without this function re-deriving `byKey`, `hasSeed` or any strategy check
+ * without this function re-deriving `byKey`, the seed test or any strategy check
  * of its own.
  *
  * ## Why this exists at all — the CLI's `--seed` is otherwise unreviewable
@@ -871,7 +736,7 @@ export function summarizeAppliedSeedOverrides(
  *    key's whole value.
  * 3. **Every replacement is re-validated against the strategy the workflow
  *    declares**, through the very checks the workflow's own seed goes through.
- *    See {@link collectOverrideShapeProblems}.
+ *    See {@link collectSeedValueProblems}.
  *
  * ## Where the merged value is written back
  *
@@ -895,6 +760,73 @@ export function summarizeAppliedSeedOverrides(
  * @returns The merged document, or every problem the overrides caused as one
  *   multi-line diagnostic.
  */
+function evaluateOverrideEntry(parameters: {
+  key: string;
+  value: unknown;
+  layer: SeedOverrideLayer;
+  entry: ResolvedStorageKey | undefined;
+  workflowName: string;
+  workflowSource: string;
+  seededKeyList: readonly string[];
+}): { kind: 'replace'; replacement: SeedReplacement } | { kind: 'problems'; problems: string[] } {
+  const { key, value, layer, entry, workflowName, workflowSource, seededKeyList } = parameters;
+  const overridePath = keyPath(layer.blockPath, key);
+
+  // Foreign first, and it is not merely an ordering preference: a foreign key
+  // can never carry a seed (`validateStorageKeyTable` refuses `workflow:`
+  // beside `seed:`), so it always also fails the seed test below — and
+  // "this key is another workflow's" is the fact the author has to act on.
+  if (entry?.owner !== undefined) {
+    return {
+      kind: 'problems',
+      problems: [
+        describeForeignKeyOverride({
+          key,
+          owner: entry.owner,
+          overridePath,
+          layer,
+          workflowName,
+          workflowSource,
+        }),
+      ],
+    };
+  }
+
+  if (entry?.seed === undefined) {
+    return {
+      kind: 'problems',
+      problems: [
+        describeUnseedableOverride({
+          key,
+          entry,
+          overridePath,
+          layer,
+          workflowName,
+          workflowSource,
+          seededKeyList,
+        }),
+      ],
+    };
+  }
+
+  const shapeProblemList = collectSeedValueProblems({
+    value,
+    strategy: entry.strategy,
+    subject: overridePath,
+    strategyLabel: entry.declaredAt.strategy,
+  });
+  if (shapeProblemList.length > 0) {
+    return {
+      kind: 'problems',
+      problems: shapeProblemList.map((problem) =>
+        attributeToOverride({ problem, layer, workflowName, workflowSource }),
+      ),
+    };
+  }
+
+  return { kind: 'replace', replacement: { key, value } };
+}
+
 export function applySeedOverrides(parameters: {
   workflow: Workflow;
   workflowSource: string;
@@ -916,71 +848,27 @@ export function applySeedOverrides(parameters: {
 
   const seededKeyList: string[] = [];
   for (const entry of byKey.values()) {
-    if (entry.hasSeed) seededKeyList.push(entry.key);
+    if (entry.seed !== undefined) seededKeyList.push(entry.key);
   }
 
   const problemList: string[] = [];
   const replacementList: SeedReplacement[] = [];
 
   for (const [key, { value, layer }] of overrideByKey) {
-    const overridePath = keyPath(layer.blockPath, key);
-    const entry = byKey.get(key);
-
-    // Foreign first, and it is not merely an ordering preference: a foreign key
-    // can never carry a seed (`validateStorageKeyTable` refuses `workflow:`
-    // beside `seed:`), so it always also fails the `hasSeed` test below — and
-    // "this key is another workflow's" is the fact the author has to act on.
-    if (entry !== undefined && entry.workflow !== undefined) {
-      problemList.push(
-        describeForeignKeyOverride({
-          key,
-          entry,
-          overridePath,
-          layer,
-          workflowName: workflow.name,
-          workflowSource,
-        }),
-      );
-      continue;
-    }
-
-    if (entry === undefined || !entry.hasSeed) {
-      problemList.push(
-        describeUnseedableOverride({
-          key,
-          entry,
-          overridePath,
-          layer,
-          workflowName: workflow.name,
-          workflowSource,
-          seededKeyList,
-        }),
-      );
-      continue;
-    }
-
-    const shapeProblemList = collectOverrideShapeProblems({
+    const outcome = evaluateOverrideEntry({
+      key,
       value,
-      strategy: entry.strategy,
-      overridePath,
-      strategyLabel: entry.declaredAt.strategy,
+      layer,
+      entry: byKey.get(key),
+      workflowName: workflow.name,
+      workflowSource,
+      seededKeyList,
     });
-
-    if (shapeProblemList.length > 0) {
-      for (const problem of shapeProblemList) {
-        problemList.push(
-          attributeToOverride({
-            problem,
-            layer,
-            workflowName: workflow.name,
-            workflowSource,
-          }),
-        );
-      }
-      continue;
+    if (outcome.kind === 'problems') {
+      problemList.push(...outcome.problems);
+    } else {
+      replacementList.push(outcome.replacement);
     }
-
-    replacementList.push({ key, value });
   }
 
   if (problemList.length > 0) {

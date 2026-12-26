@@ -12,14 +12,13 @@
  *
  * This module is the executable form of that rule, and it lives in
  * `@rawbox/runner` because **both sides of it need to agree byte for byte**:
- * `events/ndjson-file-sink.ts` *writes* these names, and `@rawbox/cli`'s
- * `workspace/log-segments.ts` *reads* them back (as does `runs prune`, `runs
- * tail`, `workspace logs`). `@rawbox/cli` depends on `@rawbox/runner` and never
- * the reverse, so this is the only package the two can share — a second copy on
- * the CLI side would be a naming scheme that can drift, and the failure it
- * drifts into is silent: a writer producing `<run>.1.ndjson` and a reader
- * looking for `<run>.ndjson.1` simply shows a rotated run's oldest events and
- * stops.
+ * `events/ndjson-file-sink.ts` *writes* these names, and
+ * `observe/log-segments.ts` *reads* them back (for `runs prune`, `runs tail`
+ * and `workspace logs` in `@rawbox/cli`, among others). It sits outside
+ * `observe/` because execution code must not import that folder. A second copy
+ * would be a naming scheme that can drift, and the failure it drifts into is
+ * silent: a writer producing `<run>.1.ndjson` and a reader looking for
+ * `<run>.ndjson.1` simply shows a rotated run's oldest events and stops.
  *
  * {@link segmentPathFor} and {@link numberedSegmentIndexOf} are exact inverses
  * and are kept adjacent for that reason.
@@ -108,4 +107,13 @@ export function numberedSegmentIndexOf(
   }
   const parsed = Number.parseInt(middle, 10);
   return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+/** The segments of `logPath` among its directory's entries, oldest first (the live file is 0). */
+export function segmentIndexListOf(entryList: readonly string[], logPath: string): number[] {
+  const { base, stem, extension } = splitSegmentName(logPath);
+  return entryList
+    .map((entry) => (entry === base ? 0 : numberedSegmentIndexOf(entry, stem, extension)))
+    .filter((index) => index !== undefined)
+    .sort((a, b) => a - b);
 }

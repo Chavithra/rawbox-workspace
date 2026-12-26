@@ -6,17 +6,20 @@ import {
   type ReadBoxLocation,
   type WriteBoxLocation,
 } from '@rawbox/store';
-import type {
-  Contract,
-  ContractRegistry,
-  ContractRegistryCache,
+import {
+  CONTRACT_TYPE,
+  type Contract,
+  type ContractRegistry,
+  type ContractRegistryCache,
 } from '@rawbox/plugin/core';
 
-import type { RawboxLock } from './lock-types.js';
+import {
+  canonicalLockSpecifier,
+  collectWorkflowDependencies,
+  dependencyKey,
+} from './dependency-env.js';
 import {
   checkFifoSeedIsList,
-  collectLiteralBindingProblems,
-  collectStorageOwnershipProblems,
 } from './validation.js';
 import { resolveKeyTable } from './key-table.js';
 import type { ResolvedWorkflow, Seed, Workflow } from './workflow-types.js';
@@ -27,6 +30,7 @@ import {
   type OutputRef,
   type ResolvedStep,
   type Step,
+  type StorageLocation,
 } from './step-types.js';
 
 // ---------------------------------------------------------------------------
@@ -51,9 +55,6 @@ import {
 // and not what this layer may assume it holds — hence `BoundedContract`, which
 // re-widens it to `unknown` so that reading it forces a check.
 // ---------------------------------------------------------------------------
-
-const CONTRACT_TYPE_OPERATION = 'operation';
-const CONTRACT_TYPE_CONTROL_FLOW = 'control-flow';
 
 /**
  * A contract as the resolver must treat one: `timeoutMs` widened back to
@@ -169,19 +170,55 @@ function describeStep(step: Step, index: number): string {
 // ---------------------------------------------------------------------------
 // Plugin → registry
 //
-// The package-name → registry-hash mapping is supplied by the caller. It
-// cannot be recovered from `ContractRegistryCache`, which is keyed by content
-// hash: a registry's only back-reference is `contractRegistryPath`, the file
-// path of the module that called `setupContractRegistry`, and that path loses
-// the package name whenever the plugin is symlinked — npm workspaces, or a
-// `file:` specifier. The caller has the pairing already: `PluginDiscoverer`
-// iterates package names while `addContractRegistry` returns the hash.
+// The `(packageName, canonicalSpecifier) → { registryHash, registryPath }`
+// mapping is supplied by the caller. It cannot be recovered from
+// `ContractRegistryCache`, which is keyed by content hash: two versions of the
+// same plugin can share an identical contract hash while living in separate
+// env directories on disk, and a symlinked plugin loses its package name in
+// `contractRegistryPath`. The caller has the pairing already from loading each
+// `(plugin, specifier)` env.
 // ---------------------------------------------------------------------------
 
-/** A declared package paired with the loaded registry that provides it. */
+/** What the caller reports for one loaded `(plugin, specifier)` dependency. */
+export interface LoadedPluginRef {
+  readonly registryHash: string;
+  readonly registryPath: string;
+}
+
+/** `(plugin, canonicalSpecifier) → { registryHash, registryPath }`. */
+export type RegistryHashByDependency = Readonly<
+  Record<string, Readonly<Record<string, LoadedPluginRef>>>
+>;
+
+/** A declared `(plugin, specifier)` paired with the loaded registry that provides it. */
 interface ResolvedPlugin {
   hash: string;
+  registryPath: string;
   registry: ContractRegistry<Contract>;
+}
+
+function lookupLoadedPluginEntry(
+  registryHashByDependency: RegistryHashByDependency,
+  plugin: string,
+  rawSpecifier: string,
+): LoadedPluginRef | undefined {
+  const bySpecifier = registryHashByDependency[plugin];
+  if (!bySpecifier) return undefined;
+
+  const canonical = canonicalLockSpecifier(rawSpecifier);
+  return bySpecifier[canonical] ?? bySpecifier[rawSpecifier];
+}
+
+function formatSuppliedDependencies(
+  registryHashByDependency: RegistryHashByDependency,
+): string[] {
+  const entries: string[] = [];
+  for (const [plugin, bySpecifier] of Object.entries(registryHashByDependency)) {
+    for (const specifier of Object.keys(bySpecifier)) {
+      entries.push(`${plugin}@${specifier}`);
+    }
+  }
+  return entries;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,12 +226,12 @@ interface ResolvedPlugin {
 // ---------------------------------------------------------------------------
 
 /**
- * Translates an authored workflow into the runtime model the XState machine consumes.
+ * Translates an authored workflow into the runtime model the machine layer consumes.
  *
- * - `plugin:` → `contractRegistryHash`, a direct lookup in
- *   `registryHashByPlugin`. A step naming a package that is not a key of
- *   `plugins:` lists the declared packages and suggests the nearest; a declared
- *   package absent from the supplied map lists the map's keys.
+ * - `(plugin, specifier)` → `contractRegistryHash` (plus `contractRegistryPath`
+ *   when supplied), a lookup in `registryHashByDependency`. A step whose
+ *   `(plugin, specifier)` was not loaded lists the loaded `plugin@specifier`
+ *   entries and suggests the nearest package match.
  * - `operation:` → `definitionPath: "./<operation>.definition.js"`, including
  *   nested control-flow paths. An unmatched value lists the registry's contract
  *   keys and suggests the nearest.
@@ -211,92 +248,122 @@ interface ResolvedPlugin {
  *   the word itself does not survive, because an absent `timeoutMs` on the
  *   resolved step *is* unbounded. A contract whose own `timeoutMs` is malformed
  *   is an error naming the plugin, since no edit to the document can fix it.
- * - when `lock` is supplied, each declared package's registry hash is verified
- *   and a mismatch is a hard error naming the package.
  *
  * Every problem found is reported, not just the first: these documents are
  * authored by agents iterating against `workflow verify`, so a single pass
  * should surface the whole fix list.
  *
- * Pure: it reads no files. The caller supplies the lock.
+ * Pure: it reads no files. `rawbox.lock` is checked by `verifyRawboxLock`,
+ * before this runs.
  *
- * @param workflow - The parsed, schema-valid authoring document.
+ * @param workflow - A document accepted by `validateWorkflowType`, which has
+ *   already rejected `{ value: … }` literals and writes to another workflow's key.
  * @param registryCache - Cache already populated with the workspace's plugins.
  *   Needed to reach each contract once its hash is known.
- * @param registryHashByPlugin - Package name → contract-registry hash, produced
- *   by whoever loaded the plugins.
- * @param lock - Optional `rawbox.lock` contents to verify against.
+ * @param registryHashByDependency - `(plugin, specifier) → { registryHash, registryPath }`
+ *   produced by whoever loaded the plugins.
  * @returns The resolved runtime workflow, or a multi-line diagnostic string.
  */
 export function resolveWorkflow(
   workflow: Workflow,
   registryCache: ContractRegistryCache,
-  registryHashByPlugin: Readonly<Record<string, string>>,
-  lock?: RawboxLock,
+  registryHashByDependency: RegistryHashByDependency,
 ): Result<ResolvedWorkflow, string> {
-  const errors: string[] = [];
   const { storage } = workflow;
 
   // `resolveKeyTable` is the one place `keys:` is read — see `key-table.ts`.
-  // Computed once and reused below for both `strategyFor` (a step's own
-  // locations) and the seed loop, so a key's strategy and a key's seed are read
-  // off the same table rather than from two independent walks of `storage.keys`
-  // that could disagree about what the block declares.
   const { byKey, entryList } = resolveKeyTable(storage);
 
-  // A lookup rather than a scan, because `byKey` is a `Map` — see the note on
-  // `StorageKeyTable.byKey` (`key-table.ts`). Falls back to `defaultStrategy`
-  // for a key `storage.keys` does not declare (named only by a step binding),
-  // which is the format's one resolution rule.
-  const strategyFor = (key: string): BoxStrategy =>
-    byKey.get(key)?.strategy ?? storage.defaultStrategy;
+  const keyLocations: KeyLocations = {
+    strategyFor: (key) => byKey.get(key)?.strategy ?? storage.defaultStrategy,
+    ownerFor: (key) => byKey.get(key)?.owner?.workflow,
+  };
 
-  // Who owns the box, when `storage.keys.<key>.workflow` says so. This is what
-  // makes ownership a property of the *key* rather than of one read: a bare
-  // `inputs: { ms: shared_state }` resolves to a cross-workflow
-  // `ReadBoxLocation` because the key table says the box is another
-  // workflow's, with nothing about the binding having to repeat it.
-  //
-  // Undefined for every key the table does not declare foreign — including
-  // every key of every document written before ownership existed — so a bare
-  // input still resolves to a plain local read, unchanged.
-  const ownerFor = (key: string): string | undefined => byKey.get(key)?.workflow;
+  const plugins = resolvePlugins(
+    collectWorkflowDependencies(workflow),
+    registryCache,
+    registryHashByDependency,
+  );
 
-  // -- Rejected `{ value: … }` binding ---------------------------------------
-  // Defensive rather than expected: every entry point validates the document
-  // first, and `validateWorkflowType` rejects this shape before the schema even
-  // runs. `resolveWorkflow` is exported and pure, though, so it cannot assume it
-  // was called in order — and a literal reaching the loop below would resolve to
-  // a binding with no key at all rather than to an error. The shared helper keeps
-  // the two diagnostics identical rather than merely similar.
-  errors.push(...collectLiteralBindingProblems(workflow));
+  const stepList: ResolvedStep[] = [];
+  const stepErrors: string[] = [];
+  workflow.steps.forEach((step, index) => {
+    const resolved = resolveStep(step, index, plugins.resolvedPlugins, keyLocations);
+    if (resolved === undefined) return;
+    if (resolved.isErr()) stepErrors.push(resolved.error);
+    else stepList.push(resolved.value);
+  });
 
-  // -- Writes to a key another workflow owns ---------------------------------
-  // Defensive for the same reason and in the same way: every entry point
-  // validates first (`validateStorageOwnership`), but this function is exported
-  // and pure. Left unchecked, an `outputs:` binding on a key declaring
-  // `workflow:` would resolve into a perfectly ordinary local
-  // `WriteBoxLocation` — a second box of the same name in this workflow, which
-  // is precisely the silent divergence the rule exists to prevent, and the one
-  // thing no check on the resolved model can still see. The shared helper keeps
-  // the two diagnostics identical rather than merely similar.
-  errors.push(...collectStorageOwnershipProblems(workflow));
+  const seeds = resolveSeeds(entryList);
 
-  // -- Plugin → registry -----------------------------------------------------
-  const declaredPackages = Object.keys(workflow.plugins);
-  const suppliedPackages = Object.keys(registryHashByPlugin);
+  const errors = [...plugins.errors, ...stepErrors, ...seeds.errors];
+  if (errors.length > 0) {
+    return err(
+      `Failed to resolve workflow "${workflow.name}":\n\n${errors.join('\n\n')}`,
+    );
+  }
+
+  return ok({
+    name: workflow.name,
+    pluginPathList: plugins.pluginPathList,
+    stepList,
+    ...(seeds.seedData.length === 0 ? {} : { seedData: seeds.seedData }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Stages of resolveWorkflow
+// ---------------------------------------------------------------------------
+
+/** How a storage key maps to its strategy and owning workflow. */
+interface KeyLocations {
+  strategyFor(key: string): BoxStrategy;
+  ownerFor(key: string): string | undefined;
+}
+
+interface PluginResolution {
+  /** Each distinct plugin name, in first-declared order. */
+  pluginPathList: string[];
+  /** Keyed by `dependencyKey(plugin, canonicalSpecifier)`. */
+  resolvedPlugins: Map<string, ResolvedPlugin>;
+  errors: string[];
+}
+
+/** Pairs every declared `(plugin, specifier)` with its loaded registry. */
+function resolvePlugins(
+  declaredDependencies: ReturnType<typeof collectWorkflowDependencies>,
+  registryCache: ContractRegistryCache,
+  registryHashByDependency: RegistryHashByDependency,
+): PluginResolution {
+  const errors: string[] = [];
+  const suppliedPlugins = Object.keys(registryHashByDependency);
+  const suppliedLabels = formatSuppliedDependencies(registryHashByDependency);
   const resolvedPlugins = new Map<string, ResolvedPlugin>();
 
-  for (const packageName of declaredPackages) {
-    const hash = registryHashByPlugin[packageName];
+  const pluginPathList: string[] = [];
+  const seenPlugins = new Set<string>();
 
-    if (hash === undefined) {
-      const suggestion = nearestMatch(packageName, suppliedPackages);
+  for (const dep of declaredDependencies) {
+    if (!seenPlugins.has(dep.plugin)) {
+      seenPlugins.add(dep.plugin);
+      pluginPathList.push(dep.plugin);
+    }
+
+    const canonicalSpec = canonicalLockSpecifier(dep.specifier);
+    const key = dependencyKey(dep.plugin, canonicalSpec);
+    const loadedRef = lookupLoadedPluginEntry(
+      registryHashByDependency,
+      dep.plugin,
+      dep.specifier,
+    );
+
+    if (loadedRef === undefined) {
+      const suggestion = nearestMatch(dep.plugin, suppliedPlugins);
       errors.push(
-        `Plugin "${packageName}" is declared in \`plugins:\` but no contract registry ` +
-          `was loaded for it.\n` +
-          `Registries were loaded for (${suppliedPackages.length}):\n` +
-          `${bulletList(suppliedPackages)}` +
+        `Plugin "${dep.plugin}" (${dep.specifier}) is referenced by this workflow, ` +
+          `but no contract registry was loaded for it.\n` +
+          `Registries were loaded for (${suppliedLabels.length}):\n` +
+          `${bulletList(suppliedLabels)}` +
           (suggestion ? `\nDid you mean "${suggestion}"?` : '') +
           `\nInstall and compile the package, then retry ` +
           `(npx rawbox-cli workspace setup <workspace file> [target folder]).`,
@@ -304,11 +371,11 @@ export function resolveWorkflow(
       continue;
     }
 
-    const registry = registryCache.getContractRegistry(hash);
+    const registry = registryCache.getContractRegistry(loadedRef.registryHash);
     if (!registry) {
       errors.push(
-        `Plugin "${packageName}" was loaded with contract registry hash ${hash}, but no ` +
-          `registry with that hash is in the cache.\n` +
+        `Plugin "${dep.plugin}" (${dep.specifier}) was loaded with contract registry hash ` +
+          `${loadedRef.registryHash}, but no registry with that hash is in the cache.\n` +
           `The hash map and the registry cache disagree — they are produced together when ` +
           `a workspace's plugins are loaded, so this is a stale map rather than an ` +
           `authoring mistake.`,
@@ -316,294 +383,228 @@ export function resolveWorkflow(
       continue;
     }
 
-    resolvedPlugins.set(packageName, { hash, registry });
-  }
-
-  // -- rawbox.lock verification ----------------------------------------------
-  // A missing lock means "resolve whatever is installed"; a missing *entry* in
-  // a present lock is treated the same way, so a partially locked workspace is
-  // usable. A present entry that disagrees is a hard error.
-  if (lock) {
-    for (const packageName of declaredPackages) {
-      const entry = lock.plugins[packageName];
-      const resolved = resolvedPlugins.get(packageName);
-      if (!entry || !resolved) continue;
-      if (entry.registryHash !== resolved.hash) {
-        errors.push(
-          `rawbox.lock mismatch for plugin "${packageName}".\n` +
-            `  locked   : ${entry.registryHash} (resolved version ${entry.resolved})\n` +
-            `  installed: ${resolved.hash}\n` +
-            `The installed package's contracts differ from the locked ones. ` +
-            `Re-lock with: npx rawbox-cli workflow lock <workflow file>`,
-        );
-      }
-    }
-  }
-
-  // -- Steps ----------------------------------------------------------------
-  const stepList: ResolvedStep[] = [];
-
-  workflow.steps.forEach((step, index) => {
-    const where = describeStep(step, index);
-
-    if (!Object.prototype.hasOwnProperty.call(workflow.plugins, step.plugin)) {
-      const suggestion = nearestMatch(step.plugin, declaredPackages);
-      errors.push(
-        `${where}: plugin "${step.plugin}" is not declared in \`plugins:\`.\n` +
-          `Declared packages:\n${bulletList(declaredPackages)}` +
-          (suggestion ? `\nDid you mean "${suggestion}"?` : ''),
-      );
-      return;
-    }
-
-    const resolvedPlugin = resolvedPlugins.get(step.plugin);
-    // The "no registry loaded" error was already reported once, at the
-    // declaration; repeating it per step would bury the real fix list.
-    if (!resolvedPlugin) return;
-
-    const definitionPath = `./${step.operation}.definition.js`;
-    const contractKeys = Object.keys(resolvedPlugin.registry.contractRecord).sort();
-    const contract = resolvedPlugin.registry.contractRecord[definitionPath] as
-      | BoundedContract
-      | undefined;
-
-    if (!contract) {
-      const suggestion = nearestMatch(definitionPath, contractKeys);
-      const asOperation = (path: string): string =>
-        path.replace(/^\.\//, '').replace(/\.definition\.js$/, '');
-      errors.push(
-        `${where}: operation "${step.operation}" was not found in plugin ` +
-          `"${step.plugin}" (looked for "${definitionPath}").\n` +
-          `Operations provided by this plugin:\n` +
-          `${bulletList(contractKeys.map(asOperation))}` +
-          (suggestion ? `\nDid you mean "${asOperation(suggestion)}"?` : ''),
-      );
-      return;
-    }
-
-    // -- Control-flow cross-check -------------------------------------------
-    // The schema discriminates on the `control-flow/` path prefix because that
-    // is the only signal available before the registry loads. That prefix is a
-    // convention of `@rawbox/rawbox-plugin-default`, not a guarantee, so the
-    // contract's real `type` is authoritative here.
-    const pathSaysControlFlow = step.operation.startsWith(
-      CONTROL_FLOW_OPERATION_PREFIX,
-    );
-    const outputs =
-      (step as { outputs?: Record<string, OutputRef> }).outputs ?? {};
-    const declaresOutputs = Object.keys(outputs).length > 0;
-
-    if (
-      contract.type !== CONTRACT_TYPE_OPERATION &&
-      contract.type !== CONTRACT_TYPE_CONTROL_FLOW
-    ) {
-      errors.push(
-        `${where}: contract "${definitionPath}" in plugin "${step.plugin}" declares ` +
-          `an unrecognised type "${contract.type}". Expected ` +
-          `"${CONTRACT_TYPE_OPERATION}" or "${CONTRACT_TYPE_CONTROL_FLOW}".`,
-      );
-      return;
-    }
-
-    if (contract.type === CONTRACT_TYPE_CONTROL_FLOW && declaresOutputs) {
-      // Reachable only when a control-flow contract lives outside the
-      // `control-flow/` prefix, so the schema classified the step as an
-      // operation and allowed `outputs:`. A control-flow contract has no
-      // `outputSchema` — it returns `{ label }` — so these writes can never be
-      // satisfied.
-      errors.push(
-        `${where}: operation "${step.operation}" resolves to a control-flow contract ` +
-          `(type: "${CONTRACT_TYPE_CONTROL_FLOW}"), which produces no outputs, but the ` +
-          `step declares outputs: ${Object.keys(outputs).join(', ')}.\n` +
-          `Remove \`outputs:\`. Note that this step's operation path does not start ` +
-          `with "${CONTROL_FLOW_OPERATION_PREFIX}", so the schema could not reject it.`,
-      );
-      return;
-    }
-
-    if (contract.type === CONTRACT_TYPE_OPERATION && pathSaysControlFlow) {
-      // The mirror image: an ordinary operation placed under `control-flow/`.
-      // The schema forbids `outputs:` on this step, so the operation's results
-      // would be silently discarded — a data-loss shape with no author-visible
-      // symptom.
-      errors.push(
-        `${where}: operation "${step.operation}" is under "${CONTROL_FLOW_OPERATION_PREFIX}" ` +
-          `but its contract in plugin "${step.plugin}" declares type ` +
-          `"${CONTRACT_TYPE_OPERATION}".\n` +
-          `The schema forbids \`outputs:\` on any step whose operation path starts with ` +
-          `"${CONTROL_FLOW_OPERATION_PREFIX}", so this operation's outputs could never be ` +
-          `written. Move the definition out of "${CONTROL_FLOW_OPERATION_PREFIX}", or ` +
-          `declare its contract as "${CONTRACT_TYPE_CONTROL_FLOW}".`,
-      );
-      return;
-    }
-
-    // -- Bounded step -------------------------------------------------------
-    // Placed after the cross-checks above, all of which `return`: a step whose
-    // operation is in the wrong half of the format has a more fundamental
-    // problem than its bound, and reporting both would bury the one that has to
-    // be fixed first.
-    //
-    // Composition is **override**, not minimum:
-    //
-    //     effective = step.timeoutMs ?? contract.timeoutMs ?? unbounded
-    //
-    // so a document may tighten the contract's bound, loosen it, or remove it
-    // outright with `timeoutMs: unbounded`. A minimum would make that last case
-    // inexpressible wherever a contract already declared a bound, and it is the
-    // case that matters most: an operation that blocks until a third party
-    // sends the next message is frequently the workflow's own pacing mechanism.
-    // The document is also the only side that can know the number — in practice
-    // a bound is derived from other values seeded in the same file, which no
-    // plugin author can see.
-    const declaredContractTimeout: unknown = contract.timeoutMs;
-
-    if (
-      declaredContractTimeout !== undefined &&
-      !isBoundedTimeoutMs(declaredContractTimeout)
-    ) {
-      // The plugin's mistake, not the document's, and the message has to say so
-      // — the author cannot fix this by editing their workflow. Same reasoning
-      // as the unrecognised-`contract.type` error above: a contract is data
-      // from a third-party package, so the resolver states which package and
-      // which contract rather than assuming the SDK vetted it.
-      // `setupContractRegistry` rejects this at module evaluation, so reaching
-      // here means a plugin built the record some other way.
-      errors.push(
-        `${where}: contract "${definitionPath}" in plugin "${step.plugin}" declares ` +
-          `an invalid timeoutMs (${renderTimeoutValue(declaredContractTimeout)}). ` +
-          `A contract's timeoutMs must be a whole number of milliseconds from 1 to ` +
-          `${TIMEOUT_MS_MAX}, or be omitted entirely to declare the component unbounded.\n` +
-          `This is the plugin's own declaration, not this document's — nothing in ` +
-          `this workflow can correct it. Report it to the plugin's author, or pin ` +
-          `a version that does not carry it.`,
-      );
-      return;
-    }
-
-    // Re-derived through the guard rather than reusing the narrowing above:
-    // `declaredContractTimeout` is `unknown`, and this is what turns it into
-    // the `number | undefined` the merge is written over.
-    const contractTimeoutMs = isBoundedTimeoutMs(declaredContractTimeout)
-      ? declaredContractTimeout
-      : undefined;
-
-    const effectiveTimeout = step.timeoutMs ?? contractTimeoutMs;
-    // `'unbounded'` is an authoring spelling and stops here: the resolved model
-    // has two states, and a present `timeoutMs` is the whole of "bounded".
-    const resolvedTimeoutMs =
-      effectiveTimeout === UNBOUNDED_TIMEOUT ? undefined : effectiveTimeout;
-
-    // -- Storage locations --------------------------------------------------
-    const inputRecord: Record<string, ReadBoxLocation> = {};
-    const outputRecord: Record<string, WriteBoxLocation> = {};
-    const errorRecord: Record<string, WriteBoxLocation> = {};
-
-    for (const [field, ref] of Object.entries(step.inputs ?? {})) {
-      const key = typeof ref === 'string' ? ref : ref.key;
-      const strategy = strategyFor(key);
-
-      // The binding's own `workflow:` first, then the key table's. This is a
-      // pick between two spellings of one fact, not a precedence rule: the two
-      // are only ever both present when they agree, because disagreeing is an
-      // error `collectStorageOwnershipProblems` reports by name (pushed above,
-      // and by every entry point before this function runs). The binding is
-      // read first only because it is the narrower statement — it names one
-      // read, where the table names the box.
-      const workflowName =
-        (typeof ref === 'string' ? undefined : ref.workflow) ?? ownerFor(key);
-
-      // Conditional spread rather than `workflow: workflowName`:
-      // `exactOptionalPropertyTypes` is on, and `ReadBoxLocation.workflow` is
-      // optional, so an explicit `undefined` is a different value from an
-      // absent key — and absent is what "this workflow's own box" is.
-      inputRecord[field] = {
-        key,
-        strategy,
-        ...(workflowName === undefined ? {} : { workflow: workflowName }),
-      };
-    }
-
-    for (const [field, ref] of Object.entries(outputs)) {
-      const key = typeof ref === 'string' ? ref : ref.key;
-      outputRecord[field] = { key, strategy: strategyFor(key) };
-    }
-
-    for (const [field, ref] of Object.entries(step.errors ?? {})) {
-      const key = typeof ref === 'string' ? ref : ref.key;
-      errorRecord[field] = { key, strategy: strategyFor(key) };
-    }
-
-    stepList.push({
-      definitionLocation: {
-        contractRegistryHash: resolvedPlugin.hash,
-        definitionPath,
-      },
-      storageLocation: {
-        error: errorRecord,
-        input: inputRecord,
-        output: outputRecord,
-      },
-      ...(step.label === undefined ? {} : { label: step.label }),
-      // Conditional spread, not `timeoutMs: resolvedTimeoutMs`:
-      // `exactOptionalPropertyTypes` is on, so an explicit `undefined` is a
-      // different thing from an absent key and would not typecheck against
-      // `Type.Optional(...)`. It is also the difference the resolved model is
-      // built on — absent *is* unbounded.
-      ...(resolvedTimeoutMs === undefined ? {} : { timeoutMs: resolvedTimeoutMs }),
+    resolvedPlugins.set(key, {
+      hash: loadedRef.registryHash,
+      registryPath: loadedRef.registryPath,
+      registry,
     });
-  });
+  }
 
-  // -- Seeds ----------------------------------------------------------------
-  // Seeds keep their document order, so the list is stable across runs. That
-  // order is `entryList`'s — the `keys:` entries as written (see the note on
-  // `StorageKeyTable.entryList`) — filtered to the keys with `hasSeed: true`,
-  // which is the same order `validateStorageSizes` sweeps in, so the checks and
-  // the writes agree about which seed is which.
-  //
-  // This is where an `lmdb-fifo` seed is *expanded*: the authored list becomes
-  // one `Seed` per element, so a `Seed` means exactly one write under every
-  // strategy. Expanding here rather than at the point of writing buys two
-  // things. `validateSeedData` then checks each element against the consuming
-  // step's `inputSchema` for free, which is the right pairing — one `get` on a
-  // FIFO dequeues one entry, so the field's schema types one entry, not the
-  // list. And `run-workflow.ts`'s seeding loop stays a dumb
-  // one-`putSync`-per-`Seed` loop with no strategy special case in it.
-  //
-  // Several `Seed`s therefore share a key. Nothing downstream indexes
-  // `seedData` by key — the writer iterates it and `validateSeedData` scans
-  // it — and FIFO order is the array's order, which `entryList` and the loop
-  // below both preserve.
+  return { pluginPathList, resolvedPlugins, errors };
+}
+
+/**
+ * Resolves one step, or returns `undefined` when its plugin has no registry:
+ * that error was already reported once per unique `(plugin, specifier)`, and
+ * repeating it per step would bury the real fix list.
+ */
+function lookupStepContract(
+  step: Step,
+  where: string,
+  resolvedPlugin: ResolvedPlugin,
+): Result<{ contract: BoundedContract; definitionPath: string }, string> {
+  const definitionPath = `./${step.operation}.definition.js`;
+  const contract: BoundedContract | undefined =
+    resolvedPlugin.registry.contractRecord[definitionPath];
+
+  if (!contract) {
+    const contractKeys = Object.keys(resolvedPlugin.registry.contractRecord).sort();
+    const suggestion = nearestMatch(definitionPath, contractKeys);
+    const asOperation = (contractPath: string): string =>
+      contractPath.replace(/^\.\//, '').replace(/\.definition\.js$/, '');
+    return err(
+      `${where}: operation "${step.operation}" was not found in plugin ` +
+        `"${step.plugin}" (${step.specifier}) (looked for "${definitionPath}").\n` +
+        `Operations provided by this plugin:\n` +
+        `${bulletList(contractKeys.map(asOperation))}` +
+        (suggestion ? `\nDid you mean "${asOperation(suggestion)}"?` : ''),
+    );
+  }
+
+  return ok({ contract, definitionPath });
+}
+
+function resolveStep(
+  step: Step,
+  index: number,
+  resolvedPlugins: ReadonlyMap<string, ResolvedPlugin>,
+  keyLocations: KeyLocations,
+): Result<ResolvedStep, string> | undefined {
+  const where = describeStep(step, index);
+  const resolvedPlugin = resolvedPlugins.get(dependencyKey(step.plugin, step.specifier));
+  if (!resolvedPlugin) return undefined;
+
+  const contractResult = lookupStepContract(step, where, resolvedPlugin);
+  if (contractResult.isErr()) return err(contractResult.error);
+  const { contract, definitionPath } = contractResult.value;
+
+  const outputs = step.outputs ?? {};
+  const kindProblem = checkContractKind(step, where, contract, definitionPath, outputs);
+  if (kindProblem !== undefined) return err(kindProblem);
+
+  const timeout = resolveEffectiveTimeout(step, where, contract, definitionPath);
+  if (timeout.isErr()) return err(timeout.error);
+  const resolvedTimeoutMs = timeout.value;
+
+  const { retry } = step;
+  return ok({
+    definitionLocation: {
+      contractRegistryHash: resolvedPlugin.hash,
+      definitionPath,
+      contractRegistryPath: resolvedPlugin.registryPath,
+    },
+    storageLocation: resolveStorageLocation(step, outputs, keyLocations),
+    ...(step.label === undefined ? {} : { label: step.label }),
+    ...(resolvedTimeoutMs === undefined ? {} : { timeoutMs: resolvedTimeoutMs }),
+    ...(retry === undefined ? {} : { retry }),
+  });
+}
+
+/**
+ * Cross-checks the `control-flow/` operation-path convention against the
+ * contract's real `type`. Returns the diagnostic, or `undefined` when they agree.
+ */
+function checkContractKind(
+  step: Step,
+  where: string,
+  contract: BoundedContract,
+  definitionPath: string,
+  outputs: Record<string, OutputRef>,
+): string | undefined {
+  if (
+    contract.type !== CONTRACT_TYPE.OPERATION &&
+    contract.type !== CONTRACT_TYPE.CONTROL_FLOW
+  ) {
+    return (
+      `${where}: contract "${definitionPath}" in plugin "${step.plugin}" declares ` +
+      `an unrecognised type "${contract.type}". Expected ` +
+      `"${CONTRACT_TYPE.OPERATION}" or "${CONTRACT_TYPE.CONTROL_FLOW}".`
+    );
+  }
+
+  if (contract.type === CONTRACT_TYPE.CONTROL_FLOW && Object.keys(outputs).length > 0) {
+    return (
+      `${where}: operation "${step.operation}" resolves to a control-flow contract ` +
+      `(type: "${CONTRACT_TYPE.CONTROL_FLOW}"), which produces no outputs, but the ` +
+      `step declares outputs: ${Object.keys(outputs).join(', ')}.\n` +
+      `Remove \`outputs:\`. Note that this step's operation path does not start ` +
+      `with "${CONTROL_FLOW_OPERATION_PREFIX}", so the schema could not reject it.`
+    );
+  }
+
+  if (
+    contract.type === CONTRACT_TYPE.OPERATION &&
+    step.operation.startsWith(CONTROL_FLOW_OPERATION_PREFIX)
+  ) {
+    return (
+      `${where}: operation "${step.operation}" is under "${CONTROL_FLOW_OPERATION_PREFIX}" ` +
+      `but its contract in plugin "${step.plugin}" declares type ` +
+      `"${CONTRACT_TYPE.OPERATION}".\n` +
+      `The schema forbids \`outputs:\` on any step whose operation path starts with ` +
+      `"${CONTROL_FLOW_OPERATION_PREFIX}", so this operation's outputs could never be ` +
+      `written. Move the definition out of "${CONTROL_FLOW_OPERATION_PREFIX}", or ` +
+      `declare its contract as "${CONTRACT_TYPE.CONTROL_FLOW}".`
+    );
+  }
+
+  return undefined;
+}
+
+/**
+ * The step's effective bound, `step.timeoutMs ?? contract.timeoutMs`, with
+ * `unbounded` (and no declaration at all) as `undefined`.
+ */
+function resolveEffectiveTimeout(
+  step: Step,
+  where: string,
+  contract: BoundedContract,
+  definitionPath: string,
+): Result<number | undefined, string> {
+  const declaredContractTimeout: unknown = contract.timeoutMs;
+
+  if (
+    declaredContractTimeout !== undefined &&
+    !isBoundedTimeoutMs(declaredContractTimeout)
+  ) {
+    return err(
+      `${where}: contract "${definitionPath}" in plugin "${step.plugin}" declares ` +
+        `an invalid timeoutMs (${renderTimeoutValue(declaredContractTimeout)}). ` +
+        `A contract's timeoutMs must be a whole number of milliseconds from 1 to ` +
+        `${TIMEOUT_MS_MAX}, or be omitted entirely to declare the component unbounded.\n` +
+        `This is the plugin's own declaration, not this document's — nothing in ` +
+        `this workflow can correct it. Report it to the plugin's author, or pin ` +
+        `a version that does not carry it.`,
+    );
+  }
+
+  const contractTimeoutMs = isBoundedTimeoutMs(declaredContractTimeout)
+    ? declaredContractTimeout
+    : undefined;
+
+  const effectiveTimeout = step.timeoutMs ?? contractTimeoutMs;
+  return ok(effectiveTimeout === UNBOUNDED_TIMEOUT ? undefined : effectiveTimeout);
+}
+
+/** A storage ref's key, whichever of the shorthand and long forms it uses. */
+function refKey(ref: string | { key: string }): string {
+  return typeof ref === 'string' ? ref : ref.key;
+}
+
+function resolveStorageLocation(
+  step: Step,
+  outputs: Record<string, OutputRef>,
+  { strategyFor, ownerFor }: KeyLocations,
+): StorageLocation {
+  const input: Record<string, ReadBoxLocation> = {};
+  const output: Record<string, WriteBoxLocation> = {};
+  const error: Record<string, WriteBoxLocation> = {};
+
+  for (const [field, ref] of Object.entries(step.inputs ?? {})) {
+    const key = refKey(ref);
+    const workflowName =
+      (typeof ref === 'string' ? undefined : ref.workflow) ?? ownerFor(key);
+
+    input[field] = {
+      key,
+      strategy: strategyFor(key),
+      ...(workflowName === undefined ? {} : { workflow: workflowName }),
+    };
+  }
+
+  for (const [field, ref] of Object.entries(outputs)) {
+    const key = refKey(ref);
+    output[field] = { key, strategy: strategyFor(key) };
+  }
+
+  for (const [field, ref] of Object.entries(step.errors ?? {})) {
+    const key = refKey(ref);
+    error[field] = { key, strategy: strategyFor(key) };
+  }
+
+  return { error, input, output };
+}
+
+/** One `Seed` per write; an `lmdb-fifo` list seed expands to one per element. */
+function resolveSeeds(
+  entryList: ReturnType<typeof resolveKeyTable>['entryList'],
+): { seedData: Seed[]; errors: string[] } {
   const seedData: Seed[] = [];
+  const errors: string[] = [];
 
   for (const entry of entryList) {
-    if (!entry.hasSeed) continue;
+    const { key, strategy, seed, declaredAt } = entry;
+    if (seed === undefined) continue;
+    const { value } = seed;
 
-    const { key, strategy, seed: value, declaredAt } = entry;
-
-    // The question is whether one seed entry expands into N writes rather
-    // than one, which is `descriptorFor(strategy).seedExpandsList` — not
-    // specifically whether the strategy is named `lmdb-fifo`
-    // (`@rawbox/store`'s `strategy/descriptor.ts`). A cell's seed is the
-    // value, stored as written, so a strategy that answers `false` here
-    // takes this branch unexpanded regardless of its name.
     if (!descriptorFor(strategy).seedExpandsList) {
       seedData.push({ key, strategy, value });
       continue;
     }
 
-    // Defensive: every entry point validates the document before resolving it,
-    // so `validateStorageSizes` has already reported this. `resolveWorkflow` is
-    // exported and pure, though, so it cannot assume it was called in order —
-    // and the shared helper keeps the two diagnostics identical rather than
-    // merely similar.
     const shapeProblem = checkFifoSeedIsList({
       value,
       strategy,
-      // Present exactly when `hasSeed` is (`ResolvedStorageKey`'s invariant,
-      // `key-table.ts`), which the `if (!entry.hasSeed) continue;` above
-      // already established.
-      subject: declaredAt.seed!,
+      subject: seed.declaredAt,
       strategyLabel: declaredAt.strategy,
     });
     if (shapeProblem) {
@@ -616,16 +617,5 @@ export function resolveWorkflow(
     }
   }
 
-  if (errors.length > 0) {
-    return err(
-      `Failed to resolve workflow "${workflow.name}":\n\n${errors.join('\n\n')}`,
-    );
-  }
-
-  return ok({
-    name: workflow.name,
-    pluginPathList: declaredPackages,
-    stepList,
-    ...(seedData.length === 0 ? {} : { seedData }),
-  });
+  return { seedData, errors };
 }

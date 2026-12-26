@@ -20,12 +20,16 @@ import path from 'node:path';
 
 import type { ResolvedLogPrune } from '@rawbox/runner';
 
-import { getErrorMessage } from '../utils/error.js';
-import { classifyDisplayStatus } from './classify.js';
-import { probeProcess, type ProbeFn } from './pid-probe.js';
-import { listRegistryEntries, runsDirFor } from './registry-io.js';
-import { DISPLAY_STATUS, type RunRegistryEntry } from './types.js';
-import { listLogSegments } from '../workspace/log-segments.js';
+import { getErrorMessage, isNotFound } from '../utils/error.js';
+import {
+  listRegistryEntries,
+  runsDirFor,
+  classifyDisplayStatus,
+  DISPLAY_STATUS,
+  type RunRegistryEntry,
+  listLogSegments,
+} from '@rawbox/runner/observe';
+import { probeProcess, type ProbeFn } from '@rawbox/runner';
 
 /** `runs prune`'s three bounds. All optional; see {@link pruneRuns} for how they compose. */
 export interface PruneOptions {
@@ -62,7 +66,7 @@ export function pruneOptionsFromResolvedLogs(prune: ResolvedLogPrune): PruneOpti
 }
 
 /** One deleted run, reported back to the caller for `runs prune`'s own summary. */
-export interface PrunedRun {
+interface PrunedRun {
   runId: string;
   bytes: number;
 }
@@ -119,7 +123,8 @@ function isEntryLive(entry: RunRegistryEntry, probe: ProbeFn): boolean {
 async function fileSize(filePath: string): Promise<number> {
   try {
     return (await fs.stat(filePath)).size;
-  } catch {
+  } catch (error) {
+    if (!isNotFound(error)) throw error;
     return 0;
   }
 }
@@ -133,7 +138,7 @@ async function fileSize(filePath: string): Promise<number> {
  * pruneRuns}), so under-measuring is not a cosmetic error: the pass would
  * believe it had room it does not have and keep runs it should have deleted,
  * which is the exact opposite of what a byte ceiling is for. Enumeration goes
- * through `../workspace/log-segments.js`, the same one every log *reader*
+ * through `@rawbox/runner`'s `observe/log-segments.ts`, the same one every log *reader*
  * uses.
  *
  * Paths are unioned before sizing, which subsumes the old
@@ -160,8 +165,7 @@ async function sizeOf(
 }
 
 function startedAtMs(entry: RunRegistryEntry): number {
-  const ms = Date.parse(entry.started_at);
-  return Number.isNaN(ms) ? 0 : ms;
+  return Date.parse(entry.started_at);
 }
 
 /**
@@ -252,10 +256,9 @@ async function listRunSegments(entry: RunRegistryEntry): Promise<string[]> {
  * with no `logs:` at all still gets bound 2 above), while `olderThanDays` and
  * `maxBytes` resolve to `undefined` — and are consequently absent from
  * `options` here, per {@link pruneOptionsFromResolvedLogs} — when nothing
- * configures them. `maxBytes` therefore no longer has an unconditional
- * built-in default the way it once did: it remains the primary bound when an
- * explicit flag or a workspace's `logs.prune.maxBytes` supplies one, but an
- * unconfigured workspace is bounded by `keep` alone.
+ * configures them. `maxBytes` is the primary bound when an explicit flag or a
+ * workspace's `logs.prune.maxBytes` supplies one; an unconfigured workspace is
+ * bounded by `keep` alone.
  *
  * **How a live run's bytes interact with `maxBytes`:** they are charged to the
  * budget in full, before any deletable run is considered — a live run is
@@ -289,71 +292,11 @@ export async function pruneRuns(
   const sizedList = await Promise.all(
     entryList.map((entry) => sizeOf(targetFolder, entry, probe)),
   );
-
   sizedList.sort((a, b) => startedAtMs(b.entry) - startedAtMs(a.entry));
 
-  const liveList = sizedList.filter((sized) => sized.live);
-
-  let survivorList = sizedList;
-
-  if (options.olderThanDays !== undefined) {
-    const cutoffMs = Date.now() - options.olderThanDays * 24 * 60 * 60 * 1000;
-    survivorList = survivorList.filter((sized) => startedAtMs(sized.entry) >= cutoffMs);
-  }
-
-  if (options.keep !== undefined) {
-    survivorList = survivorList.slice(0, Math.max(0, options.keep));
-  }
-
-  if (options.maxBytes !== undefined) {
-    const keptList: SizedEntry[] = [];
-    // Live runs' bytes are charged up front — see the "How a live run's bytes
-    // interact with `maxBytes`" note above — and skipped in the walk so they
-    // are never counted twice. They rejoin the survivor set unconditionally
-    // below, so dropping them here costs them nothing.
-    let totalBytes = liveList.reduce((sum, sized) => sum + sized.bytes, 0);
-    for (const sized of survivorList) {
-      if (sized.live) {
-        continue;
-      }
-      // The "at least one survivor" guarantee: force-keep this entry only if
-      // nothing at all would otherwise survive. A live run already surviving
-      // satisfies the guarantee, so it must not also buy a finished run a
-      // free pass past the budget.
-      const somethingSurvives = keptList.length > 0 || liveList.length > 0;
-      if (totalBytes + sized.bytes > options.maxBytes && somethingSurvives) {
-        break;
-      }
-      keptList.push(sized);
-      totalBytes += sized.bytes;
-    }
-    survivorList = keptList;
-  }
-
-  // The exemption itself: whatever the bounds decided, every live run
-  // survives. Union by run id, since a live run may or may not already be in
-  // `survivorList` depending on which bounds were supplied.
-  const survivorIdSet = new Set(survivorList.map((sized) => sized.entry.run_id));
-  for (const sized of liveList) {
-    survivorIdSet.add(sized.entry.run_id);
-  }
-
+  const survivorIdSet = chooseSurvivorIds(sizedList, options, Date.now());
   const deleteList = sizedList.filter((sized) => !survivorIdSet.has(sized.entry.run_id));
-
-  // Every log file a surviving entry still points at — **segments included**,
-  // so a deletion can never unlink a file another entry needs (see {@link
-  // deleteSized}). Only the two named paths would leave a survivor's
-  // `<run_id>.1.ndjson` unprotected, and a run pointed at a shared `--log-file`
-  // is exactly the run whose successor segments the other entry is still
-  // appending to.
-  const survivorPathSet = new Set<string>();
-  for (const sized of sizedList) {
-    if (survivorIdSet.has(sized.entry.run_id)) {
-      for (const filePath of await listRunSegments(sized.entry)) {
-        survivorPathSet.add(filePath);
-      }
-    }
-  }
+  const survivorPathSet = await survivorPathsOf(sizedList, survivorIdSet);
 
   const prunedList: PrunedRun[] = [];
   let bytesFreed = 0;
@@ -370,6 +313,93 @@ export async function pruneRuns(
   }
 
   return { prunedList, bytesFreed, survivorCount: survivorIdSet.size };
+}
+
+/**
+ * The run ids that survive `options`, from `sizedList` ordered newest-first.
+ * Pure: the three bounds in the order {@link pruneRuns} documents, then the
+ * live-run exemption, which is applied last so no bound can override it.
+ */
+function chooseSurvivorIds(
+  sizedList: readonly SizedEntry[],
+  options: PruneOptions,
+  nowMs: number,
+): Set<string> {
+  const liveList = sizedList.filter((sized) => sized.live);
+
+  let survivorList = [...sizedList];
+  if (options.olderThanDays !== undefined) {
+    const cutoffMs = nowMs - options.olderThanDays * 24 * 60 * 60 * 1000;
+    survivorList = survivorList.filter((sized) => startedAtMs(sized.entry) >= cutoffMs);
+  }
+  if (options.keep !== undefined) {
+    survivorList = survivorList.slice(0, Math.max(0, options.keep));
+  }
+  if (options.maxBytes !== undefined) {
+    survivorList = withinByteBudget(survivorList, liveList, options.maxBytes);
+  }
+
+  // The exemption itself: whatever the bounds decided, every live run
+  // survives. Union by run id, since a live run may or may not already be in
+  // `survivorList` depending on which bounds were supplied.
+  const survivorIdSet = new Set(survivorList.map((sized) => sized.entry.run_id));
+  for (const sized of liveList) {
+    survivorIdSet.add(sized.entry.run_id);
+  }
+  return survivorIdSet;
+}
+
+/** The newest-first prefix of `candidateList` that fits `maxBytes` — see the `maxBytes` notes on {@link pruneRuns}. */
+function withinByteBudget(
+  candidateList: readonly SizedEntry[],
+  liveList: readonly SizedEntry[],
+  maxBytes: number,
+): SizedEntry[] {
+  const keptList: SizedEntry[] = [];
+  // Live runs' bytes are charged up front — see the "How a live run's bytes
+  // interact with `maxBytes`" note above — and skipped in the walk so they
+  // are never counted twice. They rejoin the survivor set unconditionally,
+  // so dropping them here costs them nothing.
+  let totalBytes = liveList.reduce((sum, sized) => sum + sized.bytes, 0);
+  for (const sized of candidateList) {
+    if (sized.live) {
+      continue;
+    }
+    // The "at least one survivor" guarantee: force-keep this entry only if
+    // nothing at all would otherwise survive. A live run already surviving
+    // satisfies the guarantee, so it must not also buy a finished run a
+    // free pass past the budget.
+    const somethingSurvives = keptList.length > 0 || liveList.length > 0;
+    if (totalBytes + sized.bytes > maxBytes && somethingSurvives) {
+      break;
+    }
+    keptList.push(sized);
+    totalBytes += sized.bytes;
+  }
+  return keptList;
+}
+
+/**
+ * Every log file a surviving entry still points at — **segments included**,
+ * so a deletion can never unlink a file another entry needs (see {@link
+ * deleteSized}). Only the two named paths would leave a survivor's
+ * `<run_id>.1.ndjson` unprotected, and a run pointed at a shared `--log-file`
+ * is exactly the run whose successor segments the other entry is still
+ * appending to.
+ */
+async function survivorPathsOf(
+  sizedList: readonly SizedEntry[],
+  survivorIdSet: ReadonlySet<string>,
+): Promise<Set<string>> {
+  const survivorPathSet = new Set<string>();
+  for (const sized of sizedList) {
+    if (survivorIdSet.has(sized.entry.run_id)) {
+      for (const filePath of await listRunSegments(sized.entry)) {
+        survivorPathSet.add(filePath);
+      }
+    }
+  }
+  return survivorPathSet;
 }
 
 /**

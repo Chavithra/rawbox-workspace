@@ -1,7 +1,7 @@
 import { ok } from '@rawbox/plugin/neverthrow';
-import { emitRunEvent } from '@rawbox/plugin';
 import { ReservedLabel } from '@rawbox/plugin/control-flow';
 import { createControlFlowDefinition } from '../contract-registry.js';
+import { emitLogOrConsole } from '../emit-log.js';
 
 /**
  * `control-flow/halt` — logs the reason (when given) before ending the workflow.
@@ -19,41 +19,40 @@ import { createControlFlowDefinition } from '../contract-registry.js';
  * success path the reason is a log line and nothing more, so the output stays
  * the bare `{ label }` it has always been.
  *
- * The line is routed through the host's run-event stream (`emitRunEvent`,
- * `@rawbox/plugin`) so the reason lands as an indented `log` line under the
- * running step, the same as `observability/log` — rather than as a raw JSON blob
- * interleaving the terminal renderer's own step lines. `console` is the fallback
- * for when no host channel is installed (a unit test, a different runtime
- * embedding the definition directly).
+ * The line is routed through the host's run-event stream (`context.emitRunEvent`,
+ * {@link HandlerContext} from `@rawbox/plugin`) so the reason lands as an
+ * indented `log` line under the running step, the same as `observability/log` —
+ * rather than as a raw JSON blob interleaving the terminal renderer's own step
+ * lines. `console` is the fallback for when no host context is attached (a unit
+ * test, a different runtime embedding the definition directly).
  */
 const haltDefinition = createControlFlowDefinition(
   './control-flow/halt.definition.js',
-  async (input) => {
+  async (input, context) => {
     const { reason, fail } = input;
     const failing = fail === true;
 
     if (reason !== undefined) {
+      const level = failing ? 'error' : 'info';
       // `error` rather than `info` when the run is being failed, so the line is
       // classified as an alarm by the one rule every consumer already applies
       // (OBSERVABILITY.md, "`severity`": a `log` event's severity mirrors its
       // level) instead of by re-reading its wording.
-      const routed = emitRunEvent({
-        event: 'log',
-        level: failing ? 'error' : 'info',
-        message: `${failing ? 'Workflow failed' : 'Workflow halted'}: ${reason}`,
-        data: { reason },
-      });
-
-      if (!routed) {
-        console.info(
-          JSON.stringify({
-            timestamp: Date.now(),
-            event: 'halt',
-            ...(failing ? { fail: true } : {}),
-            reason,
-          }),
-        );
-      }
+      emitLogOrConsole(
+        context,
+        {
+          level,
+          message: `${failing ? 'Workflow failed' : 'Workflow halted'}: ${reason}`,
+          data: { reason },
+        },
+        {
+          timestamp: Date.now(),
+          event: 'halt',
+          ...(failing ? { fail: true } : {}),
+          reason,
+        },
+        level,
+      );
     }
 
     if (failing) {

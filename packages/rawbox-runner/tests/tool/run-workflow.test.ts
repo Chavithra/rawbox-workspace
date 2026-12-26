@@ -1,9 +1,13 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runWorkflowInstance } from '../../src/tool/run-workflow.js';
-import { PluginDiscoverer } from '../../src/workflow/plugin-discoverer.js';
+import { setupWorkspace } from '../../src/tool/setup-workspace.js';
+import * as pluginDependencies from '../../src/workflow/plugin-dependencies.js';
+import { resolveDependencyEnvDir } from '../../src/workflow/dependency-env.js';
 import type { RunEvent, StepEndEvent } from '../../src/events/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -87,7 +91,7 @@ describe('runWorkflowInstance error logging', () => {
 });
 
 // ---------------------------------------------------------------------------
-// End-to-end: a workflow file on disk → resolver → XState machine that *executes*
+// End-to-end: a workflow file on disk → resolver → a run that *executes*
 // ---------------------------------------------------------------------------
 
 const e2eDir = path.join(__dirname, 'temp-run-e2e');
@@ -163,9 +167,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'name: e2e-workflow',
       'description: Drives the entry point end to end.',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -179,6 +180,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: echo-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -189,6 +191,7 @@ describe('runWorkflowInstance (end to end)', () => {
       '',
       '  - label: halt-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: control-flow/halt',
       '    inputs:',
       '      reason: halt_reason',
@@ -215,6 +218,7 @@ describe('runWorkflowInstance (end to end)', () => {
     // step.start/step.end pair.
     expect(events.map((event) => event.event)).toEqual([
       'run.start',
+      'run.plan',
       'storage.seed',
       'step.start',
       'step.end',
@@ -264,9 +268,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: seeded-jump-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -286,6 +287,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: branch-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: control-flow/branch',
       '    inputs:',
       '      condition: take_branch',
@@ -294,6 +296,7 @@ describe('runWorkflowInstance (end to end)', () => {
       '',
       '  - label: skipped-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -302,6 +305,7 @@ describe('runWorkflowInstance (end to end)', () => {
       '',
       '  - label: after-branch',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: control-flow/halt',
       '    inputs:',
       '      reason: halt_reason',
@@ -347,6 +351,7 @@ describe('runWorkflowInstance (end to end)', () => {
     const echoSteps = Array.from({ length: echoCount }, (_, index) => [
       `  - label: take-${index}`,
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: queue_items',
@@ -359,9 +364,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'kind: Workflow',
       'formatVersion: "1.0"',
       `name: ${name}`,
-      '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
       '',
       'storage:',
       '  defaultStrategy:',
@@ -381,6 +383,7 @@ describe('runWorkflowInstance (end to end)', () => {
       ...echoSteps,
       '  - label: halt-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: control-flow/halt',
       '    inputs:',
       '      reason: halt_reason',
@@ -476,16 +479,10 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: missing-plugin',
       '',
-      'plugins:',
-      '  "@rawbox/rawbox-plugin-nope": "*"',
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
       '    valueSizeMax: 1900',
-      // Seeded because a key an `inputs:` binding reads must be written by
-      // something — otherwise the document is rejected before resolution,
-      // which is not what this test is about.
       '  keys:',
       '    anything:',
       '      seed: 1',
@@ -493,6 +490,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: nope',
       '    plugin: "@rawbox/rawbox-plugin-nope"',
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: anything',
@@ -524,9 +522,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: locked-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -538,6 +533,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: echo-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -557,8 +553,8 @@ describe('runWorkflowInstance (end to end)', () => {
       JSON.stringify(
         {
           version: '1',
-          plugins: {
-            [DEFAULT_PLUGIN]: { resolved: '0.0.1', registryHash: 'a'.repeat(64) },
+          dependencies: {
+            [DEFAULT_PLUGIN]: { '*': { resolved: '0.0.1', registryHash: 'a'.repeat(64) } },
           },
         },
         null,
@@ -588,9 +584,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: unopenable-store-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -602,6 +595,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: echo-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -669,9 +663,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: throwing-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -683,6 +674,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: echo-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -698,7 +690,7 @@ describe('runWorkflowInstance (end to end)', () => {
     );
 
     const spy = vi
-      .spyOn(PluginDiscoverer, 'loadPlugins')
+      .spyOn(pluginDependencies, 'loadPluginDependencies')
       .mockRejectedValueOnce(new Error('registry exploded on import'));
 
     try {
@@ -742,9 +734,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: override-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -756,6 +745,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: echo-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -802,9 +792,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: bad-override-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -816,6 +803,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: echo-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -891,9 +879,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: typo-override-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -905,6 +890,7 @@ describe('runWorkflowInstance (end to end)', () => {
       'steps:',
       '  - label: echo-step',
       `    plugin: "${DEFAULT_PLUGIN}"`,
+      '    specifier: "*"',
       '    operation: value-ops/echo',
       '    inputs:',
       '      value: greeting',
@@ -966,9 +952,6 @@ describe('runWorkflowInstance (end to end)', () => {
       'formatVersion: "1.0"',
       'name: log-rotate-workflow',
       '',
-      'plugins:',
-      `  "${DEFAULT_PLUGIN}": "*"`,
-      '',
       'storage:',
       '  defaultStrategy:',
       '    name: lmdb-kv',
@@ -1010,4 +993,332 @@ describe('runWorkflowInstance (end to end)', () => {
       .catch(() => false);
     expect(dataDirExists).toBe(false);
   }, 30_000);
+
+  it('executes two steps using two versions of the same plugin with identical contract hashes', async () => {
+    const dir = path.join(e2eDir, 'e2e-multi-version-same-plugin');
+    const pluginPkg = 'rawbox-plugin-multi-ver';
+
+    async function writeVersionedPlugin(relDir: string, version: string, tag: string): Promise<void> {
+      const pluginDir = path.join(dir, relDir);
+      await fs.mkdir(pluginDir, { recursive: true });
+      await fs.writeFile(
+        path.join(pluginDir, 'package.json'),
+        JSON.stringify(
+          {
+            name: pluginPkg,
+            version,
+            type: 'module',
+            keywords: ['rawbox-plugin'],
+            exports: { './contract-registry': './contract-registry.js' },
+          },
+          null,
+          2,
+        ),
+      );
+      await fs.writeFile(
+        path.join(pluginDir, 'contract-registry.js'),
+        [
+          'import { fileURLToPath } from "node:url";',
+          'export default {',
+          '  contractRecord: {',
+          '    "./tag.definition.js": {',
+          '      type: "operation",',
+          '      description: "Returns a version tag",',
+          '      inputSchema: { type: "object", properties: {} },',
+          '      outputSchema: { type: "object", properties: { tag: { type: "string" } } },',
+          '      errorSchema: { type: "object", properties: { message: { type: "string" } } },',
+          '      version: "1.0.0",',
+          '    },',
+          '  },',
+          '  contractRegistryPath: fileURLToPath(import.meta.url),',
+          '};',
+        ].join('\n'),
+      );
+      await fs.writeFile(
+        path.join(pluginDir, 'tag.definition.js'),
+        [
+          'export default {',
+          '  contract: {',
+          '    type: "operation",',
+          '    description: "Returns a version tag",',
+          '    inputSchema: { type: "object", properties: {} },',
+          '    outputSchema: { type: "object", properties: { tag: { type: "string" } } },',
+          '    errorSchema: { type: "object", properties: { message: { type: "string" } } },',
+          '    version: "1.0.0",',
+          '  },',
+          '  handler: async () => ({ isOk: () => true, isErr: () => false, value: { tag: ' + JSON.stringify(tag) + ' } }),',
+          '  validatedHandler: async () => ({',
+          '    isOk: () => true,',
+          '    isErr: () => false,',
+          '    value: { isOk: () => true, isErr: () => false, value: { tag: ' + JSON.stringify(tag) + ' } },',
+          '  }),',
+          '};',
+        ].join('\n'),
+      );
+    }
+
+    await writeVersionedPlugin('plugins/v1', '1.0.0', 'from-v1');
+    await writeVersionedPlugin('plugins/v2', '1.0.1', 'from-v2');
+
+    const workflowBody = [
+      'kind: Workflow',
+      'formatVersion: "1.0"',
+      'name: multi-version-workflow',
+      '',
+      'storage:',
+      '  defaultStrategy:',
+      '    name: lmdb-kv',
+      '    valueSizeMax: 1900',
+      '',
+      'steps:',
+      '  - label: call-v1',
+      `    plugin: "${pluginPkg}"`,
+      '    specifier: "file:./plugins/v1"',
+      '    operation: tag',
+      '    outputs:',
+      '      tag: tag_v1',
+      '',
+      '  - label: call-v2',
+      `    plugin: "${pluginPkg}"`,
+      '    specifier: "file:./plugins/v2"',
+      '    operation: tag',
+      '    outputs:',
+      '      tag: tag_v2',
+      '',
+    ].join('\n');
+
+    const { workspacePath, workflowPath, logPath, errorLogPath } = await writeWorkspace(
+      'e2e-multi-version-same-plugin',
+      'multi-version.workflow.yaml',
+      workflowBody,
+    );
+
+    const setupResult = await setupWorkspace(workspacePath);
+    expect(setupResult.isOk(), setupResult.isErr() ? setupResult.error : '').toBe(true);
+    expect(setupResult._unsafeUnwrap().envs).toHaveLength(2);
+
+    const result = await runWorkflowInstance(workspacePath, workflowPath, logPath, errorLogPath);
+    expect(result.isOk(), `run failed: ${result.isErr() ? result.error : ''}`).toBe(true);
+
+    const stepEnds = readStepEnds(await fs.readFile(logPath, 'utf-8'));
+    expect(stepEnds).toHaveLength(2);
+    expect(stepEnds[0]).toMatchObject({
+      step: { label: 'call-v1', plugin: pluginPkg },
+      outcome: 'ok',
+      output: { tag: 'from-v1' },
+    });
+    expect(stepEnds[1]).toMatchObject({
+      step: { label: 'call-v2', plugin: pluginPkg },
+      outcome: 'ok',
+      output: { tag: 'from-v2' },
+    });
+  }, 60_000);
+
+  it('runs the copy loaded for a step found by the bare-specifier fallback, not a same-hash copy from an env', async () => {
+    // Outside the repo, and with the cwd moved there: anywhere inside it the
+    // workspace's own bases would find the plugin before the fallback does.
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rawbox-fallback-path-'));
+    const builtPluginDir = path.dirname(
+      path.dirname(createRequire(import.meta.url).resolve(`${DEFAULT_PLUGIN}/contract-registry`)),
+    );
+    const envPackageDir = path.join(
+      resolveDependencyEnvDir(path.join(dir, '.rawbox'), {
+        plugin: DEFAULT_PLUGIN,
+        specifier: '0.1.1',
+      }),
+      'node_modules',
+      DEFAULT_PLUGIN,
+    );
+
+    // Same contracts, so the same registry hash; only echo's code differs.
+    await fs.mkdir(envPackageDir, { recursive: true });
+    await fs.cp(path.join(builtPluginDir, 'dist'), path.join(envPackageDir, 'dist'), {
+      recursive: true,
+    });
+    await fs.copyFile(
+      path.join(builtPluginDir, 'package.json'),
+      path.join(envPackageDir, 'package.json'),
+    );
+    await fs.symlink(
+      path.resolve(builtPluginDir, '..', 'rawbox-plugin'),
+      path.join(path.dirname(envPackageDir), 'plugin'),
+    );
+    const echoPath = path.join(envPackageDir, 'dist', 'value-ops', 'echo.definition.js');
+    const echoSource = await fs.readFile(echoPath, 'utf-8');
+    const patchedSource = echoSource.replace('ok({ value: input.value })', "ok({ value: 'from-env' })");
+    expect(patchedSource).not.toBe(echoSource);
+    await fs.writeFile(echoPath, patchedSource);
+    // Plugins import concurrently and the last to finish owns the shared hash in
+    // the cache. Delaying this copy makes it the one that overwrites.
+    await fs.appendFile(
+      path.join(envPackageDir, 'dist', 'contract-registry.js'),
+      '\nawait new Promise((resolve) => setTimeout(resolve, 300));\n',
+    );
+
+    const workspacePath = path.join(dir, 'workspace.yaml');
+    const workflowPath = path.join(dir, 'fallback.workflow.yaml');
+    await fs.writeFile(
+      workspacePath,
+      'kind: Workspace\nname: fallback-path\nworkflowPathList: [./fallback.workflow.yaml]\n',
+    );
+    const stepLines = (label: string, specifier: string): string[] => [
+      `  - label: ${label}`,
+      `    plugin: "${DEFAULT_PLUGIN}"`,
+      `    specifier: "${specifier}"`,
+      '    operation: value-ops/echo',
+      '    inputs: { value: greeting }',
+      `    outputs: { value: ${label}_out }`,
+    ];
+    await fs.writeFile(
+      workflowPath,
+      [
+        'kind: Workflow',
+        'formatVersion: "1.0"',
+        'name: fallback-path-workflow',
+        'storage:',
+        '  defaultStrategy: { name: lmdb-kv, valueSizeMax: 1900 }',
+        '  keys:',
+        '    greeting: { seed: hello }',
+        'steps:',
+        ...stepLines('env', '0.1.1'),
+        ...stepLines('fallback', '^0.1.0'),
+        '',
+      ].join('\n'),
+    );
+
+    const logPath = path.join(dir, 'run.ndjson');
+    const originalCwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const result = await runWorkflowInstance(
+        workspacePath,
+        workflowPath,
+        logPath,
+        path.join(dir, 'run.error.ndjson'),
+      );
+      expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+
+      const stepEnds = readStepEnds(await fs.readFile(logPath, 'utf-8'));
+      expect(new Set(stepEnds.map((event) => event.step.registry_hash)).size).toBe(1);
+      expect(stepEnds.map((event) => event.output)).toEqual([
+        { value: 'from-env' },
+        { value: 'hello' },
+      ]);
+    } finally {
+      process.chdir(originalCwd);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('refuses to run when a plugin resolved outside its env does not satisfy the declared specifier', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rawbox-specifier-mismatch-run-'));
+    const workspacePath = path.join(dir, 'workspace.yaml');
+    const workflowPath = path.join(dir, 'mismatch.workflow.yaml');
+    const logPath = path.join(dir, 'run.ndjson');
+    await fs.writeFile(
+      workspacePath,
+      'kind: Workspace\nname: mismatch-run\nworkflowPathList: [./mismatch.workflow.yaml]\n',
+    );
+    await fs.writeFile(
+      workflowPath,
+      [
+        'kind: Workflow',
+        'formatVersion: "1.0"',
+        'name: mismatch-workflow',
+        'storage:',
+        '  defaultStrategy: { name: lmdb-kv, valueSizeMax: 1900 }',
+        '  keys:',
+        '    greeting: { seed: hello }',
+        'steps:',
+        '  - label: echo',
+        `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "^99.0.0"',
+        '    operation: value-ops/echo',
+        '    inputs: { value: greeting }',
+        '    outputs: { value: out }',
+        '',
+      ].join('\n'),
+    );
+
+    const originalCwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const result = await runWorkflowInstance(
+        workspacePath,
+        workflowPath,
+        logPath,
+        path.join(dir, 'run.error.ndjson'),
+      );
+      expect(result.isErr()).toBe(true);
+      expect(result._unsafeUnwrapErr()).toContain('0.1.0');
+      expect(result._unsafeUnwrapErr()).toContain('^99.0.0');
+
+      const events = readEvents(await fs.readFile(logPath, 'utf-8'));
+      expect(events.filter((event) => event.event === 'step.start')).toEqual([]);
+      expect(events.find((event) => event.event === 'bootstrap.error')).toMatchObject({
+        stage: 'resolve',
+      });
+    } finally {
+      process.chdir(originalCwd);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('emits a warn log event when an uncomparable specifier resolves outside its env', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rawbox-specifier-warn-run-'));
+    const workspacePath = path.join(dir, 'workspace.yaml');
+    const workflowPath = path.join(dir, 'warn.workflow.yaml');
+    const logPath = path.join(dir, 'run.ndjson');
+    await fs.writeFile(
+      workspacePath,
+      'kind: Workspace\nname: warn-run\nworkflowPathList: [./warn.workflow.yaml]\n',
+    );
+    await fs.writeFile(
+      workflowPath,
+      [
+        'kind: Workflow',
+        'formatVersion: "1.0"',
+        'name: warn-workflow',
+        'storage:',
+        '  defaultStrategy: { name: lmdb-kv, valueSizeMax: 1900 }',
+        '  keys:',
+        '    greeting: { seed: hello }',
+        'steps:',
+        '  - label: echo',
+        `    plugin: "${DEFAULT_PLUGIN}"`,
+        '    specifier: "latest"',
+        '    operation: value-ops/echo',
+        '    inputs: { value: greeting }',
+        '    outputs: { value: out }',
+        '',
+      ].join('\n'),
+    );
+
+    const originalCwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const result = await runWorkflowInstance(
+        workspacePath,
+        workflowPath,
+        logPath,
+        path.join(dir, 'run.error.ndjson'),
+      );
+      expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+
+      const events = readEvents(await fs.readFile(logPath, 'utf-8'));
+      const warnEvent = events.find(
+        (event) => event.event === 'log' && event.level === 'warn',
+      );
+      expect(warnEvent).toMatchObject({
+        event: 'log',
+        level: 'warn',
+        severity: 'warn',
+        message: expect.stringContaining('latest'),
+      });
+      expect(warnEvent).not.toHaveProperty('step');
+    } finally {
+      process.chdir(originalCwd);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

@@ -27,18 +27,6 @@ export const FormatVersion = Type.Literal(FORMAT_VERSION);
 export type FormatVersion = Static<typeof FormatVersion>;
 
 /**
- * `plugins:` — package name → npm dependency specifier, exactly the shape of
- * `dependencies` in a `package.json`. The specifier carries the source, so
- * there is no `source:` or `path:` field. Integrity hashes live in
- * `rawbox.lock`, never here.
- */
-export const PluginSpecifierRecord = Type.Record(
-  Type.String(),
-  Type.String({ minLength: 1 }),
-);
-export type PluginSpecifierRecord = Static<typeof PluginSpecifierRecord>;
-
-/**
  * One entry of `storage.keys` — **everything one key's declaration says, in one
  * place.**
  *
@@ -61,7 +49,7 @@ export type PluginSpecifierRecord = Static<typeof PluginSpecifierRecord>;
  * a key meant editing two, and every per-key rule had to merge them. `Storage`
  * is a `StrictObject`, so a document still writing either is rejected — by name
  * and with the replacing `keys:` entry printed, via
- * `collectRemovedStorageBlockProblems` (`validation.ts`), which runs ahead of
+ * `collectRemovedStorageBlockProblems` (`validation-pre-schema.ts`), which runs ahead of
  * the schema so the author gets the migration rather than "unknown property".
  *
  * The one thing the removal costs is the bare constant, which was two lines and
@@ -99,11 +87,21 @@ export type PluginSpecifierRecord = Static<typeof PluginSpecifierRecord>;
  * the one shape that must stay incapable of naming another workflow
  * (`@rawbox/store`, `box.ts`). Ownership is a property of the key, and this is
  * where a key's properties are stated.
+ *
+ * ## `maxAgeMs` — how often this key should be written
+ *
+ * Some step should write the key successfully at least this often. It is a
+ * declaration for a health check and nothing that runs reads it. Bounded by the
+ * safe-integer maximum rather than `TIMEOUT_MS_MAX`, which is a timer's limit:
+ * this is never a timer, and a daily job needs more than 24.8 days of headroom.
  */
 export const StorageKeyEntry = StrictObject({
   strategy: Type.Optional(BoxStrategy),
   seed: Type.Optional(Type.Unknown()),
   workflow: Type.Optional(Type.String({ minLength: 1 })),
+  maxAgeMs: Type.Optional(
+    Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+  ),
 });
 export type StorageKeyEntry = Static<typeof StorageKeyEntry>;
 
@@ -138,7 +136,6 @@ export const Workflow = StrictObject({
   formatVersion: FormatVersion,
   name: Type.String({ minLength: 1 }),
   description: Type.Optional(Type.String()),
-  plugins: PluginSpecifierRecord,
   storage: Storage,
   steps: Type.Array(Step),
 });
@@ -147,7 +144,7 @@ export type Workflow = Static<typeof Workflow>;
 // ---------------------------------------------------------------------------
 // Resolved runtime model
 //
-// The output of `resolveWorkflow` and the input of the XState machine layer.
+// The output of `resolveWorkflow` and the input of the machine layer.
 // The authoring format and the addressing model are deliberately separate
 // concerns, so this shape is defined independently of `Workflow`.
 //

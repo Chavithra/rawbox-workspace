@@ -4,22 +4,16 @@ import type {
   ObjectSchemaLike,
   SpecificContractRegistry,
 } from '../../core/contracts/contract-registry-types.js';
-import { setupContractRegistry } from '../../core/contracts/contract-registry-utils.js';
+import {
+  hasContractShape,
+  setupContractRegistry,
+} from '../../core/contracts/contract-registry-utils.js';
 import type { OperationContract } from './operation-contract-types.js';
 
 export function operationContractGuard(
   contract: object,
 ): contract is OperationContract {
-  return (
-    typeof contract === 'object' &&
-    contract !== null &&
-    'type' in contract &&
-    contract.type === 'operation' &&
-    'inputSchema' in contract &&
-    'outputSchema' in contract &&
-    'errorSchema' in contract &&
-    'version' in contract
-  );
+  return hasContractShape(contract, 'operation', ['inputSchema', 'outputSchema', 'errorSchema', 'version']);
 }
 
 export const setupOperationContractRegistry = <

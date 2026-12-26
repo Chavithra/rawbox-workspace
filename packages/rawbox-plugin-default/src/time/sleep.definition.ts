@@ -1,13 +1,14 @@
 import { ok } from '@rawbox/plugin/neverthrow';
 import { createOperationDefinition } from '../contract-registry.js';
+import { abortableSleep } from './abortable-sleep.js';
 
 const sleepDefinition = createOperationDefinition(
   './time/sleep.definition.js',
-  async (input) => {
+  async (input, context) => {
     const { ms } = input;
 
-    if (ms > 0) {
-      await new Promise((resolve) => setTimeout(resolve, ms));
+    if (context.signal.aborted || ms > 0) {
+      await abortableSleep(ms, context.signal);
     }
 
     return ok({

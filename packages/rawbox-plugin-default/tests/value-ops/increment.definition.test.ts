@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import incrementDefinition from '../../src/value-ops/increment.definition.js';
+import { inputIssues, wrongType } from '../support/input-issues.js';
 
 describe('increment.definition', () => {
   it('should default step to 1', async () => {
@@ -59,6 +60,6 @@ describe('increment.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ value: '4' });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/value', 'number')]);
   });
 });

@@ -42,7 +42,7 @@ import { getErrorMessage } from '../utils/error.js';
  * backend's service list wants; one service per workflow is how you get a
  * service list nobody can read.
  */
-export const DEFAULT_SERVICE_NAME = 'rawbox-cli';
+const DEFAULT_SERVICE_NAME = 'rawbox-cli';
 
 /**
  * Longest {@link OtelSession.shutdown} waits for the exporters to drain.
@@ -64,7 +64,7 @@ const SHUTDOWN_TIMEOUT_MS = 15_000;
  * activating on them would export to `localhost:4318` for a user who only
  * wanted to name their service.
  */
-export const OTEL_ACTIVATION_ENV_LIST = [
+const OTEL_ACTIVATION_ENV_LIST = [
   'OTEL_EXPORTER_OTLP_ENDPOINT',
   'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT',
 ] as const;
@@ -212,10 +212,10 @@ async function withTimeout<Value>(promise: Promise<Value>, timeoutMs: number): P
     return await Promise.race([
       promise,
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`timed out after ${timeoutMs}ms`)),
-          timeoutMs,
-        );
+        timer = setTimeout(() => {
+          void promise.catch(() => undefined);
+          reject(new Error(`timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
       }),
     ]);
   } finally {

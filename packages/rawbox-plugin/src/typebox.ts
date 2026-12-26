@@ -9,7 +9,7 @@
 // ## Why a passthrough rather than a root export
 //
 // The SDK's root export is about Rawbox — `setupPluginRegistry`,
-// `ObjectSchemaLike`, `TIMEOUT_MS_MAX`, `emitRunEvent`. Folding a foreign
+// `ObjectSchemaLike`, `TIMEOUT_MS_MAX`, `HandlerContext`, `HostRunEvent`. Folding a foreign
 // library's whole surface into it would blur what a reader is looking at, and
 // the import site would stop saying where the API came from. Named after the
 // package it passes through, the specifier tells the author two things at a

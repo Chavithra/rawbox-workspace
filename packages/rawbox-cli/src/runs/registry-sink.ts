@@ -9,7 +9,7 @@
 import { OUTCOME, RUN_EVENT, type RunEvent, type RunEventSink } from '@rawbox/runner';
 
 import { updateRegistryEntrySync } from './registry-io.js';
-import { RUN_STATUS } from './types.js';
+import { RUN_STATUS } from '@rawbox/runner/observe';
 
 /**
  * @param registryFilePath - The entry this sink updates — already written as

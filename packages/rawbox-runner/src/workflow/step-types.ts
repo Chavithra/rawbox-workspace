@@ -43,11 +43,18 @@ export const NON_CONTROL_FLOW_OPERATION_PATTERN =
   `^(?!control-flow/)${OPERATION_SEGMENT}(?:/${OPERATION_SEGMENT})*$`;
 
 /**
- * A package name declared as a key of the workflow's `plugins:` map.
- * Cross-referencing is an exact string match, checked by the resolver.
+ * Package name of the Rawbox plugin providing the step's operation.
  */
 export const PluginName = Type.String({ minLength: 1 });
 export type PluginName = Static<typeof PluginName>;
+
+/**
+ * npm dependency specifier for the step's plugin (semver range, `file:...`,
+ * `git+...`, tarball URL). Relative `file:` specifiers resolve against the
+ * workspace directory.
+ */
+export const PluginSpecifier = Type.String({ minLength: 1 });
+export type PluginSpecifier = Static<typeof PluginSpecifier>;
 
 /** An `operation:` value: resolves to `./<operation>.definition.js`. */
 export const OperationPath = Type.String({ pattern: OPERATION_PATH_PATTERN });
@@ -181,7 +188,7 @@ export const UNBOUNDED_TIMEOUT = 'unbounded';
  * it inverts it.
  *
  * The union produces the branch-dump diagnostic this format works hard to avoid
- * whenever it fails, so `collectTimeoutSpellingProblems` in `validation.ts`
+ * whenever it fails, so `collectTimeoutSpellingProblems` in `validation-pre-schema.ts`
  * runs *before* the schema and answers with the spelling to write instead.
  */
 export const StepTimeout = Type.Union([
@@ -190,9 +197,20 @@ export const StepTimeout = Type.Union([
 ]);
 export type StepTimeout = Static<typeof StepTimeout>;
 
+/**
+ * Declarative retry policy for transient step failures (thrown errors,
+ * timeouts, and logical `err(...)` results before the final attempt).
+ */
+export const StepRetry = StrictObject({
+  maxAttempts: Type.Integer({ minimum: 1 }),
+  backoffMs: Type.Integer({ minimum: 0, maximum: TIMEOUT_MS_MAX }),
+});
+export type StepRetry = Static<typeof StepRetry>;
+
 const stepCommonProperties = {
   label: Type.Optional(Type.String({ minLength: 1 })),
   plugin: PluginName,
+  specifier: PluginSpecifier,
   inputs: Type.Optional(InputRefRecord),
   errors: Type.Optional(ErrorRefRecord),
   /**
@@ -205,6 +223,7 @@ const stepCommonProperties = {
    * unparseable one; `collectTimeoutWarnings` says so in words.
    */
   timeoutMs: Type.Optional(StepTimeout),
+  retry: Type.Optional(StepRetry),
 };
 
 /** A regular operation step: `inputs:`, `outputs:`, `errors:`. */
@@ -239,7 +258,7 @@ export type Step = Static<typeof Step>;
 // ---------------------------------------------------------------------------
 // Resolved runtime model
 //
-// What `resolveWorkflow` emits and what the XState machine layer consumes: the
+// What `resolveWorkflow` emits and what the machine layer consumes: the
 // `(contractRegistryHash, definitionPath)` addressing pair plus fully expanded
 // box locations. Deliberately independent of the authoring model.
 //
@@ -277,6 +296,7 @@ export const ResolvedStep = StrictObject({
   timeoutMs: Type.Optional(
     Type.Integer({ minimum: 1, maximum: TIMEOUT_MS_MAX }),
   ),
+  retry: Type.Optional(StepRetry),
 });
 
 export type ResolvedStep = Static<typeof ResolvedStep>;

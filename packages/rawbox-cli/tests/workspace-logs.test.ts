@@ -5,10 +5,14 @@ import { fileURLToPath } from 'node:url';
 import * as p from '@clack/prompts';
 
 import { workspaceLogsCommand } from '../src/commands/workspace/logs.js';
-import { registryFilePathFor, runsDirFor } from '../src/runs/registry-io.js';
-import { RUN_REGISTRY_FORMAT, RUN_STATUS, type RunRegistryEntry } from '../src/runs/types.js';
-import type { ProcessProbe } from '../src/runs/pid-probe.js';
-import { parseSince, sortMerged, type MergedEvent } from '../src/workspace/log-merge.js';
+import {
+  registryFilePathFor,
+  runsDirFor,
+  RUN_REGISTRY_FORMAT,
+  RUN_STATUS,
+  type RunRegistryEntry,
+} from '@rawbox/runner/observe';
+import type { ProcessProbe } from '@rawbox/runner';
 
 // ---------------------------------------------------------------------------
 // `workspace logs` — merge ordering (interleaved timestamps, run_id tiebreak),
@@ -23,7 +27,7 @@ import { parseSince, sortMerged, type MergedEvent } from '../src/workspace/log-m
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.join(__dirname, 'temp-workspace-logs-test');
 
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 beforeEach(async () => {
   await fs.rm(rootDir, { recursive: true, force: true });
@@ -32,7 +36,7 @@ beforeEach(async () => {
   // the injectable `write`, captured below) — this only silences whatever a
   // friendly-empty-state `p.log.info` fallback might otherwise print through it.
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
-  exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  exitCode = undefined;
   vi.spyOn(p.log, 'error').mockImplementation((() => undefined) as never);
   vi.spyOn(p.log, 'info').mockImplementation((() => undefined) as never);
 });
@@ -130,14 +134,14 @@ describe('workspace logs — merge ordering', () => {
     ]);
 
     const capture = captureJsonLines();
-    await workspaceLogsCommand(fixture.workspaceDir, {
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       probe: alive,
       write: capture.write,
     });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const lines = capture.lines();
     expect(lines.map((l) => [l.run_id, l.event])).toEqual([
       ['run-a', 'run.start'],
@@ -183,16 +187,14 @@ describe('workspace logs — merge ordering', () => {
     ]);
 
     const capture = captureJsonLines();
-    await expect(
-      workspaceLogsCommand(fixture.workspaceDir, {
-        cwd: rootDir,
-        output: 'json',
-        probe: alive,
-        write: capture.write,
-      }),
-    ).resolves.toBeUndefined();
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
+      cwd: rootDir,
+      output: 'json',
+      probe: alive,
+      write: capture.write,
+    });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     expect(capture.lines().map((l) => l.event)).toEqual([
       'run.start',
       'step.start',
@@ -200,16 +202,6 @@ describe('workspace logs — merge ordering', () => {
       'step.progress',
       'step.end',
     ]);
-  });
-
-  it('sortMerged is a pure stable sort on (tsMs, runId) — unit-level guard for the tiebreak', () => {
-    const eventList: MergedEvent[] = [
-      { ts: 't', tsMs: 100, runId: 'z', workflow: 'w', event: {} },
-      { ts: 't', tsMs: 50, runId: 'a', workflow: 'w', event: {} },
-      { ts: 't', tsMs: 100, runId: 'a', workflow: 'w', event: {} },
-    ];
-    const sorted = sortMerged(eventList);
-    expect(sorted.map((e) => `${e.tsMs}:${e.runId}`)).toEqual(['50:a', '100:a', '100:z']);
   });
 });
 
@@ -239,14 +231,14 @@ describe('workspace logs — --run over finished runs (the post-mortem path)', (
     );
 
     const capture = captureJsonLines();
-    await workspaceLogsCommand(fixture.workspaceDir, {
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       runIdList: ['run-done-1', 'run-done-2'],
       write: capture.write,
     });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const lines = capture.lines();
     // Interleaved by ts regardless of which run finished "first" in wall time —
     // the same ordering rule a merge of two still-live runs would apply.
@@ -260,23 +252,15 @@ describe('workspace logs — --run over finished runs (the post-mortem path)', (
 
   it('errors clearly when a requested --run id has no registry entry', async () => {
     const fixture = await makeFixture('run-missing');
-    await workspaceLogsCommand(fixture.workspaceDir, {
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
       cwd: rootDir,
       runIdList: ['does-not-exist'],
     });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(exitCode).toBe(1);
   });
 });
 
 describe('workspace logs — --since window filtering', () => {
-  it('parses relative shorthand and ISO instants', () => {
-    const now = Date.parse('2026-01-01T00:10:00.000Z');
-    expect(parseSince('15m', now)).toBe(now - 15 * 60_000);
-    expect(parseSince('2h', now)).toBe(now - 2 * 3_600_000);
-    expect(parseSince('2026-01-01T00:00:00.000Z')).toBe(Date.parse('2026-01-01T00:00:00.000Z'));
-    expect(parseSince('not-a-time')).toBeUndefined();
-  });
-
   it('includes only runs whose lifetime overlaps the window, finished or still live', async () => {
     const fixture = await makeFixture('since-window');
     const now = Date.now();
@@ -307,7 +291,7 @@ describe('workspace logs — --since window filtering', () => {
     );
 
     const capture = captureJsonLines();
-    await workspaceLogsCommand(fixture.workspaceDir, {
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       since: '10m',
@@ -322,8 +306,8 @@ describe('workspace logs — --since window filtering', () => {
 
   it('rejects an unparseable --since value', async () => {
     const fixture = await makeFixture('since-invalid');
-    await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, since: 'nonsense' });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, since: 'nonsense' });
+    expect(exitCode).toBe(1);
   });
 });
 
@@ -333,9 +317,9 @@ describe('workspace logs — friendly empty states', () => {
     const dead = (): ProcessProbe => ({ alive: false });
     await writeRun(fixture, 'run-x', 'a', { status: RUN_STATUS.RUNNING }, []);
 
-    await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, probe: dead });
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, probe: dead });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
   });
 });
 
@@ -379,5 +363,223 @@ describe('workspace logs — -f follow', () => {
     expect(parsedList.some((e) => e.run_id === 'run-follow-a' && e.event === 'run.end')).toBe(true);
     // The run created *after* -f started is picked up without restarting the command.
     expect(parsedList.some((e) => e.run_id === 'run-follow-b' && e.event === 'run.start')).toBe(true);
+  });
+});
+
+describe('workspace logs — text rendering, error messages and --workflow', () => {
+  // picocolors may or may not emit escapes depending on the environment.
+  // eslint-disable-next-line no-control-regex
+  const stripAnsi = (text: string): string => text.replace(/\u001b\[[0-9;]*m/g, '');
+  const alive = (): ProcessProbe => ({ alive: true, startedAtMs: 0 });
+
+  it('prints one "HH:MM:SS.mmm [workflow] summary" line per event, in merged order', async () => {
+    const fixture = await makeFixture('text-lines');
+    await writeRun(fixture, 'run-a', 'alpha', { status: RUN_STATUS.RUNNING }, [
+      line('run-a', '2026-01-01T00:00:01.100Z', { event: 'run.start' }),
+      line('run-a', '2026-01-01T00:00:01.300Z', { event: 'step.end', step: { label: 'build' }, outcome: 'ok', duration_ms: 7 }),
+    ]);
+    await writeRun(fixture, 'run-b', 'beta', { status: RUN_STATUS.RUNNING }, [
+      line('run-b', '2026-01-01T00:00:01.200Z', { event: 'log', level: 'warn', message: 'careful' }),
+    ]);
+    const chunkList: string[] = [];
+
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
+      cwd: rootDir,
+      probe: alive,
+      write: (text) => chunkList.push(text),
+    });
+
+    expect(exitCode).toBe(0);
+    expect(stripAnsi(chunkList.join('')).split('\n')).toEqual([
+      '00:00:01.100 [alpha] run.start',
+      '00:00:01.200 [beta] log[warn] careful',
+      '00:00:01.300 [alpha] step.end build outcome=ok 7ms',
+      '',
+    ]);
+  });
+
+  it('--workflow narrows the live selection to the named workflows', async () => {
+    const fixture = await makeFixture('workflow-filter');
+    await writeRun(fixture, 'run-a', 'alpha', { status: RUN_STATUS.RUNNING }, [
+      line('run-a', '2026-01-01T00:00:01.000Z', { event: 'run.start' }),
+    ]);
+    await writeRun(fixture, 'run-b', 'beta', { status: RUN_STATUS.RUNNING }, [
+      line('run-b', '2026-01-01T00:00:01.000Z', { event: 'run.start' }),
+    ]);
+    const capture = captureJsonLines();
+
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
+      cwd: rootDir,
+      probe: alive,
+      workflowList: ['beta'],
+      output: 'json',
+      write: capture.write,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(capture.lines().map((entry) => entry.run_id)).toEqual(['run-b']);
+  });
+
+  it('names the missing ids in the --run error and the bad value in the --since error', async () => {
+    const fixture = await makeFixture('error-messages');
+    await writeRun(fixture, 'run-a', 'alpha', {}, []);
+
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, runIdList: ['run-a', 'nope', 'zip'] });
+    expect(exitCode).toBe(1);
+    expect(p.log.error).toHaveBeenLastCalledWith(expect.stringContaining('No run registry entry found for: nope, zip.'));
+
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, since: 'nonsense' });
+    expect(exitCode).toBe(1);
+    expect(p.log.error).toHaveBeenLastCalledWith(expect.stringContaining('--since "nonsense" is not a recognised instant'));
+  });
+
+  it.each([
+    [{ runIdList: ['run-a'], workflowList: ['other'] }, 'none of the requested runs matched'],
+    [{ since: '1s', workflowList: ['other'] }, 'no run overlaps the requested --since window'],
+    [{ probe: alive, workflowList: ['other'] }, 'no live runs (registry: running/bootstrapping with a verified pid) were found'],
+  ])('explains an empty selection (%j)', async (options, reason) => {
+    const fixture = await makeFixture('empty-reason');
+    await writeRun(fixture, 'run-a', 'alpha', { status: RUN_STATUS.RUNNING }, []);
+
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, ...options });
+
+    expect(exitCode).toBe(0);
+    expect(p.log.info).toHaveBeenLastCalledWith(
+      `No log lines to show for workspace "empty-reason" — ${reason}.`,
+    );
+  });
+});
+
+describe('workspace logs — --verbose', () => {
+  it('adds step values to text output, and leaves json output alone', async () => {
+    const fixture = await makeFixture('verbose');
+    const eventLine = line('run-a', '2026-01-01T00:00:01.000Z', {
+      event: 'step.start',
+      step: { label: 'build' },
+      input: { n: 1 },
+    });
+    await writeRun(fixture, 'run-a', 'alpha', {}, [eventLine]);
+    const run = async (options: { verbose?: boolean; output?: 'json' }): Promise<string> => {
+      const chunkList: string[] = [];
+      await workspaceLogsCommand(fixture.workspaceDir, {
+        cwd: rootDir,
+        runIdList: ['run-a'],
+        write: (text) => chunkList.push(text),
+        ...options,
+      });
+      return chunkList.join('');
+    };
+
+    expect(await run({ verbose: true })).toContain('step.start build input={"n":1}\n');
+    expect(await run({})).not.toContain('input=');
+    expect(await run({ verbose: true, output: 'json' })).toBe(`${eventLine}\n`);
+  });
+});
+
+describe('workspace logs — --until', () => {
+  const at = (minute: number): string => `2026-01-01T00:${String(minute).padStart(2, '0')}:00.000Z`;
+
+  /** `early` spans minutes 0–5, `long` 8–30, `late` 20–25. */
+  async function threeRuns(name: string): Promise<Fixture> {
+    const fixture = await makeFixture(name);
+    const add = async (runId: string, minuteList: number[]): Promise<void> => {
+      await writeRun(
+        fixture,
+        runId,
+        'a',
+        { started_at: at(minuteList[0]!), ended_at: at(minuteList.at(-1)!) },
+        minuteList.map((minute) => line(runId, at(minute), { event: 'run.start' })),
+      );
+    };
+    await add('early', [0, 5]);
+    await add('long', [8, 15, 30]);
+    await add('late', [20, 25]);
+    return fixture;
+  }
+
+  async function shownBy(
+    fixture: Fixture,
+    options: { since?: string; until?: string; runIdList?: string[] },
+  ): Promise<string[]> {
+    const capture = captureJsonLines();
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, {
+      cwd: rootDir,
+      output: 'json',
+      write: capture.write,
+      ...options,
+    });
+    return capture.lines().map((entry) => `${entry.run_id} ${entry.ts}`);
+  }
+
+  it('alone, selects finished runs started by then and hides later events, keeping one exactly at it', async () => {
+    const fixture = await threeRuns('until-alone');
+
+    expect(await shownBy(fixture, { until: at(15) })).toEqual([
+      `early ${at(0)}`,
+      `early ${at(5)}`,
+      `long ${at(8)}`,
+      `long ${at(15)}`,
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  it('with --since, drops runs outside the window but keeps a selected run\'s earlier events', async () => {
+    const fixture = await threeRuns('until-since');
+
+    expect(await shownBy(fixture, { since: at(10), until: at(15) })).toEqual([`long ${at(8)}`, `long ${at(15)}`]);
+  });
+
+  it('accepts the relative shorthand', async () => {
+    const fixture = await threeRuns('until-relative');
+
+    expect(await shownBy(fixture, { until: '1m' })).toHaveLength(7);
+    expect(await shownBy(fixture, { until: '36500d' })).toEqual([]);
+    expect(p.log.info).toHaveBeenLastCalledWith(expect.stringContaining('no run overlaps'));
+  });
+
+  it('accepts a window of one instant, and an empty --run list', async () => {
+    const fixture = await threeRuns('until-instant');
+
+    expect(await shownBy(fixture, { since: at(5), until: at(5), runIdList: [] })).toEqual([
+      `early ${at(0)}`,
+      `early ${at(5)}`,
+    ]);
+    expect(await shownBy(fixture, { since: at(6), until: at(8) })).toEqual([`long ${at(8)}`]);
+  });
+
+  it('keeps an event without a valid timestamp', async () => {
+    const fixture = await makeFixture('until-no-ts');
+    await writeRun(fixture, 'run-a', 'a', { started_at: at(0), ended_at: at(30) }, [
+      line('run-a', 'garbage', { event: 'run.start' }),
+      line('run-a', at(30), { event: 'run.end' }),
+    ]);
+
+    expect(await shownBy(fixture, { until: at(10) })).toEqual(['run-a garbage']);
+  });
+
+  it.each([
+    [{ until: 'nonsense' }, '--until "nonsense" is not a recognised instant'],
+    [{ since: at(10), until: at(9) }, `--until "${at(9)}" is earlier than --since "${at(10)}"`],
+    [{ until: at(9), runIdList: ['early'] }, '--until cannot be combined with --run'],
+    [{ until: at(9), follow: true, maxPolls: 1 }, '--until cannot be combined with --follow'],
+  ])('refuses %j', async (options, message) => {
+    const fixture = await threeRuns('until-refused');
+
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, write: () => undefined, ...options });
+
+    expect(exitCode).toBe(1);
+    expect(p.log.error).toHaveBeenLastCalledWith(expect.stringContaining(message));
+  });
+
+  it.each([
+    [{ until: at(0), workflowList: ['other'] }, 'no run overlaps the requested --until window'],
+    [{ since: at(0), until: at(1), workflowList: ['other'] }, 'no run overlaps the requested --since/--until window'],
+  ])('explains an empty selection (%j)', async (options, reason) => {
+    const fixture = await threeRuns('until-empty');
+
+    exitCode = await workspaceLogsCommand(fixture.workspaceDir, { cwd: rootDir, ...options });
+
+    expect(exitCode).toBe(0);
+    expect(p.log.info).toHaveBeenLastCalledWith(expect.stringContaining(reason));
   });
 });

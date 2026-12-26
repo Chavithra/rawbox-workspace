@@ -4,21 +4,16 @@ import type {
   ObjectSchemaLike,
   SpecificContractRegistry,
 } from '../../core/contracts/contract-registry-types.js';
-import { setupContractRegistry } from '../../core/contracts/contract-registry-utils.js';
+import {
+  hasContractShape,
+  setupContractRegistry,
+} from '../../core/contracts/contract-registry-utils.js';
 import { type ControlFlowContract } from './control-flow-contract-types.js';
 
 export function controlFlowContractGuard(
   contract: object,
 ): contract is ControlFlowContract {
-  return (
-    typeof contract === 'object' &&
-    contract !== null &&
-    'type' in contract &&
-    contract.type === 'control-flow' &&
-    'inputSchema' in contract &&
-    'errorSchema' in contract &&
-    'version' in contract
-  );
+  return hasContractShape(contract, 'control-flow', ['inputSchema', 'errorSchema', 'version']);
 }
 
 export const setupControlFlowContractRegistry = <

@@ -130,10 +130,13 @@ describe('the lmdb-kv descriptor row', () => {
     const keyBudget = keyBudgetOf(LMDB_KV, 'cache_entry', 'declared');
 
     expect(descriptor.budget).toBeTypeOf('function');
-    expect(keyBudget).toBeDefined();
-    expect(keyBudget?.budgetable).toBe(true);
-    expect(keyBudget?.key).toBe('cache_entry');
-    expect(keyBudget?.source).toBe('declared');
+    expect(keyBudget).toMatchObject({
+      budgetable: true,
+      key: 'cache_entry',
+      source: 'declared',
+      entryCount: 1,
+      keySizeMax: 11,
+    });
   });
 
   it('addresses the shared LMDB workspace store', () => {
@@ -190,15 +193,26 @@ describe('the lmdb-fifo descriptor row', () => {
     expect(fifoWidth).toBeGreaterThan(kvWidth!);
   });
 
+  it('uses queueSizeMax - 1 (not + 1) as the widest ring index at the digit boundary', () => {
+    const fifo10 = { ...LMDB_FIFO, queueSizeMax: 10 };
+
+    // Highest index is 9 (1 digit), not 10 or 11 (2 digits): `fifo:job_queue:data:9` is 21 bytes.
+    expect(descriptorFor(fifo10).keySizeMax?.('job_queue', fifo10)).toBe(21);
+  });
+
   it('declares a budget function and computes a budget via keyBudgetOf', () => {
     const descriptor = descriptorFor(LMDB_FIFO);
     const keyBudget = keyBudgetOf(LMDB_FIFO, 'job_queue', 'bound');
 
     expect(descriptor.budget).toBeTypeOf('function');
-    expect(keyBudget).toBeDefined();
-    expect(keyBudget?.budgetable).toBe(true);
-    expect(keyBudget?.key).toBe('job_queue');
-    expect(keyBudget?.source).toBe('bound');
+    // Seven usable slots, and the two cursors.
+    expect(keyBudget).toMatchObject({
+      budgetable: true,
+      key: 'job_queue',
+      source: 'bound',
+      entryCount: 9,
+      keySizeMax: 21,
+    });
   });
 
   it('shares the LMDB workspace store identity with lmdb-kv', () => {
@@ -233,6 +247,61 @@ describe('budgetForKey and budgetForStorage on LMDB strategies', () => {
       'sleep_ms',
       'slept_at',
     ]);
+  });
+
+  it('sweeps each key once: strategies, then seed, then bound keys, with the source of the first', () => {
+    const budget = budgetForStorage({
+      defaultStrategy: LMDB_KV,
+      strategies: { b: LMDB_FIFO, a: LMDB_KV },
+      seed: { c: 1, b: ['x'] },
+      boundKeyList: ['d', 'a', 'd', 'c', 'e'],
+    });
+
+    expect(budget.keyBudgetList.map(({ key, source }) => [key, source])).toEqual([
+      ['b', 'declared'],
+      ['a', 'declared'],
+      ['c', 'declared'],
+      ['d', 'bound'],
+      ['e', 'bound'],
+    ]);
+    expect(budget.keyBudgetList[0]).toEqual(budgetForKey('b', LMDB_FIFO, 'declared'));
+  });
+
+  it('gives a key named like an Object.prototype member the default strategy', () => {
+    const budget = budgetForStorage({
+      defaultStrategy: LMDB_KV,
+      strategies: { job_queue: LMDB_FIFO },
+      seed: { constructor: 1 },
+      boundKeyList: ['toString'],
+    });
+
+    expect(budget.keyBudgetList).toEqual([
+      budgetForKey('job_queue', LMDB_FIFO, 'declared'),
+      budgetForKey('constructor', LMDB_KV, 'declared'),
+      budgetForKey('toString', LMDB_KV, 'bound'),
+    ]);
+  });
+
+  it('adds overflowPageCount to leafPageShare and forwards residualFactor when sizing volumes', () => {
+    const overflowing = { name: 'lmdb-kv' as const, valueSizeMax: 500_000 };
+    const storage: BoxStorage = {
+      defaultStrategy: overflowing,
+      strategies: { blob: overflowing },
+    };
+
+    const budget = budgetForStorage(storage);
+    const keyBudget = budget.keyBudgetList[0]!;
+
+    expect(keyBudget.usesOverflowPages).toBe(true);
+    expect(keyBudget.overflowPageCount).toBe(123);
+    expect(budget.pageCountMax).toBe(
+      Math.ceil(keyBudget.leafPageShare + keyBudget.overflowPageCount),
+    );
+    expect(budget.pageCountMax).toBe(124);
+    expect(budget.recommendedVolumeBytes).toBe(602_112);
+
+    const higherResidual = budgetForStorage(storage, { residualFactor: 2 });
+    expect(higherResidual.recommendedVolumeBytes).toBe(1_044_480);
   });
 });
 

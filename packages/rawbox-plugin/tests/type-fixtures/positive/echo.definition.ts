@@ -12,7 +12,16 @@ import { err, ok } from 'neverthrow';
 
 import { createOperationDefinition } from './registry.js';
 
-export default createOperationDefinition('./echo.definition.js', async (input) => {
+export default createOperationDefinition('./echo.definition.js', async (input, context) => {
+  // --- context: HandlerContext ---
+  const routed: boolean = context.emitRunEvent({ event: 'log', level: 'info', message: 'echo' });
+  // @ts-expect-error `emitRunEvent` requires `{ event: string }`, not a bare string
+  const invalidEmit = context.emitRunEvent('not-an-event');
+  // @ts-expect-error `routed` is boolean, not string — proves context is not `any`
+  const routedAsString: string = context.emitRunEvent({ event: 'log' });
+  // @ts-expect-error `nonExistent` is not on HandlerContext — proves context is not `any`
+  const missingContextMethod = context.nonExistent;
+
   // --- number ---
   const a: number = input.a;
   // @ts-expect-error `a` is number, not string — proves the type is not `any`
@@ -49,6 +58,10 @@ export default createOperationDefinition('./echo.definition.js', async (input) =
   const absent = input.zzz;
 
   void [
+    routed,
+    invalidEmit,
+    routedAsString,
+    missingContextMethod,
     a,
     aAsString,
     b,

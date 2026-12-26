@@ -3,10 +3,6 @@
   "formatVersion": "1.0",
   "name": "example",
   "description": "A clean, self-documenting workflow example",
-  "plugins": {
-    "@rawbox/rawbox-plugin-default": "^1.0.0",
-    "@acme/rawbox-plugin-kraken": "file:../../packages/rawbox-plugin-kraken"
-  },
   "storage": {
     "defaultStrategy": { "name": "lmdb-kv", "valueSizeMax": 1900 },
     "keys": {
@@ -24,6 +20,7 @@
     {
       "label": "sleep-step",
       "plugin": "@rawbox/rawbox-plugin-default",
+      "specifier": "^1.0.0",
       "operation": "time/sleep",
       "inputs": { "ms": "sleep_ms" },
       "outputs": { "timestamp": "sleep_done_at" },
@@ -32,6 +29,7 @@
     {
       "label": "drain-step",
       "plugin": "@acme/rawbox-plugin-kraken",
+      "specifier": "file:../../packages/rawbox-plugin-kraken",
       "operation": "queue/drain",
       "inputs": {
         "item": "queue_items",
@@ -43,6 +41,7 @@
     {
       "label": "check-ready",
       "plugin": "@rawbox/rawbox-plugin-default",
+      "specifier": "^1.0.0",
       "operation": "control-flow/branch",
       "inputs": {
         "condition": "is_ready",

@@ -1,6 +1,6 @@
 import { ok } from '@rawbox/plugin/neverthrow';
-import { emitRunEvent } from '@rawbox/plugin';
 import { createOperationDefinition } from '../contract-registry.js';
+import { emitLogOrConsole, toSerializable } from '../emit-log.js';
 import { SNAPSHOT_VALUE_FIELD_LIST } from './snapshot-fields.js';
 
 /**
@@ -44,7 +44,7 @@ import { SNAPSHOT_VALUE_FIELD_LIST } from './snapshot-fields.js';
  */
 const snapshotDefinition = createOperationDefinition(
   './observability/snapshot.definition.js',
-  async (input) => {
+  async (input, context) => {
     const { label } = input;
     const timestamp = Date.now();
 
@@ -52,7 +52,7 @@ const snapshotDefinition = createOperationDefinition(
     for (const field of SNAPSHOT_VALUE_FIELD_LIST) {
       const value = input[field];
       if (value !== undefined) {
-        snapshot[field] = value;
+        snapshot[field] = toSerializable(value);
       }
     }
 
@@ -60,18 +60,8 @@ const snapshotDefinition = createOperationDefinition(
     const message =
       label !== undefined ? `Snapshot: ${label}` : 'Workflow snapshot';
 
-    const routed = emitRunEvent({
-      event: 'log',
-      level: 'info',
-      message,
-      data: snapshot,
-    });
-
-    if (!routed) {
-      console.info(
-        JSON.stringify({ timestamp, level: 'info', message, data: snapshot }),
-      );
-    }
+    const line = { level: 'info', message, data: snapshot } as const;
+    emitLogOrConsole(context, line, { timestamp, ...line });
 
     return ok({
       ...(label !== undefined ? { label } : {}),

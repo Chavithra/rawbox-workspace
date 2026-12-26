@@ -2,35 +2,33 @@
  * `store get <workspace> <workflow> <key> [--full]` — prints one storage
  * key's value, non-destructively on both strategies.
  *
- * Reads exclusively through `BoxObserverLmdb.peekSync`/`peekAllSync` — never
- * `getSync`, which on an `lmdb-fifo` box is a *destructive dequeue*
- * (rawbox-store/README.md, "Observation — `peek` is not `get`"). There is no write or delete flag on this
- * command, anywhere, on purpose: mutating state by hand is out of scope for
- * `store` (OBSERVABILITY.md, "CLI surfaces"'s no-write-flag rule).
+ * Reads exclusively through the observers' `peek`/`peekAll`
+ * (`../../store/observers.js`) — never `get`, which on a FIFO is a
+ * *destructive dequeue* (rawbox-store/README.md, "Observation — `peek` is not
+ * `get`"). There is no write or delete flag on this command, anywhere, on
+ * purpose: mutating state by hand is out of scope for `store`
+ * (OBSERVABILITY.md, "CLI surfaces"'s no-write-flag rule).
  *
- * The strategy needed to build a `BoxLocation` (`peekSync` takes one) comes
- * from the observer's own enumeration — `BoxObserverLmdb.listKeysSync`
- * infers it from the layout, so this command never has to be told, and never
- * needs a workflow document. For a FIFO, `queueSizeMax` is reconstructed from
- * the enumerated cursors (`../../store/fifo-reconstruct.js`) rather than
- * declared — see that module for why the reconstruction is exact.
+ * Each key's strategy comes from the observer's own enumeration, so this
+ * command never has to be told it and never needs a workflow document.
  */
 
 import * as p from '@clack/prompts';
 import pc from 'picocolors';
-import { BoxObserverLmdb } from '@rawbox/store/box-observer-lmdb';
-import type { BoxInspection, BoxLocation, BoxObserver } from '@rawbox/store';
+import { ok, err, type Result } from 'neverthrow';
 
 import { resolveStoreTarget } from '../../store/target.js';
-import { reconstructQueueSizeMax } from '../../store/fifo-reconstruct.js';
 import {
   hasDeclaredBackends,
+  isFifoStrategy,
   openWorkspaceObserverSet,
   queueDepthOf,
   type ObservedInspection,
+  type WorkspaceObserverSet,
 } from '../../store/observers.js';
+import type { ExitCode } from '../../utils/exit.js';
 
-export interface StoreGetOptions {
+interface StoreGetOptions {
   full?: boolean;
   output?: 'text' | 'json';
   cwd?: string;
@@ -50,33 +48,41 @@ function renderValue(value: unknown, full: boolean): string {
   );
 }
 
-function locationFor(
+async function resolveEntriesToGet(
+  observerSet: WorkspaceObserverSet,
+  hasBackends: boolean,
   workspaceName: string,
   workflow: string,
   key: string,
-  entry: BoxInspection,
-): BoxLocation {
-  if (entry.strategy === 'lmdb-fifo' && entry.fifo !== undefined) {
-    return {
-      workspace: workspaceName,
-      workflow,
-      key,
-      strategy: {
-        name: 'lmdb-fifo',
-        queueSizeMax: reconstructQueueSizeMax(entry.fifo),
-        // Unused by the read path (`peekStatic`/`peekAllStatic` never
-        // consult `valueSizeMax`); kept truthful and schema-legal (>= 1).
-        valueSizeMax: Math.max(entry.valueSizeMaxBytes, 1),
-      },
-    };
+): Promise<Result<ObservedInspection[], string>> {
+  if (observerSet.lmdbOpenError !== undefined && !hasBackends) {
+    // Friendly empty state, but `get` always needed a specific value, so this
+    // is a failure a script can act on — unlike `store list`'s exit 0.
+    return err(
+      `No storage state found for workspace "${workspaceName}" — nothing has been ` +
+        `written yet, so key "${key}" does not exist. (${observerSet.lmdbOpenError})`,
+    );
   }
 
-  return {
-    workspace: workspaceName,
-    workflow,
-    key,
-    strategy: { name: 'lmdb-kv', valueSizeMax: Math.max(entry.valueSizeMaxBytes, 1) },
-  };
+  for (const warning of observerSet.backendWarningList) {
+    p.log.warn(pc.yellow(warning));
+  }
+
+  const keysResult = await observerSet.listKeys(workflow);
+  if (keysResult.isErr()) {
+    return err(
+      `Workflow "${workflow}" has no storage state in workspace "${workspaceName}": ${keysResult.error}`,
+    );
+  }
+
+  const entryList = keysResult.value.filter((entry) => entry.key === key);
+  if (entryList.length === 0) {
+    return err(
+      `Key "${key}" does not exist in workflow "${workflow}" of workspace "${workspaceName}".`,
+    );
+  }
+
+  return ok(entryList);
 }
 
 export async function storeGetCommand(
@@ -84,141 +90,66 @@ export async function storeGetCommand(
   workflow: string,
   key: string,
   options: StoreGetOptions = {},
-): Promise<void> {
+): Promise<ExitCode> {
   const cwd = options.cwd ?? process.cwd();
   const full = options.full ?? false;
 
   const targetResult = await resolveStoreTarget(workspaceArg, cwd);
   if (targetResult.isErr()) {
     p.log.error(pc.red(targetResult.error));
-    process.exit(1);
-    return;
+    return 1;
   }
   const target = targetResult.value;
-
-  if (!hasDeclaredBackends(target)) {
-    const openResult = BoxObserverLmdb.openSync(target.workspaceName, target.dataRootUrl);
-    if (openResult.isErr()) {
-      // Friendly empty state, but `get` always needed a specific value, so this
-      // is a failure a script can act on — unlike `store list`'s exit 0.
-      p.log.error(
-        pc.red(
-          `No storage state found for workspace "${target.workspaceName}" — nothing has been ` +
-            `written yet, so key "${key}" does not exist. (${openResult.error})`,
-        ),
-      );
-      process.exit(1);
-      return;
-    }
-    const observer: BoxObserver = openResult.value;
-
-    try {
-      const keysResult = observer.listKeysSync(workflow);
-      if (keysResult.isErr()) {
-        p.log.error(
-          pc.red(
-            `Workflow "${workflow}" has no storage state in workspace "${target.workspaceName}": ${keysResult.error}`,
-          ),
-        );
-        process.exit(1);
-        return;
-      }
-
-      const entryList = keysResult.value.filter((entry) => entry.key === key);
-      if (entryList.length === 0) {
-        p.log.error(
-          pc.red(
-            `Key "${key}" does not exist in workflow "${workflow}" of workspace "${target.workspaceName}".`,
-          ),
-        );
-        process.exit(1);
-        return;
-      }
-
-      const resultList: GetResult[] = entryList.map((entry) => {
-        const location = locationFor(target.workspaceName, workflow, key, entry);
-
-        if (entry.strategy === 'lmdb-fifo') {
-          const all = observer.peekAllSync(location);
-          return {
-            entry,
-            elements: all.isOk() ? all.value : undefined,
-            value: undefined as unknown,
-            error: all.isErr() ? all.error : undefined,
-          };
-        }
-
-        const value = observer.peekSync(location);
-        return {
-          entry,
-          elements: undefined as unknown[] | undefined,
-          value: value.isOk() ? value.value : undefined,
-          error: value.isErr() ? value.error : undefined,
-        };
-      });
-
-      printGetResult(resultList, workflow, key, options, full);
-    } finally {
-      observer.closeSync();
-    }
-    return;
-  }
-
   const observerSet = await openWorkspaceObserverSet(target);
 
   try {
-    for (const warning of observerSet.backendWarningList) {
-      p.log.warn(pc.yellow(warning));
-    }
-
-    const keysResult = await observerSet.listKeys(workflow);
-    if (keysResult.isErr()) {
-      p.log.error(
-        pc.red(
-          `Workflow "${workflow}" has no storage state in workspace "${target.workspaceName}": ${keysResult.error}`,
-        ),
-      );
-      process.exit(1);
-      return;
-    }
-
-    const entryList = keysResult.value.filter((entry) => entry.key === key);
-    if (entryList.length === 0) {
-      p.log.error(
-        pc.red(
-          `Key "${key}" does not exist in workflow "${workflow}" of workspace "${target.workspaceName}".`,
-        ),
-      );
-      process.exit(1);
-      return;
+    const entryListResult = await resolveEntriesToGet(
+      observerSet,
+      hasDeclaredBackends(target),
+      target.workspaceName,
+      workflow,
+      key,
+    );
+    if (entryListResult.isErr()) {
+      p.log.error(pc.red(entryListResult.error));
+      return 1;
     }
 
     const resultList: GetResult[] = [];
-    for (const entry of entryList) {
-      if (entry.strategy === 'lmdb-fifo' || entry.strategy === 'pg-fifo') {
-        const all = await observerSet.peekAll(entry, workflow, key);
-        resultList.push({
-          entry,
-          elements: all.isOk() ? all.value : undefined,
-          value: undefined as unknown,
-          error: all.isErr() ? all.error : undefined,
-        });
-        continue;
-      }
-
-      const value = await observerSet.peek(entry, workflow, key);
-      resultList.push({
-        entry,
-        elements: undefined,
-        value: value.isOk() ? value.value : undefined,
-        error: value.isErr() ? value.error : undefined,
-      });
+    for (const entry of entryListResult.value) {
+      resultList.push(await readEntry(observerSet, entry, workflow, key));
     }
 
     printGetResult(resultList, workflow, key, options, full);
   } finally {
     await observerSet.close();
   }
+  return 0;
+}
+
+/** Reads one entry without consuming it: a queue's whole contents, or a key's single value. */
+async function readEntry(
+  observerSet: WorkspaceObserverSet,
+  entry: ObservedInspection,
+  workflow: string,
+  key: string,
+): Promise<GetResult> {
+  if (isFifoStrategy(entry.strategy)) {
+    const all = await observerSet.peekAll(entry, workflow, key);
+    return {
+      entry,
+      elements: all.isOk() ? all.value : undefined,
+      value: undefined,
+      error: all.isErr() ? all.error : undefined,
+    };
+  }
+  const value = await observerSet.peek(entry, workflow, key);
+  return {
+    entry,
+    elements: undefined,
+    value: value.isOk() ? value.value : undefined,
+    error: value.isErr() ? value.error : undefined,
+  };
 }
 
 interface GetResult {

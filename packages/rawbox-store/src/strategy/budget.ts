@@ -19,27 +19,15 @@ import { keyBudgetOf } from './descriptor.js';
 //
 // ## Why the split is where it is
 //
-// `budgetForKey` used to make that choice with a ternary in `box-size.ts`:
-//
-// ```ts
-// strategy.name === 'lmdb-fifo' ? budgetForFifoKey(...) : budgetForKvKey(...)
-// ```
-//
-// The `else` was a catch-all. **Every strategy that was not `lmdb-fifo` was
-// charged LMDB page arithmetic** — leaf pages, overflow pages, `entryOverhead`
-// — whatever its backend. A strategy stored on a server this process does not
-// provision would have been handed a confident, entirely invented number, and
-// nothing in the shape of the result would have said so.
-//
-// The honest answer is that some strategies have no budget, which
-// `StrategyDescriptor.budget` already says by being optional. Reading it means
-// calling `descriptorFor`, and **`box-size.ts` must not import
-// `strategy/descriptor.ts`**: the descriptor imports the two budget functions
+// LMDB page arithmetic must never be charged to a strategy stored on a server
+// this process does not provision: the result would be a confident, invented
+// number. Some strategies have no budget, which `StrategyDescriptor.budget` says
+// by being optional. Reading it means calling `descriptorFor`, and
+// **`box-size.ts` must not import `strategy/descriptor.ts`**: the descriptor imports the two budget functions
 // *from* `box-size.ts`, so the reverse import closes a cycle (the same one-way
 // rule `descriptor -> fifo-ring` follows, with `box-peek` re-exporting). So the
-// dispatch moved to this side of the boundary — and `budgetForStorage` had to
-// move with it, because it calls the dispatcher once per key and would have
-// re-created the cycle on its own.
+// dispatch is on this side of the boundary, and so is `budgetForStorage`, which
+// calls the dispatcher once per key.
 //
 // The direction is worth restating because it is load-bearing:
 //
@@ -271,6 +259,23 @@ export interface StorageBudget {
   readonly residualFactor: number;
 }
 
+/** A key may be named `constructor`, so only the block's own entries count. */
+function ownStrategyOf(
+  strategies: BoxStorage['strategies'],
+  key: string,
+): BoxStrategy | undefined {
+  return strategies !== undefined && Object.hasOwn(strategies, key)
+    ? strategies[key]
+    : undefined;
+}
+
+function sumOver(
+  keyBudgetList: readonly KeyBudget[],
+  figureOf: (keyBudget: KeyBudget) => number,
+): number {
+  return keyBudgetList.reduce((total, keyBudget) => total + figureOf(keyBudget), 0);
+}
+
 /**
  * Sum over a `storage:` block and the keys its steps bind.
  *
@@ -303,51 +308,22 @@ export function budgetForStorage(
   storage: BoxStorage,
   options?: Pick<VolumeRecommendationOptions, 'residualFactor'>,
 ): StorageBudget {
-  const defaultStrategy = storage.defaultStrategy;
-  const strategies = storage.strategies;
-  const seed = storage.seed;
+  const { defaultStrategy, strategies, seed, boundKeyList = [] } = storage;
+  const declaredKeySet = new Set([
+    ...Object.keys(strategies ?? {}),
+    ...Object.keys(seed ?? {}),
+  ]);
+  const undeclaredKeySet = new Set(boundKeyList.filter((key) => !declaredKeySet.has(key)));
 
-  const declaredKeyList: string[] = [];
-
-  if (strategies) {
-    declaredKeyList.push(...Object.keys(strategies));
-  }
-
-  if (seed) {
-    for (const key of Object.keys(seed)) {
-      if (!declaredKeyList.includes(key)) {
-        declaredKeyList.push(key);
-      }
-    }
-  }
-
-  const boundKeyList: string[] = [];
-
-  for (const key of storage.boundKeyList ?? []) {
-    if (!declaredKeyList.includes(key) && !boundKeyList.includes(key)) {
-      boundKeyList.push(key);
-    }
-  }
+  const budgetOf = (key: string, source: KeyBudgetSource): KeyBudgetOutcome =>
+    budgetForKey(key, ownStrategyOf(strategies, key) ?? defaultStrategy, source);
 
   // Every swept key produces an outcome, and the partition is what decides
   // which of them the sums below may see. Nothing is filtered out on the way.
   const { keyBudgetList, unbudgetableKeyList } = partitionKeyBudgetOutcomeList([
-    ...declaredKeyList.map((key) =>
-      budgetForKey(key, strategies?.[key] ?? defaultStrategy, 'declared'),
-    ),
-    ...boundKeyList.map((key) =>
-      budgetForKey(key, strategies?.[key] ?? defaultStrategy, 'bound'),
-    ),
+    ...[...declaredKeySet].map((key) => budgetOf(key, 'declared')),
+    ...[...undeclaredKeySet].map((key) => budgetOf(key, 'bound')),
   ]);
-
-  const dataBytesMax = keyBudgetList.reduce(
-    (total, keyBudget) => total + keyBudget.dataBytesMax,
-    0,
-  );
-  const entryCount = keyBudgetList.reduce(
-    (total, keyBudget) => total + keyBudget.entryCount,
-    0,
-  );
 
   // Leaf shares accumulate across keys and round **once**; overflow pages are
   // already whole and are simply added. Rounding per key would charge every
@@ -369,8 +345,8 @@ export function budgetForStorage(
   return {
     keyBudgetList,
     unbudgetableKeyList,
-    entryCount,
-    dataBytesMax,
+    entryCount: sumOver(keyBudgetList, (keyBudget) => keyBudget.entryCount),
+    dataBytesMax: sumOver(keyBudgetList, (keyBudget) => keyBudget.dataBytesMax),
     pageCountMax,
     recommendedVolumeBytes: recommendedVolumeBytesFor(pageCountMax, {
       workflowCount,

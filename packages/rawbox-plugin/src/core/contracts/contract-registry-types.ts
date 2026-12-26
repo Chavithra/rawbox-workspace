@@ -4,7 +4,7 @@ export const DefinitionPath = Type.String();
 export type DefinitionPath = Static<typeof DefinitionPath>;
 
 export const ContractRegistryPath = Type.String();
-export type ContractRegistryPath = Static<typeof DefinitionPath>;
+export type ContractRegistryPath = Static<typeof ContractRegistryPath>;
 
 /**
  * The structural shape the SDK requires of a contract schema.
@@ -36,7 +36,7 @@ export interface ObjectSchemaLike {
  *
  * This is deliberately **not** a constraint and must never be used as one — it
  * is the single remaining `TObject` in the SDK. It exists only for the erased
- * dynamic-load path (`loadDefinition` and the definition caches), where the
+ * dynamic-load path (`loadDefinition`), where the
  * concrete schema is unknown at compile time and the loaded value is cast into
  * place rather than statically unified with anything a plugin wrote.
  *
@@ -71,8 +71,15 @@ export type AnyObjectSchema = TObject;
  */
 export const TIMEOUT_MS_MAX = 2147483647;
 
+export const CONTRACT_TYPE = {
+  OPERATION: 'operation',
+  CONTROL_FLOW: 'control-flow',
+} as const;
+
+export type ContractType = (typeof CONTRACT_TYPE)[keyof typeof CONTRACT_TYPE];
+
 export interface Contract {
-  type: string;
+  type: ContractType;
 
   /**
    * How long the host may let this component's handler run before the run is

@@ -4,8 +4,12 @@
  * one async-facing `WorkspaceObserverSet` for `store list`, `store get`,
  * `store watch`, and `workspace status`.
  *
- * Workspaces without a `backends:` block stay on each command's pre-existing
- * synchronous `BoxObserverLmdb` fast path (`!hasDeclaredBackends(target)`).
+ * A workspace without a `backends:` block is simply a set of one.
+ *
+ * Every LMDB call here is a synchronous `BoxObserverLmdb` method that resets
+ * its read transaction before returning, so an `await` between two calls never
+ * leaves a transaction pinned. That is what lets `store watch`, which polls
+ * for as long as it runs, use this set for the LMDB-only case too.
  */
 
 import { BoxObserverLmdb } from '@rawbox/store/box-observer-lmdb';
@@ -23,6 +27,12 @@ export interface ObservedInspection extends BoxInspection {
 }
 
 export interface WorkspaceObserverSet {
+  /**
+   * The open local observer, when there is one. Exposed for `store watch`'s
+   * `onPoll` test seam, which inspects LMDB's reader table; commands observe
+   * through the methods below.
+   */
+  readonly lmdbObserver: BoxObserverLmdb | undefined;
   readonly lmdbOpenError: string | undefined;
   readonly backendWarningList: readonly string[];
   listWorkflows(): Promise<Result<string[], string>>;
@@ -89,6 +99,25 @@ function locationFor(
   };
 }
 
+function collectWorkflowNames(
+  result: Result<string[], string>,
+  nameSet: Set<string>,
+  errorList: string[],
+): boolean {
+  if (result.isErr()) {
+    errorList.push(result.error);
+    return false;
+  }
+  for (const name of result.value) {
+    nameSet.add(name);
+  }
+  return true;
+}
+
+export function isFifoStrategy(strategy: string): boolean {
+  return strategy === 'lmdb-fifo' || strategy === 'pg-fifo';
+}
+
 export async function openWorkspaceObserverSet(
   target: Pick<StoreTarget, 'workspaceName' | 'dataRootUrl' | 'workspaceDoc' | 'workspaceDocPath'>,
 ): Promise<WorkspaceObserverSet> {
@@ -137,6 +166,7 @@ export async function openWorkspaceObserverSet(
   const workspaceName = target.workspaceName;
 
   return {
+    lmdbObserver,
     lmdbOpenError,
     backendWarningList,
 
@@ -146,27 +176,11 @@ export async function openWorkspaceObserverSet(
       let sawSource = false;
 
       if (lmdbObserver !== undefined) {
-        const result = lmdbObserver.listWorkflowsSync();
-        if (result.isOk()) {
-          sawSource = true;
-          for (const name of result.value) {
-            nameSet.add(name);
-          }
-        } else {
-          errorList.push(result.error);
-        }
+        sawSource = collectWorkflowNames(lmdbObserver.listWorkflowsSync(), nameSet, errorList) || sawSource;
       }
 
       for (const { observer } of pgObserverList) {
-        const result = await observer.listWorkflows();
-        if (result.isOk()) {
-          sawSource = true;
-          for (const name of result.value) {
-            nameSet.add(name);
-          }
-        } else {
-          errorList.push(result.error);
-        }
+        sawSource = collectWorkflowNames(await observer.listWorkflows(), nameSet, errorList) || sawSource;
       }
 
       if (!sawSource) {

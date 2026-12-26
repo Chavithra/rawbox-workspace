@@ -30,8 +30,8 @@
  *   step, a `bootstrap.error`, a `warn`/`error`-level `log`): the exit code
  *   and a post-mortem, nothing else. This is exactly `@rawbox/runner`'s
  *   `severity` envelope field (OBSERVABILITY.md, "`severity`") — one gate,
- *   {@link effectiveSeverity}, replaces what used to be a per-kind "does this
- *   look like an error" heuristic repeated at each call site.
+ *   {@link effectiveSeverity}, never a per-kind "does this look like an error"
+ *   heuristic at a call site.
  *
  * `-v`/`-vv`/`-vvv` only affect `pretty` — the raw stream carries whatever the
  * file does (that is the point of piping it to `jq`), and `quiet` is
@@ -47,6 +47,7 @@ import {
   RUN_EVENT,
   SEVERITY,
   createNdjsonStdoutSink,
+  stepLabel,
   type RunEvent,
   type RunEventSink,
   type RunEventStep,
@@ -96,7 +97,7 @@ function effectiveSeverity(event: RunEvent): Severity | undefined {
 // ---------------------------------------------------------------------------
 
 /** The `--output` shapes (OBSERVABILITY.md, "CLI surfaces"). */
-export const OUTPUT_MODE = {
+const OUTPUT_MODE = {
   PRETTY: 'pretty',
   /**
    * The raw run-event stream on stdout, one `JSON.stringify`d event per line —
@@ -134,7 +135,7 @@ export const OUTPUT_MODE_LIST: readonly OutputMode[] = [
  * True for the two spellings of the raw event stream — see
  * {@link OUTPUT_MODE.JSON} for why there are two.
  */
-export function isRawStreamMode(mode: OutputMode): boolean {
+function isRawStreamMode(mode: OutputMode): boolean {
   return mode === OUTPUT_MODE.NDJSON || mode === OUTPUT_MODE.JSON;
 }
 
@@ -253,11 +254,6 @@ function divider(prefix: string, suffix: string): string {
   return suffix.length > 0 ? `${prefix} ${dots} ${suffix}` : `${prefix} ${dots}`;
 }
 
-/** A step's display label — the authored `label:`, falling back to its index. */
-function stepLabel(step: RunEventStep): string {
-  return step.label ?? `step-${step.index}`;
-}
-
 /** `123ms`, right-padded so a column of them lines up. */
 function formatDuration(durationMs: number): string {
   return `${durationMs}ms`;
@@ -278,7 +274,7 @@ function stepSummaryLine(step: RunEventStep, outcome: string, durationMs: number
 // ---------------------------------------------------------------------------
 
 /** Constructor options for {@link createTerminalSink}. */
-export interface TerminalSinkOptions {
+interface TerminalSinkOptions {
   /** Which of the three shapes to render. */
   mode: OutputMode;
   /** `-v` count. Ignored outside `pretty`. Defaults to `0`. */
@@ -337,28 +333,62 @@ export interface TerminalSinkOptions {
  * throw from the `Writable`'s `'error'` event and crash the process with a
  * raw `EPIPE` stack — long after `head` has already gotten what it wanted.
  * The standard fix for a stdout-writing CLI is one swallowing listener,
- * installed at most once per process regardless of how many sinks
+ * installed at most once per stream regardless of how many sinks
  * {@link createTerminalSink} builds (tests among them, which would otherwise
  * accumulate one per run and trip Node's max-listener warning).
  */
-let epipeGuardInstalled = false;
+const epipeGuardedStreamSet = new WeakSet<object>();
+/** Recorded here because `process.stdout` un-destroys itself after an error. */
+const epipeClosedStreamSet = new WeakSet<object>();
 /**
  * Exported so any other command writing complete lines to `process.stdout`
  * — `workspace status`/`workspace logs` among them — can install the same
- * one-time guard rather than growing a second copy of it.
+ * one-time guard rather than growing a second copy of it. `stream` is a test
+ * seam; the guard is once per stream.
  */
-export function ensureEpipeGuard(): void {
-  if (epipeGuardInstalled) {
+export function ensureEpipeGuard(stream: Pick<NodeJS.WriteStream, 'on'> = process.stdout): void {
+  if (epipeGuardedStreamSet.has(stream)) {
     return;
   }
-  epipeGuardInstalled = true;
-  process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+  epipeGuardedStreamSet.add(stream);
+  stream.on('error', (error: NodeJS.ErrnoException) => {
     if (error.code === 'EPIPE') {
+      epipeClosedStreamSet.add(stream);
       process.exitCode = 0;
       return;
     }
     throw error;
   });
+}
+
+/** A command's output, and whether whoever was reading it has gone away. */
+export interface CommandOutput {
+  write: (text: string) => void;
+  /**
+   * True once the pipe has closed; polling loops stop on it. Only a write can
+   * discover that, so a loop with nothing to say keeps running until it has.
+   */
+  isClosed: () => boolean;
+}
+
+/**
+ * `injectedWrite` if given, which never touches `stream`; otherwise `stream`,
+ * behind {@link ensureEpipeGuard}.
+ */
+export function openCommandOutput(
+  injectedWrite?: (text: string) => void,
+  stream: Pick<NodeJS.WriteStream, 'on' | 'write'> = process.stdout,
+): CommandOutput {
+  if (injectedWrite !== undefined) {
+    return { write: injectedWrite, isClosed: () => false };
+  }
+  ensureEpipeGuard(stream);
+  return {
+    write: (text) => {
+      stream.write(text);
+    },
+    isClosed: () => epipeClosedStreamSet.has(stream),
+  };
 }
 
 /**
@@ -371,6 +401,26 @@ export function ensureEpipeGuard(): void {
  * file itself, only the two paths it is told about, purely for the `RECAP`
  * line's sake.
  */
+function buildRawStreamSink(mode: OutputMode, options: TerminalSinkOptions): RunEventSink | undefined {
+  if (!isRawStreamMode(mode) || options.write !== undefined) {
+    return undefined;
+  }
+  return createNdjsonStdoutSink({
+    async: options.logAsync ?? false,
+    ...(options.steps !== undefined ? { steps: options.steps } : {}),
+  });
+}
+
+function lifecycleHooksFor(rawStreamSink: RunEventSink | undefined): Partial<Pick<RunEventSink, 'flush' | 'close'>> {
+  if (rawStreamSink === undefined) {
+    return {};
+  }
+  return {
+    flush: () => rawStreamSink.flush?.() ?? Promise.resolve(),
+    close: () => rawStreamSink.close?.() ?? Promise.resolve(),
+  };
+}
+
 export function createTerminalSink(options: TerminalSinkOptions): RunEventSink {
   const mode = options.mode;
   const verbosity = options.verbosity ?? 0;
@@ -396,90 +446,21 @@ export function createTerminalSink(options: TerminalSinkOptions): RunEventSink {
   // A caller supplying its own `write` (every test in this file) keeps the
   // in-process rendering below instead, which is what makes the shape
   // assertable without a real descriptor.
-  const rawStreamSink =
-    isRawStreamMode(mode) && options.write === undefined
-      ? createNdjsonStdoutSink({
-          async: options.logAsync ?? false,
-          ...(options.steps !== undefined ? { steps: options.steps } : {}),
-        })
-      : undefined;
-  const logFilePath = options.logFilePath;
-  const errorLogFilePath = options.errorLogFilePath;
-
-  const println = (line: string): void => write(`${line}\n`);
-
-  // The input record of the step currently in flight, keyed by
-  // `${index}:${iteration}` — the same triple that identifies a `step.start`/
-  // `step.end` pair (event-types.ts, "Span pairing and loop iterations") —
-  // so `-v`/`-vv` can print it beside the matching `step.end`'s output rather
-  // than immediately, keeping the step's own summary line first.
-  const pendingInputByKey = new Map<string, Record<string, unknown> | undefined>();
-  const stepKey = (step: RunEventStep): string => `${step.index}:${step.iteration}`;
-
-  // Whether `run.start` has been seen. Only the two earliest preflight stages
-  // — loading the workspace document and the workflow document — fail before
-  // the run knows its own identity; every later stage (`lock`, `resolve`,
-  // `seed-validation`, `store`, `seed`) fails *after* `run.start`, so its
-  // `bootstrap.error` is followed by a `run.end` after all (`RunEventProducer
-  // .end` is a no-op only when `run.start` was never emitted — not "whenever
-  // a bootstrap error happened"). Tracked so `printBootstrapError` prints the
-  // log paths itself only when no `RECAP` is coming to do it instead.
-  let sawRunStart = false;
-  // Whether a `bootstrap.error` has already printed its (often long,
-  // multi-line) diagnostic this run — so `run.end`'s own `error.message`,
-  // which is the identical string `failBootstrap` handed to both events,
-  // is not printed a second time right underneath it.
-  let sawBootstrapError = false;
-
-  /** Prints the `in:`/`out:` detail lines `-v`/`-vv` add under a step. */
-  function printStepDetail(kind: 'in' | 'out', record: Record<string, unknown> | undefined): void {
-    if (verbosity < 1 || record === undefined) {
-      return;
-    }
-    const maxLen = verbosity >= 2 ? FULL_VALUE_MAX : SHORT_VALUE_MAX;
-    const dropOversized = verbosity < 2;
-    println(pc.dim(`      ${kind}: ${formatRecord(record, maxLen, dropOversized)}`));
-  }
-
-  /** The `bootstrap.error` block: shown in every mode but `json`. */
-  function printBootstrapError(event: Extract<RunEvent, { event: 'bootstrap.error' }>): void {
-    const lines = event.message.split('\n');
-    println(pc.red(`✘ bootstrap error (${event.stage}): ${lines[0]}`));
-    for (const line of lines.slice(1)) {
-      println(pc.red(`    ${line}`));
-    }
-    // A `workspace`/`workflow`-stage failure is the one case with no
-    // `run.end` coming (identity was never established, so the stream ends
-    // right here) — the log paths are surfaced now, or never. Every later
-    // stage's failure is followed by a `run.end`, whose own `RECAP` prints
-    // them instead; printing twice here would be exactly the duplication
-    // task item 4 asks this renderer to avoid.
-    if (!sawRunStart) {
-      printLogPaths(true);
-    }
-  }
-
-  /** The `logs:`/`errors:` lines folded into the recap (task item 4). */
-  function printLogPaths(includeErrorLog: boolean): void {
-    if (logFilePath !== undefined) {
-      println(pc.dim(`  logs: ${logFilePath}`));
-    }
-    if (includeErrorLog && errorLogFilePath !== undefined) {
-      println(pc.dim(`  errors: ${errorLogFilePath}`));
-    }
-  }
+  const rawStreamSink = buildRawStreamSink(mode, options);
+  const renderer = new EventRenderer({
+    mode,
+    verbosity,
+    println: (line) => write(`${line}\n`),
+    ...(options.logFilePath !== undefined ? { logFilePath: options.logFilePath } : {}),
+    ...(options.errorLogFilePath !== undefined ? { errorLogFilePath: options.errorLogFilePath } : {}),
+  });
 
   return {
     // Present only when this sink owns an fd-1 destination; the producer
     // awaits both once after the run's last event (`sink.ts`), which is what
     // makes the tail of an `--log-async` stream durable before any
     // `process.exit()`.
-    ...(rawStreamSink
-      ? {
-          flush: () => rawStreamSink.flush?.() ?? Promise.resolve(),
-          close: () => rawStreamSink.close?.() ?? Promise.resolve(),
-        }
-      : {}),
+    ...lifecycleHooksFor(rawStreamSink),
 
     emit(event: RunEvent): void {
       if (rawStreamSink) {
@@ -494,185 +475,301 @@ export function createTerminalSink(options: TerminalSinkOptions): RunEventSink {
         // what the log file holds. Reached only when the caller supplied its
         // own `write` — otherwise `rawStreamSink` above has already handled it
         // through the file sink's own writer.
-        println(JSON.stringify(event));
+        write(`${JSON.stringify(event)}\n`);
         return;
       }
 
-      switch (event.event) {
-        case RUN_EVENT.RUN_START: {
-          sawRunStart = true;
-          if (mode === OUTPUT_MODE.QUIET) {
-            return;
-          }
-          println('');
-          println(pc.bold(divider(`WORKFLOW ${event.workflow} (workspace ${event.workspace})`, '')));
-          if (verbosity >= 3) {
-            println(pc.dim(`  run_id=${event.run_id} format=${event.format}`));
-          }
-          return;
-        }
-
-        case RUN_EVENT.STORAGE_SEED: {
-          if (mode !== OUTPUT_MODE.PRETTY || verbosity < 3) {
-            return;
-          }
-          println(
-            pc.dim(
-              `  seed: ${event.key_count} key(s), ${event.seed_count} write(s) in ${event.duration_ms}ms — ${event.keys.join(', ')}`,
-            ),
-          );
-          return;
-        }
-
-        case RUN_EVENT.SEED_OVERRIDE_APPLIED: {
-          // Unlike `storage.seed` (gated to `-vvv`), this prints at every
-          // verbosity `pretty` has: the whole point is that a CLI `--seed`
-          // override has no file and no diff anywhere else, so the terminal a
-          // human is watching is one of only two places it is visible at all
-          // (the NDJSON line — always written — is the other). `quiet`
-          // excludes it for the same reason it excludes `run.start`: neither
-          // is severity-bearing.
-          if (mode !== OUTPUT_MODE.PRETTY) {
-            return;
-          }
-          for (const override of event.overrides) {
-            println(pc.dim(`  seed override: ${override.key} ← ${override.source}`));
-          }
-          return;
-        }
-
-        case RUN_EVENT.STEP_START: {
-          pendingInputByKey.set(stepKey(event.step), event.input);
-          if (mode === OUTPUT_MODE.PRETTY && verbosity >= 3) {
-            println(pc.dim(`      registry=${event.step.registry_hash}`));
-          }
-          return;
-        }
-
-        case RUN_EVENT.LOG: {
-          if (mode === OUTPUT_MODE.QUIET) {
-            if (effectiveSeverity(event) === undefined) {
-              return;
-            }
-            println(pc.red(`  ✘ log: ${event.message}`));
-            return;
-          }
-          const tag = levelTag(event.level);
-          const dataSuffix =
-            verbosity >= 2 && event.data !== undefined
-              ? ` ${formatValue(event.data, FULL_VALUE_MAX, false)}`
-              : '';
-          println(`    ${tag} ${event.message}${dataSuffix}`);
-          return;
-        }
-
-        case RUN_EVENT.STEP_END: {
-          const input = pendingInputByKey.get(stepKey(event.step));
-          pendingInputByKey.delete(stepKey(event.step));
-          const isError = event.outcome === OUTCOME.ERROR;
-
-          if (mode === OUTPUT_MODE.QUIET) {
-            if (effectiveSeverity(event) === undefined) {
-              return;
-            }
-            println(stepSummaryLine(event.step, event.outcome, event.duration_ms));
-            const message = errorMessageOf(event.error);
-            if (message !== undefined) {
-              println(pc.red(`      error: ${message}`));
-            }
-            return;
-          }
-
-          println(stepSummaryLine(event.step, event.outcome, event.duration_ms));
-          if (isError) {
-            const message = errorMessageOf(event.error);
-            if (message !== undefined) {
-              println(pc.red(`      error: ${message}`));
-            }
-          }
-          printStepDetail('in', input);
-          printStepDetail('out', event.output);
-          return;
-        }
-
-        case RUN_EVENT.BOOTSTRAP_ERROR: {
-          sawBootstrapError = true;
-          printBootstrapError(event);
-          return;
-        }
-
-        case RUN_EVENT.RUN_HEARTBEAT: {
-          // Never severity-bearing (event-types.ts), so `quiet` never shows
-          // it; `pretty` prints an ephemeral, dimmed line so a human watching
-          // a long step live sees it is still alive rather than hung.
-          if (mode !== OUTPUT_MODE.PRETTY) {
-            return;
-          }
-          println(
-            pc.dim(
-              `    … still running ${stepLabel(event.step)} (${formatDuration(event.in_flight_ms)})`,
-            ),
-          );
-          return;
-        }
-
-        case RUN_EVENT.STEP_PROGRESS: {
-          // Also never severity-bearing — same quiet exclusion as the heartbeat.
-          if (mode === OUTPUT_MODE.QUIET) {
-            return;
-          }
-          const dataSuffix =
-            verbosity >= 2 && event.data !== undefined
-              ? ` ${formatValue(event.data, FULL_VALUE_MAX, false)}`
-              : '';
-          println(pc.dim(`    … ${event.message ?? '(progress)'}${dataSuffix}`));
-          return;
-        }
-
-        case RUN_EVENT.LOG_ROTATE: {
-          // A routine roll that discarded nothing is not worth a line every
-          // `maxBytes` — a human watching a long run does not need to hear
-          // about every 128 MiB. One that *deleted* a segment is exactly the
-          // "history was dropped" fact this kind exists to surface, so it
-          // prints in every mode, `quiet` included: `severity` is set on the
-          // event precisely when `deleted_segment` is, so gating on it here
-          // is the same "one gate" `effectiveSeverity` uses elsewhere.
-          if (event.severity === undefined) {
-            return;
-          }
-          println(
-            pc.yellow(
-              `  ⚠ log rotated: segment ${event.sealed_segment} sealed, segment ${event.live_segment} now live — ` +
-                `segment ${event.deleted_segment} deleted to honour maxFiles=${event.max_files}`,
-            ),
-          );
-          return;
-        }
-
-        case RUN_EVENT.RUN_END: {
-          const okCount = event.steps_total - event.steps_failed;
-          // An interrupted run is neither "ok" nor "failed": the recap says so
-          // in words, coloured yellow — the palette's transitional shade, not
-          // an alarm red — and the interrupted `run.end` carries no severity,
-          // so `quiet` mode surfaces exactly this recap line and nothing else
-          // for it (OBSERVABILITY.md, "`severity`" and "CLI surfaces").
-          const interrupted = event.outcome === OUTCOME.INTERRUPTED;
-          const stats =
-            `${interrupted ? 'interrupted  ' : ''}` +
-            `ok=${okCount} failed=${event.steps_failed} skipped=0  ${event.duration_ms}ms`;
-          println('');
-          const coloured =
-            event.outcome === OUTCOME.OK ? pc.green : interrupted ? pc.yellow : pc.red;
-          println(coloured(divider('RECAP', stats)));
-          if (event.outcome === OUTCOME.ERROR && event.error?.message !== undefined && !sawBootstrapError) {
-            println(pc.red(`  error: ${event.error.message}`));
-          }
-          printLogPaths(event.steps_failed > 0 || event.outcome === OUTCOME.ERROR);
-          return;
-        }
-      }
+      renderer.render(event);
     },
   };
+}
+
+interface EventRendererOptions {
+  mode: OutputMode;
+  verbosity: Verbosity;
+  /** Writes one complete line (the renderer never appends the newline itself). */
+  println: (line: string) => void;
+  logFilePath?: string;
+  errorLogFilePath?: string;
+}
+
+/**
+ * The `pretty` and `quiet` renderings: one method per event kind, each
+ * deciding for itself what its kind prints in which mode. The few small
+ * pieces of cross-event state live here and nowhere else.
+ */
+class EventRenderer {
+  private readonly mode: OutputMode;
+  private readonly verbosity: Verbosity;
+  private readonly println: (line: string) => void;
+  private readonly logFilePath: string | undefined;
+  private readonly errorLogFilePath: string | undefined;
+
+  // The input record of the step currently in flight, keyed by
+  // `${index}:${iteration}` — the same triple that identifies a `step.start`/
+  // `step.end` pair (event-types.ts, "Span pairing and loop iterations") —
+  // so `-v`/`-vv` can print it beside the matching `step.end`'s output rather
+  // than immediately, keeping the step's own summary line first.
+  private readonly pendingInputByKey = new Map<string, Record<string, unknown> | undefined>();
+
+  // Whether `run.start` has been seen. Only the two earliest preflight stages
+  // — loading the workspace document and the workflow document — fail before
+  // the run knows its own identity; every later stage (`lock`, `resolve`,
+  // `seed-validation`, `store`, `seed`) fails *after* `run.start`, so its
+  // `bootstrap.error` is followed by a `run.end` after all (`RunEventProducer
+  // .end` is a no-op only when `run.start` was never emitted — not "whenever
+  // a bootstrap error happened"). Tracked so `bootstrapError` prints the
+  // log paths itself only when no `RECAP` is coming to do it instead.
+  private sawRunStart = false;
+  // Whether a `bootstrap.error` has already printed its (often long,
+  // multi-line) diagnostic this run — so `run.end`'s own `error.message`,
+  // which is the identical string `failBootstrap` handed to both events,
+  // is not printed a second time right underneath it.
+  private sawBootstrapError = false;
+  // Whether `run.plan` has been printed: the stream repeats it after every
+  // `log.rotate`, for the log file's sake.
+  private printedPlan = false;
+
+  constructor(options: EventRendererOptions) {
+    this.mode = options.mode;
+    this.verbosity = options.verbosity;
+    this.println = options.println;
+    this.logFilePath = options.logFilePath;
+    this.errorLogFilePath = options.errorLogFilePath;
+  }
+
+  /** The switch is exhaustive over {@link RunEvent}: a new kind fails to compile until it is rendered. */
+  render(event: RunEvent): void {
+    switch (event.event) {
+      case RUN_EVENT.RUN_START:
+        return this.runStart(event);
+      case RUN_EVENT.RUN_PLAN:
+        return this.runPlan(event);
+      case RUN_EVENT.STORAGE_SEED:
+        return this.storageSeed(event);
+      case RUN_EVENT.SEED_OVERRIDE_APPLIED:
+        return this.seedOverrideApplied(event);
+      case RUN_EVENT.STEP_START:
+        return this.stepStart(event);
+      case RUN_EVENT.LOG:
+        return this.log(event);
+      case RUN_EVENT.STEP_END:
+        return this.stepEnd(event);
+      case RUN_EVENT.BOOTSTRAP_ERROR:
+        return this.bootstrapError(event);
+      case RUN_EVENT.RUN_HEARTBEAT:
+        return this.runHeartbeat(event);
+      case RUN_EVENT.STEP_PROGRESS:
+        return this.stepProgress(event);
+      case RUN_EVENT.LOG_ROTATE:
+        return this.logRotate(event);
+      case RUN_EVENT.RUN_END:
+        return this.runEnd(event);
+    }
+  }
+
+  private runStart(event: EventOf<'run.start'>): void {
+    this.sawRunStart = true;
+    if (this.mode === OUTPUT_MODE.QUIET) {
+      return;
+    }
+    this.println('');
+    this.println(pc.bold(divider(`WORKFLOW ${event.workflow} (workspace ${event.workspace})`, '')));
+    if (this.verbosity >= 3) {
+      this.println(pc.dim(`  run_id=${event.run_id} format=${event.format}`));
+    }
+  }
+
+  private runPlan(event: EventOf<'run.plan'>): void {
+    if (this.mode !== OUTPUT_MODE.PRETTY || this.verbosity < 3 || this.printedPlan) {
+      return;
+    }
+    this.printedPlan = true;
+    for (const { index, label, ...bindings } of event.steps) {
+      this.println(pc.dim(`  plan: ${label ?? `step-${index}`} ${JSON.stringify(bindings)}`));
+    }
+  }
+
+  private storageSeed(event: EventOf<'storage.seed'>): void {
+    if (this.mode !== OUTPUT_MODE.PRETTY || this.verbosity < 3) {
+      return;
+    }
+    this.println(
+      pc.dim(
+        `  seed: ${event.key_count} key(s), ${event.seed_count} write(s) in ${event.duration_ms}ms — ${event.keys.join(', ')}`,
+      ),
+    );
+  }
+
+  // Unlike `storage.seed` (gated to `-vvv`), this prints at every verbosity
+  // `pretty` has: the whole point is that a CLI `--seed` override has no file
+  // and no diff anywhere else, so the terminal a human is watching is one of
+  // only two places it is visible at all (the NDJSON line — always written —
+  // is the other). `quiet` excludes it for the same reason it excludes
+  // `run.start`: neither is severity-bearing.
+  private seedOverrideApplied(event: EventOf<'seed.override.applied'>): void {
+    if (this.mode !== OUTPUT_MODE.PRETTY) {
+      return;
+    }
+    for (const override of event.overrides) {
+      this.println(pc.dim(`  seed override: ${override.key} ← ${override.source}`));
+    }
+  }
+
+  private stepStart(event: EventOf<'step.start'>): void {
+    this.pendingInputByKey.set(stepKey(event.step), event.input);
+    if (this.mode === OUTPUT_MODE.PRETTY && this.verbosity >= 3) {
+      this.println(pc.dim(`      registry=${event.step.registry_hash}`));
+    }
+  }
+
+  private log(event: EventOf<'log'>): void {
+    if (this.mode === OUTPUT_MODE.QUIET) {
+      if (effectiveSeverity(event) !== undefined) {
+        this.println(pc.red(`  ✘ log: ${event.message}`));
+      }
+      return;
+    }
+    this.println(`    ${levelTag(event.level)} ${event.message}${this.dataSuffix(event.data)}`);
+  }
+
+  private stepEnd(event: EventOf<'step.end'>): void {
+    const input = this.pendingInputByKey.get(stepKey(event.step));
+    this.pendingInputByKey.delete(stepKey(event.step));
+
+    if (this.mode === OUTPUT_MODE.QUIET) {
+      if (effectiveSeverity(event) !== undefined) {
+        this.printStepSummary(event);
+      }
+      return;
+    }
+
+    this.printStepSummary(event);
+    this.printStepDetail('in', input);
+    this.printStepDetail('out', event.output);
+  }
+
+  /** `pretty` and `quiet` share this: the step line, then the error message when the step failed. */
+  private printStepSummary(event: EventOf<'step.end'>): void {
+    this.println(stepSummaryLine(event.step, event.outcome, event.duration_ms));
+    if (event.outcome === OUTCOME.ERROR || this.mode === OUTPUT_MODE.QUIET) {
+      const message = errorMessageOf(event.error);
+      if (message !== undefined) {
+        this.println(pc.red(`      error: ${message}`));
+      }
+    }
+  }
+
+  private bootstrapError(event: EventOf<'bootstrap.error'>): void {
+    this.sawBootstrapError = true;
+    const lines = event.message.split('\n');
+    this.println(pc.red(`✘ bootstrap error (${event.stage}): ${lines[0]}`));
+    for (const line of lines.slice(1)) {
+      this.println(pc.red(`    ${line}`));
+    }
+    // A `workspace`/`workflow`-stage failure is the one case with no
+    // `run.end` coming (identity was never established, so the stream ends
+    // right here) — the log paths are surfaced now, or never. Every later
+    // stage's failure is followed by a `run.end`, whose own `RECAP` prints
+    // them instead; printing twice here would be exactly the duplication
+    // task item 4 asks this renderer to avoid.
+    if (!this.sawRunStart) {
+      this.printLogPaths(true);
+    }
+  }
+
+  // Never severity-bearing (event-types.ts), so `quiet` never shows it;
+  // `pretty` prints an ephemeral, dimmed line so a human watching a long step
+  // live sees it is still alive rather than hung.
+  private runHeartbeat(event: EventOf<'run.heartbeat'>): void {
+    if (this.mode !== OUTPUT_MODE.PRETTY) {
+      return;
+    }
+    this.println(
+      pc.dim(`    … still running ${stepLabel(event.step)} (${formatDuration(event.in_flight_ms)})`),
+    );
+  }
+
+  // Also never severity-bearing — same quiet exclusion as the heartbeat.
+  private stepProgress(event: EventOf<'step.progress'>): void {
+    if (this.mode === OUTPUT_MODE.QUIET) {
+      return;
+    }
+    this.println(pc.dim(`    … ${event.message ?? '(progress)'}${this.dataSuffix(event.data)}`));
+  }
+
+  // A routine roll that discarded nothing is not worth a line every
+  // `maxBytes` — a human watching a long run does not need to hear about
+  // every 128 MiB. One that *deleted* a segment is exactly the "history was
+  // dropped" fact this kind exists to surface, so it prints in every mode,
+  // `quiet` included: `severity` is set on the event precisely when
+  // `deleted_segment` is, so gating on it here is the same "one gate"
+  // `effectiveSeverity` uses elsewhere.
+  private logRotate(event: EventOf<'log.rotate'>): void {
+    if (event.severity === undefined) {
+      return;
+    }
+    this.println(
+      pc.yellow(
+        `  ⚠ log rotated: segment ${event.sealed_segment} sealed, segment ${event.live_segment} now live — ` +
+          `segment ${event.deleted_segment} deleted to honour maxFiles=${event.max_files}`,
+      ),
+    );
+  }
+
+  private runEnd(event: EventOf<'run.end'>): void {
+    const okCount = event.steps_total - event.steps_failed;
+    // An interrupted run is neither "ok" nor "failed": the recap says so in
+    // words, coloured yellow — the palette's transitional shade, not an alarm
+    // red — and the interrupted `run.end` carries no severity, so `quiet`
+    // mode surfaces exactly this recap line and nothing else for it
+    // (OBSERVABILITY.md, "`severity`" and "CLI surfaces").
+    const interrupted = event.outcome === OUTCOME.INTERRUPTED;
+    // `skipped` is always 0: `steps_total` counts executions that ended
+    // (`steps_failed` of them in error) and no step can end any other way —
+    // a step that never ran after a failure emits nothing to count.
+    const stats =
+      `${interrupted ? 'interrupted  ' : ''}` +
+      `ok=${okCount} failed=${event.steps_failed} skipped=0  ${event.duration_ms}ms`;
+    this.println('');
+    const coloured = event.outcome === OUTCOME.OK ? pc.green : interrupted ? pc.yellow : pc.red;
+    this.println(coloured(divider('RECAP', stats)));
+    if (event.outcome === OUTCOME.ERROR && event.error?.message !== undefined && !this.sawBootstrapError) {
+      this.println(pc.red(`  error: ${event.error.message}`));
+    }
+    this.printLogPaths(event.steps_failed > 0 || event.outcome === OUTCOME.ERROR);
+  }
+
+  /** The `logs:`/`errors:` lines folded into the recap (task item 4). */
+  private printLogPaths(includeErrorLog: boolean): void {
+    if (this.logFilePath !== undefined) {
+      this.println(pc.dim(`  logs: ${this.logFilePath}`));
+    }
+    if (includeErrorLog && this.errorLogFilePath !== undefined) {
+      this.println(pc.dim(`  errors: ${this.errorLogFilePath}`));
+    }
+  }
+
+  /** The `in:`/`out:` detail lines `-v`/`-vv` add under a step. */
+  private printStepDetail(kind: 'in' | 'out', record: Record<string, unknown> | undefined): void {
+    if (this.verbosity < 1 || record === undefined) {
+      return;
+    }
+    const maxLen = this.verbosity >= 2 ? FULL_VALUE_MAX : SHORT_VALUE_MAX;
+    const dropOversized = this.verbosity < 2;
+    this.println(pc.dim(`      ${kind}: ${formatRecord(record, maxLen, dropOversized)}`));
+  }
+
+  /** ` <data>` at `-vv` and up when the event carries a `data` payload, else nothing. */
+  private dataSuffix(data: unknown): string {
+    return this.verbosity >= 2 && data !== undefined ? ` ${formatValue(data, FULL_VALUE_MAX, false)}` : '';
+  }
+}
+
+type EventOf<Kind extends RunEvent['event']> = Extract<RunEvent, { event: Kind }>;
+
+function stepKey(step: RunEventStep): string {
+  return `${step.index}:${step.iteration}`;
 }
 
 /** A short, coloured tag for a `log` event's level. */

@@ -5,10 +5,9 @@ import { resolveWorkspaceTargetFolder } from '@rawbox/runner';
  * `resolveWorkspaceTargetFolder`, with its fallback made audible.
  *
  * The runner answers with the workspace directory when the document cannot be
- * loaded, and says why in `fallbackReason`. Every command that resolves
- * plugins or state through this used to drop that reason on the floor, so a
- * workspace declaring `targetFolder: ../shared` with one schema error would
- * quietly resolve from the wrong place. One warning, worded once, here.
+ * loaded, and says why in `fallbackReason`. Dropping that reason would make a
+ * workspace declaring `targetFolder: ../shared` with one schema error quietly
+ * resolve from the wrong place. One warning, worded once, here.
  */
 export async function resolveWorkspaceTargetFolderOrWarn(
   workspaceFile: string,

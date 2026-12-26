@@ -19,6 +19,7 @@ export function buildBoxRecord<TValue>(
       return err(`Field ${field} not found in the values record`);
     }
 
+    // Present, as just checked; an indexed read cannot tell the compiler so.
     const content = lookupRecord[field] as TValue;
 
     // Resolve fully-qualified BoxLocation at runtime

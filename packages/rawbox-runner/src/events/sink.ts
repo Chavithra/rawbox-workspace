@@ -9,7 +9,7 @@
  * or the run's result.
  *
  * A sink is the only thing that decides where an event *goes*. The producer
- * decides what an event *is*. Nothing in this file knows about XState, and
+ * decides what an event *is*. Nothing in this file knows about a run's phases, and
  * nothing in the producer knows about files or terminals.
  */
 
@@ -20,7 +20,7 @@ import type { RunEvent } from './event-types.js';
  * A destination for the run-event stream.
  *
  * `emit` is **synchronous and must not throw**. Synchronous because events are
- * produced from an XState subscription and from a plugin's handler, neither of
+ * produced from a run's phase change and from a plugin's handler, neither of
  * which has anywhere to await; a sink that needs I/O buffers in `emit` and
  * drains in `flush`/`close`. Must-not-throw because a broken log destination has
  * no business failing a run — {@link RunEventEmitter} enforces it defensively

@@ -41,7 +41,6 @@ function workflowWithSteps(
     kind: 'Workflow',
     formatVersion: '1.0',
     name: 'example',
-    plugins: { '@rawbox/rawbox-plugin-default': '^1.0.0' },
     storage: { defaultStrategy: KV, ...block },
     steps,
   };
@@ -146,21 +145,19 @@ describe('resolveKeyTable — one entry per key', () => {
 
     expect(table.byKey.get('queue_items')).toMatchObject({
       strategy: FIFO,
-      hasSeed: true,
-      seed: ['a', 'b', 'c'],
+      seed: { value: ['a', 'b', 'c'], declaredAt: 'storage.keys.queue_items.seed' },
       declaredAt: {
         key: 'storage.keys.queue_items',
         strategy: 'storage.keys.queue_items.strategy',
-        seed: 'storage.keys.queue_items.seed',
       },
     });
 
     expect(table.byKey.get('sleep_ms')).toMatchObject({
       strategy: KV,
+      seed: { declaredAt: 'storage.keys.sleep_ms.seed' },
       declaredAt: {
         key: 'storage.keys.sleep_ms',
         strategy: 'storage.defaultStrategy',
-        seed: 'storage.keys.sleep_ms.seed',
       },
     });
   });
@@ -188,11 +185,11 @@ describe('resolveKeyTable — one entry per key', () => {
     expect(table.byKey.get('scratch')).toEqual({
       key: 'scratch',
       strategy: KV,
-      hasSeed: false,
+      seed: undefined,
+      owner: undefined,
       declaredAt: {
         key: 'storage.keys.scratch',
         strategy: 'storage.defaultStrategy',
-        seed: undefined,
       },
     });
   });
@@ -208,17 +205,12 @@ describe('resolveKeyTable — one entry per key', () => {
       }),
     );
 
-    expect(table.byKey.get('seeded_null')?.hasSeed).toBe(true);
-    expect(table.byKey.get('seeded_null')?.seed).toBeNull();
-    expect(table.byKey.get('seeded_zero')?.hasSeed).toBe(true);
-    expect(table.byKey.get('seeded_zero')?.seed).toBe(0);
-
-    const declaredOnly = table.byKey.get('declared_only')!;
-    expect(declaredOnly.hasSeed).toBe(false);
-    // Not merely undefined: the property is absent, which is what
-    // `exactOptionalPropertyTypes` makes a checkable difference.
-    expect('seed' in declaredOnly).toBe(false);
-    expect(declaredOnly.declaredAt.seed).toBeUndefined();
+    expect(table.byKey.get('seeded_null')?.seed).toEqual({
+      value: null,
+      declaredAt: 'storage.keys.seeded_null.seed',
+    });
+    expect(table.byKey.get('seeded_zero')?.seed?.value).toBe(0);
+    expect(table.byKey.get('declared_only')?.seed).toBeUndefined();
   });
 
   it('is empty for a block that declares no key', () => {
@@ -248,8 +240,8 @@ describe('resolveKeyTable — one entry per key', () => {
     expect(table.byKey.get('a.b')?.declaredAt).toEqual({
       key: 'storage.keys["a.b"]',
       strategy: 'storage.defaultStrategy',
-      seed: 'storage.keys["a.b"].seed',
     });
+    expect(table.byKey.get('a.b')?.seed?.declaredAt).toBe('storage.keys["a.b"].seed');
   });
 });
 
@@ -460,6 +452,7 @@ function stepBinding(role: string, ref: unknown): Record<string, unknown> {
   return {
     label: 'worker',
     plugin: '@rawbox/rawbox-plugin-default',
+    specifier: '^1.0.0',
     operation: 'time/sleep',
     [role]: { field: ref },
   };
@@ -633,9 +626,9 @@ describe('storage.keys.workflow — an entry that contradicts itself', () => {
     const entry = resolveKeyTable(
       storage({ keys: { shared: { workflow: 'other-flow' } } }),
     ).byKey.get('shared')!;
-    expect(entry.hasSeed).toBe(false);
+    expect(entry.seed).toBeUndefined();
     expect(entry.strategy).toEqual(KV);
-    expect(entry.declaredAt.workflow).toBe('storage.keys.shared.workflow');
+    expect(entry.owner?.declaredAt).toBe('storage.keys.shared.workflow');
   });
 });
 
@@ -657,12 +650,11 @@ describe('storage.keys.workflow — the schema and the table', () => {
     );
 
     const entry = table.byKey.get('shared')!;
-    expect(entry.workflow).toBe('other-flow');
-    expect(entry.declaredAt.workflow).toBe('storage.keys.shared.workflow');
-    // Absence is the whole of "this workflow's": no companion boolean.
-    expect(
-      resolveKeyTable(storage({ keys: { mine: {} } })).byKey.get('mine'),
-    ).not.toHaveProperty('workflow');
+    expect(entry.owner).toEqual({
+      workflow: 'other-flow',
+      declaredAt: 'storage.keys.shared.workflow',
+    });
+    expect(resolveKeyTable(storage({ keys: { mine: {} } })).byKey.get('mine')?.owner).toBeUndefined();
   });
 
   it('reads ownership from a document that never reached the schema', () => {
@@ -793,6 +785,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'sleep_ms' },
         outputs: { timestamp: 'bound_only_key' },
@@ -873,6 +866,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'sleep_ms' },
       },
@@ -893,6 +887,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'cell' },
       },
@@ -915,6 +910,7 @@ describe('every reader reads the key table', () => {
       {
         label: 'reader',
         plugin: '@rawbox/rawbox-plugin-default',
+        specifier: '^1.0.0',
         operation: 'time/sleep',
         inputs: { ms: 'ghost' },
       },
@@ -925,5 +921,118 @@ describe('every reader reads the key table', () => {
         ._unsafeUnwrapErr()
         .message,
     ).toContain('seed it — set storage.keys.ghost.seed');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// maxAgeMs — a declaration about how often a key should be written
+// ---------------------------------------------------------------------------
+
+/** A step writing `key` through `role`. */
+function bindingStep(role: 'outputs' | 'errors', key: string): unknown {
+  return {
+    plugin: '@rawbox/plugin-default',
+    specifier: '^0.1.0',
+    operation: 'time/sleep',
+    [role]: { result: key },
+  };
+}
+
+/** The message `validateWorkflowType` refuses `block` + `steps` with. */
+function refusal(block: Record<string, unknown>, steps: readonly unknown[] = []): string {
+  const result = validateWorkflowType(workflowWithSteps(block, steps), 'flow.yaml');
+  return result.isErr() ? result.error.message : '';
+}
+
+describe('storage.keys.maxAgeMs — the schema and the table', () => {
+  it.each([1, 30000, 2 ** 31, Number.MAX_SAFE_INTEGER])('accepts %s', (maxAgeMs) => {
+    expect(storageValidator.Check(storage({ keys: { k: { maxAgeMs } } }))).toBe(true);
+  });
+
+  it.each([0, -1, 1.5, '30000', null, 'unbounded', Number.MAX_SAFE_INTEGER + 1])(
+    'rejects %j',
+    (maxAgeMs) => {
+      expect(storageValidator.Check(storage({ keys: { k: { maxAgeMs } } }))).toBe(false);
+    },
+  );
+
+  it('resolves it onto the entry, and leaves it undefined when not declared', () => {
+    const table = resolveKeyTable(storage({ keys: { k: { maxAgeMs: 30000 }, other: {} } }));
+
+    expect(table.byKey.get('k')?.maxAgeMs).toBe(30000);
+    expect(table.byKey.get('other')?.maxAgeMs).toBeUndefined();
+  });
+
+  it('is not part of what the budget is fed', () => {
+    expect(boxStorageFor(storage({ keys: { k: { maxAgeMs: 30000 } } }))).toEqual(
+      boxStorageFor(storage({ keys: { k: {} } })),
+    );
+  });
+});
+
+describe('storage.keys.maxAgeMs — a key some step here writes', () => {
+  it.each([
+    ['a key with no other property', { maxAgeMs: 30000 }],
+    ['a kv key', { strategy: KV, maxAgeMs: 30000 }],
+    ['a fifo key', { strategy: FIFO, maxAgeMs: 30000 }],
+  ])('accepts %s', (_name, entry) => {
+    expect(refusal({ keys: { state: entry } }, [bindingStep('outputs', 'state')])).toBe('');
+  });
+
+  it('refuses a key no step writes, naming the path and the remedy', () => {
+    const message = refusal({ keys: { state: { maxAgeMs: 30000 } } });
+
+    for (const paragraph of [
+      'storage.keys.state.maxAgeMs expects storage key "state" to be written, ' +
+        'but no step in this workflow writes it through outputs:, so it could never be met.',
+      'A binding in errors: does not count: it is written only when a step fails.',
+      'Bind "state" in the outputs: of the step that produces it, or delete ' +
+        'storage.keys.state.maxAgeMs.',
+    ]) {
+      expect(message).toContain(paragraph);
+    }
+  });
+
+  it('does not count an errors: binding as a write', () => {
+    expect(
+      refusal({ keys: { state: { maxAgeMs: 30000 } } }, [bindingStep('errors', 'state')]),
+    ).toContain('no step in this workflow writes it through outputs:');
+  });
+
+  it('quotes a key that dot notation cannot carry', () => {
+    expect(refusal({ keys: { 'a.b': { maxAgeMs: 1 } } })).toContain(
+      'storage.keys["a.b"].maxAgeMs',
+    );
+  });
+});
+
+describe('storage.keys.maxAgeMs — only the owning workflow declares it', () => {
+  it('refuses it beside workflow:, and says where it belongs', () => {
+    const message = refusal({
+      keys: { shared: { workflow: 'other-flow', maxAgeMs: 30000 } },
+    });
+
+    for (const paragraph of [
+      'Storage key "shared" sets storage.keys.shared.maxAgeMs, but ' +
+        'storage.keys.shared.workflow declares it to belong to workflow "other-flow".',
+      'Only the workflow that owns a key declares maxAgeMs: this one never ' +
+        'writes the key, so it cannot keep it fresh.',
+      'Delete storage.keys.shared.maxAgeMs and declare it in workflow "other-flow"; ' +
+        'or drop storage.keys.shared.workflow if this workflow owns the key and writes it.',
+    ]) {
+      expect(message).toContain(paragraph);
+    }
+    // One cause, one diagnostic: not also "no step writes it".
+    expect(message).not.toContain('could never be met');
+  });
+
+  it('says only that workflow: is wrong when the key names its own workflow', () => {
+    const message = refusal(
+      { keys: { mine: { workflow: 'example', maxAgeMs: 30000 } } },
+      [bindingStep('outputs', 'mine')],
+    );
+
+    expect(message).toContain('Delete storage.keys.mine.workflow');
+    expect(message).not.toContain('maxAgeMs');
   });
 });

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ok, err, type Result } from 'neverthrow';
 import {
   ContractRegistryCache,
@@ -9,13 +9,20 @@ import {
 } from '@rawbox/plugin/core';
 
 import { getErrorMessage } from '../utils/error.js';
+import { isPlainObject } from '../utils/guards.js';
+import { readPackageVersionByWalkUp } from '../utils/package-version.js';
+import {
+  checkPluginSpecifier,
+  formatUncomparableSpecifierWarning,
+  isResolvedInsideEnv,
+} from './specifier-match.js';
 import { resolveTypeboxVersionNote } from './typebox-compat.js';
 
 // ---------------------------------------------------------------------------
 // The one place a plugin's contract registry is resolved, imported and hashed
 //
 // Three call sites need "package name → contract registry + its hash":
-// `PluginDiscoverer.loadPlugins` (running a workflow), `resolvePluginLockEntries`
+// `loadPluginDependencies` (running a workflow), `resolvePluginLockEntries`
 // (writing rawbox.lock) and `loadPluginRegistries` (verifying a workflow).
 //
 // What they do *not* share is policy, and that is deliberately left outside:
@@ -34,6 +41,9 @@ import { resolveTypeboxVersionNote } from './typebox-compat.js';
 
 /** Subpath every Rawbox plugin must export to expose its `ContractRegistry`. */
 export const CONTRACT_REGISTRY_SUBPATH = 'contract-registry';
+
+/** {@link CONTRACT_REGISTRY_SUBPATH} as a key of `package.json`'s `exports`. */
+export const CONTRACT_REGISTRY_EXPORT = `./${CONTRACT_REGISTRY_SUBPATH}`;
 
 /**
  * Filename `createRequire` is anchored at inside a base directory.
@@ -76,7 +86,8 @@ export type PluginRegistryLoadFailure =
     } & TypeboxVersionNote)
   /**
    * The module imported but carries no registry — no default export with an
-   * object `contractRecord`, or one whose contracts cannot be hashed.
+   * object `contractRecord`, one whose contracts cannot be hashed, or one whose
+   * location on disk is unknown.
    */
   | ({
       kind: 'not-a-registry';
@@ -85,13 +96,26 @@ export type PluginRegistryLoadFailure =
       /** Absent when the bare-specifier fallback was what got imported. */
       registryPath?: string;
       /**
-       * Present when the shape was right but hashing it threw: `contractRecord`
-       * is serialised to compute the registry's identity, and a `BigInt` or a
-       * cycle inside a contract makes that impossible. Absent for the plain
-       * wrong-shape case, which needs no further explanation.
+       * Present when the shape was right but the registry is unusable. Hashing
+       * it threw: `contractRecord` is serialised to compute the registry's
+       * identity, and a `BigInt` or a cycle inside a contract makes that
+       * impossible. Or the fallback found it and it declares no absolute path.
+       * Absent for the plain wrong-shape case, which needs no explanation.
        */
       cause?: string;
-    } & TypeboxVersionNote);
+    } & TypeboxVersionNote)
+  /**
+   * The plugin resolved outside its own dependency env and its installed
+   * `package.json` version does not satisfy the declared semver range.
+   */
+  | {
+      kind: 'specifier-mismatch';
+      packageName: string;
+      specifier: string;
+      declaredSpecifier: string;
+      installedVersion: string | undefined;
+      registryPath: string;
+    };
 
 /**
  * Plain-language typebox version context attached to a failure or a load
@@ -114,11 +138,11 @@ export interface LoadedPluginRegistry {
    */
   registryHash: string;
   /**
-   * Absolute path of the module that was imported. Absent only when the
-   * bare-specifier fallback resolved it, since then Node — not this module —
-   * decided where it came from.
+   * Absolute path of the registry module, which definitions are loaded relative
+   * to. When the bare-specifier fallback found it, Node decided where it came
+   * from, so this is the path the registry declares for itself.
    */
-  registryPath?: string;
+  registryPath: string;
   /**
    * Set when this plugin's own resolved `typebox` differs from the
    * framework's — see `typebox-compat.ts`. Reported as context only: it has
@@ -126,6 +150,11 @@ export interface LoadedPluginRegistry {
    * exactly the same way it is attached to a failure below.
    */
   typeboxVersionNote?: string;
+  /**
+   * Set when the plugin resolved outside its own dependency env and its
+   * declared specifier cannot be compared with semver (`file:`, git, URL, tag).
+   */
+  specifierWarning?: string;
 }
 
 /** How {@link loadPluginContractRegistry} should look for the registry. */
@@ -137,10 +166,22 @@ export interface LoadPluginContractRegistryOptions {
    */
   resolveFrom: readonly string[];
   /**
+   * The workflow step's npm specifier for this plugin. When supplied and the
+   * plugin resolves outside `envDir`, the installed version is checked against
+   * it with semver (see `specifier-match.ts`).
+   */
+  declaredSpecifier?: string;
+  /**
+   * The dependency's own `<targetFolder>/envs/<hash>/` directory. A plugin
+   * whose real path lives inside `<envDir>/node_modules/<packageName>` is
+   * trusted without re-checking its specifier.
+   */
+  envDir?: string;
+  /**
    * When no base resolves, import the bare specifier — i.e. let Node resolve it
    * relative to *this* module, the installed `@rawbox/runner`.
    *
-   * Only `PluginDiscoverer.loadPlugin` enables this, and it is load-bearing
+   * Only `loadPluginDependencies` enables this, and it is load-bearing
    * there: it is why `@rawbox/rawbox-plugin-default` resolves inside this
    * monorepo, where the plugin is a sibling workspace package rather than
    * something installed under the workflow.
@@ -169,25 +210,18 @@ export interface LoadPluginContractRegistryOptions {
  * realm, and `computeHash` reads nothing else.
  */
 function pickRegistry(module: unknown): ContractRegistry<Contract> | undefined {
-  if (typeof module !== 'object' || module === null) return undefined;
+  if (!isPlainObject(module)) return undefined;
 
-  const candidates = [
-    (module as { default?: unknown }).default,
-    (module as { contractRegistry?: unknown }).contractRegistry,
-  ];
+  const candidates = [module.default, module.contractRegistry];
 
   for (const candidate of candidates) {
-    // The record itself must be an object: `{ contractRecord: null }` has the
-    // key and would pass `in`, only to throw from `Object.keys` inside the
-    // hash — past the guard, out of a `Result`-returning function.
-    if (
-      typeof candidate === 'object' &&
-      candidate !== null &&
-      'contractRecord' in candidate &&
-      typeof (candidate as { contractRecord: unknown }).contractRecord === 'object' &&
-      (candidate as { contractRecord: unknown }).contractRecord !== null
-    ) {
-      return candidate as ContractRegistry<Contract>;
+    // The record itself must be a plain object: `{ contractRecord: null }` or
+    // `{ contractRecord: [] }` would pass a loose check only to throw or hash
+    // garbage — past the guard, out of a `Result`-returning function.
+    if (isPlainObject(candidate) && isPlainObject(candidate.contractRecord)) {
+      // Checked only as far as the discriminator: the rest of the shape is the
+      // plugin's to get right, and hashing is guarded in `hashRegistry`.
+      return candidate as unknown as ContractRegistry<Contract>;
     }
   }
 
@@ -241,7 +275,7 @@ function resolveRegistryPath(
  * workspace package of `@rawbox/runner` itself, the case
  * `bareSpecifierFallback` exists for) is correctly reported as resolvable.
  *
- * @param packageName - The package name to check (a workflow's `plugins:` key).
+ * @param packageName - The package name to check (a step's `plugin:` name).
  * @param options - Same resolution knobs as {@link loadPluginContractRegistry}.
  * @returns Whether the plugin's contract registry would resolve.
  */
@@ -266,6 +300,224 @@ export function pluginRegistryResolvable(
 }
 
 /**
+ * The registry's content hash, taken from the `addContractRegistry` call when a
+ * cache is supplied.
+ *
+ * Hashing serialises every contract (`JSON.stringify` in `computeHash`), and
+ * the registry is third-party data that just crossed `import()`: a `BigInt` or
+ * a self-reference inside a contract throws here. The event sinks guard the same
+ * hazard on their own path (`otel-sink.ts`, `ndjson-file-sink.ts`); this is the
+ * registry path's guard. An `Err`, never a throw — every caller up to
+ * `runWorkflowInstance` declares a `Result`, and none of them catches.
+ */
+function hashRegistry(
+  registry: Parameters<typeof ContractRegistryCache.computeHash>[0],
+  registryCache: ContractRegistryCache | undefined,
+): Result<string, string> {
+  try {
+    return ok(
+      registryCache
+        ? registryCache.addContractRegistry(registry)
+        : ContractRegistryCache.computeHash(registry),
+    );
+  } catch (error) {
+    return err(`its contractRecord could not be hashed: ${getErrorMessage(error)}`);
+  }
+}
+
+/**
+ * Checks a resolved plugin's `package.json` version against `declaredSpecifier`
+ * when it was found outside its own dependency env.
+ *
+ * Returns `ok(warning)` when uncomparable, `ok(undefined)` when skipped or
+ * satisfied, and `err(specifier-mismatch)` when a semver range is not met.
+ */
+async function verifyResolvedSpecifier(
+  packageName: string,
+  moduleSpecifier: string,
+  resolvedPath: string,
+  options: LoadPluginContractRegistryOptions,
+): Promise<Result<string | undefined, PluginRegistryLoadFailure>> {
+  if (options.declaredSpecifier === undefined) {
+    return ok(undefined);
+  }
+  if (await isResolvedInsideEnv(options.envDir, packageName, resolvedPath)) {
+    return ok(undefined);
+  }
+
+  const installedVersion = await readPackageVersionByWalkUp(resolvedPath, packageName);
+  const check = checkPluginSpecifier(options.declaredSpecifier, installedVersion);
+  switch (check.kind) {
+    case 'satisfied':
+      return ok(undefined);
+    case 'uncomparable':
+      return ok(
+        formatUncomparableSpecifierWarning({
+          packageName,
+          declaredSpecifier: check.declaredSpecifier,
+          installedVersion,
+          registryPath: resolvedPath,
+        }),
+      );
+    case 'mismatch':
+      return err({
+        kind: 'specifier-mismatch',
+        packageName,
+        specifier: moduleSpecifier,
+        declaredSpecifier: check.declaredSpecifier,
+        installedVersion,
+        registryPath: resolvedPath,
+      });
+  }
+}
+
+/**
+ * Resolves a bare plugin specifier on disk relative to this module without
+ * importing it, so specifier checks run before plugin top-level code executes.
+ * Returns `undefined` when neither resolver yields an absolute file path
+ * (e.g. virtual modules in tests or missing packages).
+ */
+function resolveBareSpecifierPath(specifier: string): string | undefined {
+  try {
+    const resolved = import.meta.resolve(specifier);
+    if (resolved.startsWith('file:')) {
+      return fileURLToPath(resolved);
+    }
+  } catch {
+    // Fall through to `createRequire` when `import.meta.resolve` throws or
+    // returns a non-file URL.
+  }
+  try {
+    const resolved = createRequire(import.meta.url).resolve(specifier);
+    return path.isAbsolute(resolved) ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface RegistryTarget {
+  readonly knownPath: string | undefined;
+  readonly fromBase: boolean;
+}
+
+interface LocatedRegistryContext {
+  readonly packageName: string;
+  readonly specifier: string;
+  readonly knownPath: string | undefined;
+  readonly typeboxVersionNote: string | undefined;
+  readonly located: {
+    registryPath?: string;
+    typeboxVersionNote?: string;
+  };
+}
+
+function resolveRegistryTarget(
+  packageName: string,
+  specifier: string,
+  options: LoadPluginContractRegistryOptions,
+): Result<RegistryTarget, PluginRegistryLoadFailure> {
+  const resolution = resolveRegistryPath(specifier, options.resolveFrom);
+  if (resolution.path !== undefined) {
+    return ok({ knownPath: resolution.path, fromBase: true });
+  }
+  if (options.bareSpecifierFallback !== true) {
+    const cause = 'cause' in resolution ? resolution.cause : undefined;
+    return err({
+      kind: 'unresolved',
+      packageName,
+      specifier,
+      searchedList: options.resolveFrom.map((base) => path.resolve(base)),
+      ...(cause === undefined ? {} : { cause }),
+    });
+  }
+  return ok({ knownPath: resolveBareSpecifierPath(specifier), fromBase: false });
+}
+
+async function importRegistryModule(
+  context: LocatedRegistryContext,
+): Promise<
+  Result<{ registry: ContractRegistry<Contract>; loadedPath: string }, PluginRegistryLoadFailure>
+> {
+  const { packageName, specifier, knownPath, located } = context;
+  // `knownPath === undefined` means no resolver found a file on disk: hand Node
+  // the bare specifier (e.g. a virtual module) and read `contractRegistryPath`.
+  const importTarget = knownPath === undefined ? specifier : pathToFileURL(knownPath).href;
+
+  let module: unknown;
+  try {
+    module = await import(importTarget);
+  } catch (error) {
+    return err({
+      kind: 'import-failed',
+      packageName,
+      specifier,
+      ...located,
+      cause: getErrorMessage(error),
+    });
+  }
+
+  const registry = pickRegistry(module);
+  if (!registry) {
+    return err({ kind: 'not-a-registry', packageName, specifier, ...located });
+  }
+
+  // Read here, from the module just imported, and never later from the cache:
+  // another version with the same hash may have replaced this registry there.
+  const loadedPath: unknown = knownPath ?? registry.contractRegistryPath;
+  if (typeof loadedPath !== 'string' || !path.isAbsolute(loadedPath)) {
+    return err({
+      kind: 'not-a-registry',
+      packageName,
+      specifier,
+      cause:
+        `its contractRegistryPath is not an absolute path (found ${JSON.stringify(loadedPath)}), ` +
+        `so its definitions cannot be located`,
+    });
+  }
+
+  return ok({ registry, loadedPath });
+}
+
+async function finalizeLoadedRegistry(
+  context: LocatedRegistryContext,
+  imported: { registry: ContractRegistry<Contract>; loadedPath: string },
+  precheckedWarning: string | undefined,
+  options: LoadPluginContractRegistryOptions,
+): Promise<Result<LoadedPluginRegistry, PluginRegistryLoadFailure>> {
+  const { packageName, specifier, knownPath, typeboxVersionNote, located } = context;
+  const { registry, loadedPath } = imported;
+
+  let specifierWarning = precheckedWarning;
+  if (knownPath === undefined) {
+    const check = await verifyResolvedSpecifier(packageName, specifier, loadedPath, options);
+    if (check.isErr()) {
+      return err(check.error);
+    }
+    specifierWarning = check.value;
+  }
+
+  const hashed = hashRegistry(registry, options.registryCache);
+  if (hashed.isErr()) {
+    return err({
+      kind: 'not-a-registry',
+      packageName,
+      specifier,
+      ...located,
+      cause: hashed.error,
+    });
+  }
+
+  return ok({
+    packageName,
+    registry,
+    registryHash: hashed.value,
+    registryPath: loadedPath,
+    ...(typeboxVersionNote === undefined ? {} : { typeboxVersionNote }),
+    ...(specifierWarning === undefined ? {} : { specifierWarning }),
+  });
+}
+
+/**
  * Resolves, imports and hashes one plugin's contract registry.
  *
  * The hash is taken from the `addContractRegistry` call that inserted the
@@ -280,88 +532,45 @@ export async function loadPluginContractRegistry(
   options: LoadPluginContractRegistryOptions,
 ): Promise<Result<LoadedPluginRegistry, PluginRegistryLoadFailure>> {
   const specifier = contractRegistrySpecifier(packageName);
-  const resolution = resolveRegistryPath(specifier, options.resolveFrom);
-  const registryPath = resolution.path;
+  const target = resolveRegistryTarget(packageName, specifier, options);
+  if (target.isErr()) {
+    return err(target.error);
+  }
+  const { knownPath, fromBase } = target.value;
 
-  if (registryPath === undefined && options.bareSpecifierFallback !== true) {
-    const cause = 'cause' in resolution ? resolution.cause : undefined;
-    return err({
-      kind: 'unresolved',
-      packageName,
-      specifier,
-      searchedList: options.resolveFrom.map((base) => path.resolve(base)),
-      ...(cause === undefined ? {} : { cause }),
-    });
+  // Verify before importing whenever a path on disk is known, so a mismatched
+  // version's top-level module code never executes.
+  let specifierWarning: string | undefined;
+  if (knownPath !== undefined) {
+    const check = await verifyResolvedSpecifier(packageName, specifier, knownPath, options);
+    if (check.isErr()) {
+      return err(check.error);
+    }
+    specifierWarning = check.value;
   }
 
-  // `registryPath === undefined` here means the fallback is in play: hand Node
-  // the bare specifier and let it resolve from this module's own graph.
-  const importTarget =
-    registryPath === undefined ? specifier : pathToFileURL(registryPath).href;
-
-  // Cheap and purely informational — see `typebox-compat.ts`. Only possible
-  // when a base actually resolved the registry on disk: the bare-specifier
-  // fallback has no path of the *plugin's* own to anchor the walk-up at, so
-  // it is skipped rather than accidentally comparing the framework against
-  // itself.
+  // Only resolve typebox compatibility when a caller base resolved the registry:
+  // on the bare-specifier fallback path it is skipped rather than comparing the
+  // framework against itself.
   const typeboxVersionNote =
-    registryPath !== undefined
-      ? await resolveTypeboxVersionNote(packageName, path.dirname(registryPath))
+    fromBase && knownPath !== undefined
+      ? await resolveTypeboxVersionNote(packageName, path.dirname(knownPath))
       : undefined;
 
-  let module: unknown;
-  try {
-    module = await import(importTarget);
-  } catch (error) {
-    return err({
-      kind: 'import-failed',
-      packageName,
-      specifier,
-      ...(registryPath === undefined ? {} : { registryPath }),
-      ...(typeboxVersionNote === undefined ? {} : { typeboxVersionNote }),
-      cause: getErrorMessage(error),
-    });
-  }
-
-  const registry = pickRegistry(module);
-  if (!registry) {
-    return err({
-      kind: 'not-a-registry',
-      packageName,
-      specifier,
-      ...(registryPath === undefined ? {} : { registryPath }),
-      ...(typeboxVersionNote === undefined ? {} : { typeboxVersionNote }),
-    });
-  }
-
-  // Hashing serialises every contract (`JSON.stringify` in `computeHash`),
-  // and the registry is third-party data that just crossed `import()`: a
-  // `BigInt` or a self-reference inside a contract throws here. The event
-  // sinks guard the same hazard on their own path (`otel-sink.ts`,
-  // `ndjson-file-sink.ts`); this is the registry path's guard. An `Err`,
-  // never a throw — every caller up to `runWorkflowInstance` declares a
-  // `Result`, and none of them catches.
-  let registryHash: string;
-  try {
-    registryHash = options.registryCache
-      ? options.registryCache.addContractRegistry(registry)
-      : ContractRegistryCache.computeHash(registry);
-  } catch (error) {
-    return err({
-      kind: 'not-a-registry',
-      packageName,
-      specifier,
-      ...(registryPath === undefined ? {} : { registryPath }),
-      ...(typeboxVersionNote === undefined ? {} : { typeboxVersionNote }),
-      cause: `its contractRecord could not be hashed: ${getErrorMessage(error)}`,
-    });
-  }
-
-  return ok({
+  const context: LocatedRegistryContext = {
     packageName,
-    registry,
-    registryHash,
-    ...(registryPath === undefined ? {} : { registryPath }),
-    ...(typeboxVersionNote === undefined ? {} : { typeboxVersionNote }),
-  });
+    specifier,
+    knownPath,
+    typeboxVersionNote,
+    located: {
+      ...(knownPath === undefined ? {} : { registryPath: knownPath }),
+      ...(typeboxVersionNote === undefined ? {} : { typeboxVersionNote }),
+    },
+  };
+
+  const imported = await importRegistryModule(context);
+  if (imported.isErr()) {
+    return err(imported.error);
+  }
+  return finalizeLoadedRegistry(context, imported.value, specifierWarning, options);
 }

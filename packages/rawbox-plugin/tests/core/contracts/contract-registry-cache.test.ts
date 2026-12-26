@@ -13,31 +13,32 @@ describe('ContractRegistryCache', () => {
     rawboxPluginVersion: '1.0.0',
   };
 
-  const mockRegistry2: ContractRegistry<Contract> = {
-    contractRecord: {
-      './def3.js': { type: 'operation' },
-    },
-    contractRegistryPath: '/path/to/registry2.js',
-    rawboxPluginVersion: '1.0.0',
-  };
-
   const getHash = (reg: ContractRegistry<Contract>) =>
     crypto.createHash('sha256').update(JSON.stringify(reg.contractRecord)).digest('hex');
 
   describe('constructor and basic operations', () => {
-    it('should initialize with an empty map by default', () => {
-      const cache = new ContractRegistryCache();
-      expect(cache.getContractRegistryMap().size).toBe(0);
-    });
-
     it('should initialize with the provided map', () => {
       const hash1 = getHash(mockRegistry1);
       const initMap = new Map<string, ContractRegistry<Contract>>([
         [hash1, mockRegistry1],
       ]);
       const cache = new ContractRegistryCache(initMap);
-      expect(cache.getContractRegistryMap().size).toBe(1);
       expect(cache.getContractRegistry(hash1)).toBe(mockRegistry1);
+    });
+
+    it('should clone the provided map so later caller mutations do not affect the cache', () => {
+      const hash1 = getHash(mockRegistry1);
+      const laterHash = 'c'.repeat(64);
+      const initMap = new Map<string, ContractRegistry<Contract>>([
+        [hash1, mockRegistry1],
+      ]);
+      const cache = new ContractRegistryCache(initMap);
+
+      initMap.set(laterHash, mockRegistry1);
+      initMap.delete(hash1);
+
+      expect(cache.getContractRegistry(hash1)).toBe(mockRegistry1);
+      expect(cache.getContractRegistry(laterHash)).toBeUndefined();
     });
 
     it('should add registry to map', () => {
@@ -49,16 +50,6 @@ describe('ContractRegistryCache', () => {
     it('should return undefined if registry not found', () => {
       const cache = new ContractRegistryCache();
       expect(cache.getContractRegistry('non-existent')).toBeUndefined();
-    });
-
-    it('should return a cloned map with getContractRegistryMap', () => {
-      const cache = new ContractRegistryCache();
-      const hash = cache.addContractRegistry(mockRegistry1);
-
-      const registryMap = cache.getContractRegistryMap();
-      expect(registryMap).toBeInstanceOf(Map);
-      expect(registryMap.get(hash)).toEqual(mockRegistry1);
-      expect(registryMap).not.toBe(cache['registryMap']);
     });
   });
 
@@ -156,33 +147,106 @@ describe('ContractRegistryCache', () => {
     });
   });
 
-  describe('getDefinitionLocationList', () => {
-    it('should return a flat list of definition paths with registry paths (hashes)', () => {
-      const cache = new ContractRegistryCache();
-      const hash1 = cache.addContractRegistry(mockRegistry1);
-      const hash2 = cache.addContractRegistry(mockRegistry2);
-
-      const locations = cache.getDefinitionLocationList();
-
-      expect(locations).toEqual([
-        {
-          contractRegistryHash: hash1,
-          definitionPath: './def1.js',
-        },
-        {
-          contractRegistryHash: hash1,
-          definitionPath: './def2.js',
-        },
-        {
-          contractRegistryHash: hash2,
-          definitionPath: './def3.js',
-        },
-      ]);
+  describe('computeHash key order', () => {
+    const registryOf = (
+      contractRecord: Record<string, Contract>,
+    ): ContractRegistry<Contract> => ({
+      contractRecord,
+      contractRegistryPath: '/path/to/registry1.js',
+      rawboxPluginVersion: '1.0.0',
     });
 
-    it('should return empty list if map has no registries', () => {
-      const cache = new ContractRegistryCache();
-      expect(cache.getDefinitionLocationList()).toEqual([]);
+    it('hashes the record with its definition paths in code-unit order', () => {
+      const registry = registryOf({
+        './b.js': { type: 'operation' },
+        './B.js': { type: 'control-flow' },
+        './a.js': { type: 'operation' },
+      });
+
+      const expected = crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            './B.js': { type: 'control-flow' },
+            './a.js': { type: 'operation' },
+            './b.js': { type: 'operation' },
+          }),
+        )
+        .digest('hex');
+
+      expect(ContractRegistryCache.computeHash(registry)).toBe(expected);
+    });
+
+    it('gives the same hash whatever order the paths were declared in', () => {
+      const forward = registryOf({
+        './a.js': { type: 'operation' },
+        './b.js': { type: 'operation' },
+      });
+      const backward = registryOf({
+        './b.js': { type: 'operation' },
+        './a.js': { type: 'operation' },
+      });
+
+      expect(ContractRegistryCache.computeHash(forward)).toBe(
+        ContractRegistryCache.computeHash(backward),
+      );
+    });
+  });
+
+  describe('computeHash order over many paths', () => {
+    it('hashes a shuffled record exactly as its code-unit-sorted form', () => {
+      const names = ['m', 'a', 'z', 'B', 'c', 'Z', 'k', 'b', 'y', 'd', '1', '10', '2'];
+      const record = Object.fromEntries(
+        names.map((name) => [`./${name}.js`, { type: 'operation' } as Contract]),
+      );
+      const sortedRecord = Object.fromEntries(
+        Object.keys(record)
+          .sort()
+          .map((key) => [key, record[key]]),
+      );
+
+      expect(
+        ContractRegistryCache.computeHash({
+          contractRecord: record,
+          contractRegistryPath: '/r.js',
+          rawboxPluginVersion: '1.0.0',
+        }),
+      ).toBe(
+        crypto.createHash('sha256').update(JSON.stringify(sortedRecord)).digest('hex'),
+      );
+    });
+  });
+
+  describe('getContractRegistry hash shape', () => {
+    const registry: ContractRegistry<Contract> = {
+      contractRecord: { './a.js': { type: 'operation' } },
+      contractRegistryPath: '/r.js',
+      rawboxPluginVersion: '1.0.0',
+    };
+    const hex = 'ab12'.repeat(16);
+
+    it.each([
+      ['a name that is not a hash', 'registry'],
+      ['a hash one character short', hex.slice(1)],
+      ['a hash one character long', hex + 'f'],
+      ['a hash with a prefix', 'x' + hex],
+      ['a hash with a suffix', hex + 'x'],
+    ])('refuses to look up %s even when the map holds that key', (_label, key) => {
+      const cache = new ContractRegistryCache(new Map([[key, registry]]));
+
+      expect(cache.getContractRegistry(key)).toBeUndefined();
+    });
+
+    it('finds a registry stored under a 64-character hash, in either case', () => {
+      const cache = new ContractRegistryCache(
+        new Map([
+          [hex, registry],
+          [hex.toUpperCase(), registry],
+        ]),
+      );
+
+      expect(cache.getContractRegistry(hex)).toBe(registry);
+      expect(cache.getContractRegistry(hex.toUpperCase())).toBe(registry);
     });
   });
 });

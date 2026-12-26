@@ -37,11 +37,11 @@ import { fileURLToPath } from 'node:url';
 // workflow is spawned — still good practice, since it means none of the
 // three has to wait on auto-setup before this suite's own timing-sensitive
 // assertions (the heartbeat window, the loop-gate halt) start running. It is
-// no longer a race workaround, though: concurrent auto-setup against one
-// target folder is now guarded by an exclusive per-target-folder lock
+// no longer a race workaround, though: concurrent auto-setup into one
+// dependency env is guarded by an exclusive per-env lock
 // (`commands/workflow/setup-lock.ts`/`auto-setup.ts`) — see
 // `auto-setup-race.test.ts` for the scenario this fixed, three real
-// concurrent `run` processes sharing one *uninstalled* workspace.
+// concurrent `run` processes sharing one *uninstalled* env.
 // ---------------------------------------------------------------------------
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -79,9 +79,6 @@ formatVersion: "1.0"
 name: loop-a
 description: "Acceptance fixture: throttle + increment + loop-gate."
 
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
-
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -101,6 +98,7 @@ storage:
 steps:
   - label: throttle-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/workflow-throttle
     inputs:
       ms: throttle_ms
@@ -112,6 +110,7 @@ steps:
 
   - label: increment-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: value-ops/increment
     inputs:
       value: loop_counter
@@ -122,6 +121,7 @@ steps:
 
   - label: loop-gate-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: control-flow/loop-gate
     inputs:
       counter: loop_counter
@@ -138,9 +138,6 @@ kind: Workflow
 formatVersion: "1.0"
 name: loop-fifo
 description: "Acceptance fixture: throttle + increment + loop-gate, with a FIFO history key."
-
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
 
 storage:
   defaultStrategy:
@@ -167,6 +164,7 @@ storage:
 steps:
   - label: throttle-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/workflow-throttle
     inputs:
       ms: throttle_ms
@@ -178,6 +176,7 @@ steps:
 
   - label: increment-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: value-ops/increment
     inputs:
       value: loop_counter
@@ -188,6 +187,7 @@ steps:
 
   - label: record-history-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: value-ops/echo
     inputs:
       value: loop_counter
@@ -198,6 +198,7 @@ steps:
 
   - label: loop-gate-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: control-flow/loop-gate
     inputs:
       counter: loop_counter
@@ -221,9 +222,6 @@ formatVersion: "1.0"
 name: loop-heartbeat
 description: "Acceptance fixture: throttle + increment + a long sleep + unconditional jump."
 
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
-
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -241,6 +239,7 @@ storage:
 steps:
   - label: throttle-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/workflow-throttle
     inputs:
       ms: throttle_ms
@@ -252,6 +251,7 @@ steps:
 
   - label: increment-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: value-ops/increment
     inputs:
       value: loop_counter
@@ -262,6 +262,7 @@ steps:
 
   - label: sleep-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -272,6 +273,7 @@ steps:
 
   - label: jump-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: control-flow/jump
     inputs:
       label: jump_label
@@ -415,8 +417,8 @@ describe('observability acceptance — a multi-workflow workspace inspected from
     await expect(fs.stat(CLI_ENTRY)).resolves.toBeDefined();
 
     // Install the plugin exactly once, before any workflow starts, so three
-    // concurrently-starting run processes never race auto-setup against the
-    // one target folder they share (see the file header).
+    // concurrently-starting run processes never wait on auto-setup (see the
+    // file header).
     const setupResult = await runCli(['workspace', 'setup', workspaceFile]);
     expect(setupResult.code, setupResult.stderr).toBe(0);
 

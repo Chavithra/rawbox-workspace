@@ -6,13 +6,18 @@ export type {
   ObjectSchemaLike,
   SpecificContractRegistry,
   ContractRegistryPath,
+  ContractType,
 } from './contracts/contract-registry-types.js';
-export { TIMEOUT_MS_MAX } from './contracts/contract-registry-types.js';
+export { CONTRACT_TYPE, TIMEOUT_MS_MAX } from './contracts/contract-registry-types.js';
 export { setupContractRegistry } from './contracts/contract-registry-utils.js';
 
 export type {
   Definition,
+  DefinitionFileLocation,
   Handler,
+  HandlerContext,
+  HandlerContextInput,
+  HostRunEvent,
   ValidatedHandler,
   ValidatedResult,
 } from './definition/definition-types.js';
@@ -20,17 +25,11 @@ export { DefinitionLocation } from './definition/definition-types.js';
 
 // Expose what is necessary for a Runner package (to load and execute)
 export { ContractRegistryCache } from './contracts/contract-registry-cache.js';
-export { ContractRegistryLoader } from './contracts/contract-registry-loader.js';
-export { createLoadDefinition, createDefinitionCache } from './definition/definition-cache.js';
-export { definitionGuard } from './definition/definition-utils.js';
-export { loadDefinition, type LoadedOperationDefinition, type LoadedControlFlowDefinition } from './definition/definition-loader.js';
-
-// The host <-> plugin run-event channel: how a definition hands a structured
-// event to whatever is executing it, and how a host receives one.
+export { createLoadDefinition } from './definition/create-load-definition.js';
 export {
-  emitRunEvent,
-  getRunEventChannel,
-  setRunEventChannel,
-  type HostRunEvent,
-  type RunEventChannel,
-} from './run-event-channel.js';
+  DEFAULT_HANDLER_CONTEXT,
+  definitionGuard,
+  resolveHandlerContext,
+} from './definition/definition-utils.js';
+export type { ContractHandler, ContractPath } from './definition/definition-builder.js';
+export { loadDefinition, type LoadedOperationDefinition, type LoadedControlFlowDefinition } from './definition/definition-loader.js';

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import branchDefinition from '../../src/control-flow/branch.definition.js';
+import { inputIssues, missing, wrongType } from '../support/input-issues.js';
 
 describe('branch.definition', () => {
   it('should jump to thenLabel when condition is true', async () => {
@@ -50,7 +51,7 @@ describe('branch.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ condition: true, thenLabel: 'a' });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([missing('elseLabel')]);
   });
 
   it('should return validation error for non-boolean condition', async () => {
@@ -58,6 +59,6 @@ describe('branch.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ condition: 'yes', thenLabel: 'a', elseLabel: 'b' });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/condition', 'boolean')]);
   });
 });

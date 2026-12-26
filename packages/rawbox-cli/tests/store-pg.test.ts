@@ -148,7 +148,6 @@ describe('CLI store & status commands against PostgreSQL backends', () => {
   beforeEach(async () => {
     await pg.cleanupWorkspace(WS_PREFIX);
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
     vi.spyOn(p.log, 'error').mockImplementation((() => undefined) as never);
     vi.spyOn(p.log, 'info').mockImplementation((() => undefined) as never);
     vi.spyOn(p.log, 'warn').mockImplementation((() => undefined) as never);
@@ -180,7 +179,6 @@ describe('CLI store & status commands against PostgreSQL backends', () => {
         'kind: Workflow',
         'formatVersion: "1.0"',
         'name: pg_wf',
-        'plugins: {}',
         'storage:',
         '  defaultStrategy:',
         '    name: pg-kv',

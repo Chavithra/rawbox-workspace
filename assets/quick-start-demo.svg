@@ -1,0 +1,522 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img" aria-label="Rawbox Quick Start live recorded demo">
+<title>Rawbox Quick Start — Live Demo</title>
+<style>
+  text { font-family: 'SFMono-Regular', ui-monospace, 'Cascadia Code', Consolas, 'Liberation Mono', Menlo, monospace; }
+  .w0{animation:k_w0 55s step-end infinite}
+  @keyframes k_w0{0%{opacity:1}26.364%,100%{opacity:0}}
+  .w1{animation:k_w1 55s step-end infinite}
+  @keyframes k_w1{0%{opacity:0}26.364%{opacity:1}39.091%,100%{opacity:0}}
+  .w2{animation:k_w2 55s step-end infinite}
+  @keyframes k_w2{0%{opacity:0}39.091%{opacity:1}74.545%,100%{opacity:0}}
+  .w3{animation:k_w3 55s step-end infinite}
+  @keyframes k_w3{0%{opacity:0}74.545%,100%{opacity:1}}
+  .w4{animation:k_w4 55s step-end infinite}
+  @keyframes k_w4{0%{opacity:1}2.727%,100%{opacity:0}}
+  .w5{animation:k_w5 55s step-end infinite}
+  @keyframes k_w5{0%{opacity:0}2.727%{opacity:1}2.882%,100%{opacity:0}}
+  .w6{animation:k_w6 55s step-end infinite}
+  @keyframes k_w6{0%{opacity:0}2.882%{opacity:1}3.036%,100%{opacity:0}}
+  .w7{animation:k_w7 55s step-end infinite}
+  @keyframes k_w7{0%{opacity:0}3.036%{opacity:1}3.191%,100%{opacity:0}}
+  .w8{animation:k_w8 55s step-end infinite}
+  @keyframes k_w8{0%{opacity:0}3.191%{opacity:1}3.345%,100%{opacity:0}}
+  .w9{animation:k_w9 55s step-end infinite}
+  @keyframes k_w9{0%{opacity:0}3.345%{opacity:1}3.500%,100%{opacity:0}}
+  .w10{animation:k_w10 55s step-end infinite}
+  @keyframes k_w10{0%{opacity:0}3.500%{opacity:1}3.655%,100%{opacity:0}}
+  .w11{animation:k_w11 55s step-end infinite}
+  @keyframes k_w11{0%{opacity:0}3.655%{opacity:1}3.809%,100%{opacity:0}}
+  .w12{animation:k_w12 55s step-end infinite}
+  @keyframes k_w12{0%{opacity:0}3.809%{opacity:1}3.964%,100%{opacity:0}}
+  .w13{animation:k_w13 55s step-end infinite}
+  @keyframes k_w13{0%{opacity:0}3.964%{opacity:1}4.118%,100%{opacity:0}}
+  .w14{animation:k_w14 55s step-end infinite}
+  @keyframes k_w14{0%{opacity:0}4.118%{opacity:1}4.273%,100%{opacity:0}}
+  .w15{animation:k_w15 55s step-end infinite}
+  @keyframes k_w15{0%{opacity:0}4.273%{opacity:1}4.427%,100%{opacity:0}}
+  .w16{animation:k_w16 55s step-end infinite}
+  @keyframes k_w16{0%{opacity:0}4.427%{opacity:1}4.582%,100%{opacity:0}}
+  .w17{animation:k_w17 55s step-end infinite}
+  @keyframes k_w17{0%{opacity:0}4.582%{opacity:1}4.736%,100%{opacity:0}}
+  .w18{animation:k_w18 55s step-end infinite}
+  @keyframes k_w18{0%{opacity:0}4.736%{opacity:1}4.891%,100%{opacity:0}}
+  .w19{animation:k_w19 55s step-end infinite}
+  @keyframes k_w19{0%{opacity:0}4.891%{opacity:1}5.045%,100%{opacity:0}}
+  .w20{animation:k_w20 55s step-end infinite}
+  @keyframes k_w20{0%{opacity:0}5.045%{opacity:1}74.545%,100%{opacity:0}}
+  .w21{animation:k_w21 55s step-end infinite}
+  @keyframes k_w21{0%{opacity:0}6.364%{opacity:1}74.545%,100%{opacity:0}}
+  .w22{animation:k_w22 55s step-end infinite}
+  @keyframes k_w22{0%{opacity:0}7.127%{opacity:1}74.545%,100%{opacity:0}}
+  .w23{animation:k_w23 55s step-end infinite}
+  @keyframes k_w23{0%{opacity:0}7.891%{opacity:1}74.545%,100%{opacity:0}}
+  .w24{animation:k_w24 55s step-end infinite}
+  @keyframes k_w24{0%{opacity:0}8.655%{opacity:1}74.545%,100%{opacity:0}}
+  .w25{animation:k_w25 55s step-end infinite}
+  @keyframes k_w25{0%{opacity:0}9.418%{opacity:1}74.545%,100%{opacity:0}}
+  .w26{animation:k_w26 55s step-end infinite}
+  @keyframes k_w26{0%{opacity:0}10.182%{opacity:1}74.545%,100%{opacity:0}}
+  .w27{animation:k_w27 55s step-end infinite}
+  @keyframes k_w27{0%{opacity:0}59.636%{opacity:1}74.545%,100%{opacity:0}}
+  .w28{animation:k_w28 55s step-end infinite}
+  @keyframes k_w28{0%{opacity:0}74.909%,100%{opacity:1}}
+  .w29{animation:k_w29 55s step-end infinite}
+  @keyframes k_w29{0%{opacity:0}75.455%{opacity:1}75.618%,100%{opacity:0}}
+  .w30{animation:k_w30 55s step-end infinite}
+  @keyframes k_w30{0%{opacity:0}75.618%{opacity:1}75.782%,100%{opacity:0}}
+  .w31{animation:k_w31 55s step-end infinite}
+  @keyframes k_w31{0%{opacity:0}75.782%{opacity:1}75.945%,100%{opacity:0}}
+  .w32{animation:k_w32 55s step-end infinite}
+  @keyframes k_w32{0%{opacity:0}75.945%{opacity:1}76.109%,100%{opacity:0}}
+  .w33{animation:k_w33 55s step-end infinite}
+  @keyframes k_w33{0%{opacity:0}76.109%{opacity:1}76.273%,100%{opacity:0}}
+  .w34{animation:k_w34 55s step-end infinite}
+  @keyframes k_w34{0%{opacity:0}76.273%{opacity:1}76.436%,100%{opacity:0}}
+  .w35{animation:k_w35 55s step-end infinite}
+  @keyframes k_w35{0%{opacity:0}76.436%{opacity:1}76.600%,100%{opacity:0}}
+  .w36{animation:k_w36 55s step-end infinite}
+  @keyframes k_w36{0%{opacity:0}76.600%{opacity:1}76.764%,100%{opacity:0}}
+  .w37{animation:k_w37 55s step-end infinite}
+  @keyframes k_w37{0%{opacity:0}76.764%{opacity:1}76.927%,100%{opacity:0}}
+  .w38{animation:k_w38 55s step-end infinite}
+  @keyframes k_w38{0%{opacity:0}76.927%{opacity:1}77.091%,100%{opacity:0}}
+  .w39{animation:k_w39 55s step-end infinite}
+  @keyframes k_w39{0%{opacity:0}77.091%{opacity:1}77.255%,100%{opacity:0}}
+  .w40{animation:k_w40 55s step-end infinite}
+  @keyframes k_w40{0%{opacity:0}77.255%,100%{opacity:1}}
+  .w41{animation:k_w41 55s step-end infinite}
+  @keyframes k_w41{0%{opacity:0}79.273%,100%{opacity:1}}
+  .w42{animation:k_w42 55s step-end infinite}
+  @keyframes k_w42{0%{opacity:0}80.182%,100%{opacity:1}}
+  .w43{animation:k_w43 55s step-end infinite}
+  @keyframes k_w43{0%{opacity:0}80.909%,100%{opacity:1}}
+  .w44{animation:k_w44 55s step-end infinite}
+  @keyframes k_w44{0%{opacity:0}81.636%,100%{opacity:1}}
+  .w45{animation:k_w45 55s step-end infinite}
+  @keyframes k_w45{0%{opacity:0}82.364%,100%{opacity:1}}
+  .w46{animation:k_w46 55s step-end infinite}
+  @keyframes k_w46{0%{opacity:0}83.091%,100%{opacity:1}}
+  .w47{animation:k_w47 55s step-end infinite}
+  @keyframes k_w47{0%{opacity:1}12.727%,100%{opacity:0}}
+  .w48{animation:k_w48 55s step-end infinite}
+  @keyframes k_w48{0%{opacity:0}12.727%{opacity:1}12.873%,100%{opacity:0}}
+  .w49{animation:k_w49 55s step-end infinite}
+  @keyframes k_w49{0%{opacity:0}12.873%{opacity:1}13.018%,100%{opacity:0}}
+  .w50{animation:k_w50 55s step-end infinite}
+  @keyframes k_w50{0%{opacity:0}13.018%{opacity:1}13.164%,100%{opacity:0}}
+  .w51{animation:k_w51 55s step-end infinite}
+  @keyframes k_w51{0%{opacity:0}13.164%{opacity:1}13.309%,100%{opacity:0}}
+  .w52{animation:k_w52 55s step-end infinite}
+  @keyframes k_w52{0%{opacity:0}13.309%{opacity:1}13.455%,100%{opacity:0}}
+  .w53{animation:k_w53 55s step-end infinite}
+  @keyframes k_w53{0%{opacity:0}13.455%{opacity:1}13.600%,100%{opacity:0}}
+  .w54{animation:k_w54 55s step-end infinite}
+  @keyframes k_w54{0%{opacity:0}13.600%{opacity:1}13.745%,100%{opacity:0}}
+  .w55{animation:k_w55 55s step-end infinite}
+  @keyframes k_w55{0%{opacity:0}13.745%{opacity:1}13.891%,100%{opacity:0}}
+  .w56{animation:k_w56 55s step-end infinite}
+  @keyframes k_w56{0%{opacity:0}13.891%{opacity:1}14.036%,100%{opacity:0}}
+  .w57{animation:k_w57 55s step-end infinite}
+  @keyframes k_w57{0%{opacity:0}14.036%{opacity:1}14.182%,100%{opacity:0}}
+  .w58{animation:k_w58 55s step-end infinite}
+  @keyframes k_w58{0%{opacity:0}14.182%{opacity:1}14.327%,100%{opacity:0}}
+  .w59{animation:k_w59 55s step-end infinite}
+  @keyframes k_w59{0%{opacity:0}14.327%,100%{opacity:1}}
+  .w60{animation:k_w60 55s step-end infinite}
+  @keyframes k_w60{0%{opacity:0}15.182%{opacity:1}15.345%,100%{opacity:0}}
+  .w61{animation:k_w61 55s step-end infinite}
+  @keyframes k_w61{0%{opacity:0}15.345%{opacity:1}15.509%,100%{opacity:0}}
+  .w62{animation:k_w62 55s step-end infinite}
+  @keyframes k_w62{0%{opacity:0}15.509%{opacity:1}15.673%,100%{opacity:0}}
+  .w63{animation:k_w63 55s step-end infinite}
+  @keyframes k_w63{0%{opacity:0}15.673%{opacity:1}15.836%,100%{opacity:0}}
+  .w64{animation:k_w64 55s step-end infinite}
+  @keyframes k_w64{0%{opacity:0}15.836%{opacity:1}16.000%,100%{opacity:0}}
+  .w65{animation:k_w65 55s step-end infinite}
+  @keyframes k_w65{0%{opacity:0}16.000%{opacity:1}16.164%,100%{opacity:0}}
+  .w66{animation:k_w66 55s step-end infinite}
+  @keyframes k_w66{0%{opacity:0}16.164%,100%{opacity:1}}
+  .w67{animation:k_w67 55s step-end infinite}
+  @keyframes k_w67{0%{opacity:0}17.273%,100%{opacity:1}}
+  .w68{animation:k_w68 55s step-end infinite}
+  @keyframes k_w68{0%{opacity:0}17.818%,100%{opacity:1}}
+  .w69{animation:k_w69 55s step-end infinite}
+  @keyframes k_w69{0%{opacity:0}18.545%,100%{opacity:1}}
+  .w70{animation:k_w70 55s step-end infinite}
+  @keyframes k_w70{0%{opacity:0}19.182%,100%{opacity:1}}
+  .w71{animation:k_w71 55s step-end infinite}
+  @keyframes k_w71{0%{opacity:0}20.182%,100%{opacity:1}}
+  .w72{animation:k_w72 55s step-end infinite}
+  @keyframes k_w72{0%{opacity:0}20.818%,100%{opacity:1}}
+  .w73{animation:k_w73 55s step-end infinite}
+  @keyframes k_w73{0%{opacity:0}21.091%,100%{opacity:1}}
+  .w74{animation:k_w74 55s step-end infinite}
+  @keyframes k_w74{0%{opacity:0}26.364%{opacity:1}26.518%,100%{opacity:0}}
+  .w75{animation:k_w75 55s step-end infinite}
+  @keyframes k_w75{0%{opacity:0}26.518%{opacity:1}26.673%,100%{opacity:0}}
+  .w76{animation:k_w76 55s step-end infinite}
+  @keyframes k_w76{0%{opacity:0}26.673%{opacity:1}26.827%,100%{opacity:0}}
+  .w77{animation:k_w77 55s step-end infinite}
+  @keyframes k_w77{0%{opacity:0}26.827%{opacity:1}26.982%,100%{opacity:0}}
+  .w78{animation:k_w78 55s step-end infinite}
+  @keyframes k_w78{0%{opacity:0}26.982%{opacity:1}27.136%,100%{opacity:0}}
+  .w79{animation:k_w79 55s step-end infinite}
+  @keyframes k_w79{0%{opacity:0}27.136%{opacity:1}27.291%,100%{opacity:0}}
+  .w80{animation:k_w80 55s step-end infinite}
+  @keyframes k_w80{0%{opacity:0}27.291%{opacity:1}27.445%,100%{opacity:0}}
+  .w81{animation:k_w81 55s step-end infinite}
+  @keyframes k_w81{0%{opacity:0}27.445%{opacity:1}27.600%,100%{opacity:0}}
+  .w82{animation:k_w82 55s step-end infinite}
+  @keyframes k_w82{0%{opacity:0}27.600%{opacity:1}39.091%,100%{opacity:0}}
+  .w83{animation:k_w83 55s step-end infinite}
+  @keyframes k_w83{0%{opacity:0}29.091%{opacity:1}39.091%,100%{opacity:0}}
+  .w84{animation:k_w84 55s step-end infinite}
+  @keyframes k_w84{0%{opacity:0}39.091%{opacity:1}39.245%,100%{opacity:0}}
+  .w85{animation:k_w85 55s step-end infinite}
+  @keyframes k_w85{0%{opacity:0}39.245%{opacity:1}39.400%,100%{opacity:0}}
+  .w86{animation:k_w86 55s step-end infinite}
+  @keyframes k_w86{0%{opacity:0}39.400%{opacity:1}39.555%,100%{opacity:0}}
+  .w87{animation:k_w87 55s step-end infinite}
+  @keyframes k_w87{0%{opacity:0}39.555%{opacity:1}39.709%,100%{opacity:0}}
+  .w88{animation:k_w88 55s step-end infinite}
+  @keyframes k_w88{0%{opacity:0}39.709%{opacity:1}39.864%,100%{opacity:0}}
+  .w89{animation:k_w89 55s step-end infinite}
+  @keyframes k_w89{0%{opacity:0}39.864%{opacity:1}40.018%,100%{opacity:0}}
+  .w90{animation:k_w90 55s step-end infinite}
+  @keyframes k_w90{0%{opacity:0}40.018%{opacity:1}57.273%,100%{opacity:0}}
+  .w91{animation:k_w91 55s step-end infinite}
+  @keyframes k_w91{0%{opacity:0}41.091%{opacity:1}57.273%,100%{opacity:0}}
+  .w92{animation:k_w92 55s step-end infinite}
+  @keyframes k_w92{0%{opacity:0}46.909%{opacity:1}47.055%,100%{opacity:0}}
+  .w93{animation:k_w93 55s step-end infinite}
+  @keyframes k_w93{0%{opacity:0}47.055%{opacity:1}47.200%,100%{opacity:0}}
+  .w94{animation:k_w94 55s step-end infinite}
+  @keyframes k_w94{0%{opacity:0}47.200%{opacity:1}47.345%,100%{opacity:0}}
+  .w95{animation:k_w95 55s step-end infinite}
+  @keyframes k_w95{0%{opacity:0}47.345%{opacity:1}47.491%,100%{opacity:0}}
+  .w96{animation:k_w96 55s step-end infinite}
+  @keyframes k_w96{0%{opacity:0}47.491%{opacity:1}47.636%,100%{opacity:0}}
+  .w97{animation:k_w97 55s step-end infinite}
+  @keyframes k_w97{0%{opacity:0}47.636%{opacity:1}47.782%,100%{opacity:0}}
+  .w98{animation:k_w98 55s step-end infinite}
+  @keyframes k_w98{0%{opacity:0}47.782%{opacity:1}47.927%,100%{opacity:0}}
+  .w99{animation:k_w99 55s step-end infinite}
+  @keyframes k_w99{0%{opacity:0}47.927%{opacity:1}48.073%,100%{opacity:0}}
+  .w100{animation:k_w100 55s step-end infinite}
+  @keyframes k_w100{0%{opacity:0}48.073%{opacity:1}48.218%,100%{opacity:0}}
+  .w101{animation:k_w101 55s step-end infinite}
+  @keyframes k_w101{0%{opacity:0}48.218%{opacity:1}48.364%,100%{opacity:0}}
+  .w102{animation:k_w102 55s step-end infinite}
+  @keyframes k_w102{0%{opacity:0}48.364%{opacity:1}57.273%,100%{opacity:0}}
+  .w103{animation:k_w103 55s step-end infinite}
+  @keyframes k_w103{0%{opacity:0}50.000%{opacity:1}57.273%,100%{opacity:0}}
+  .w104{animation:k_w104 55s step-end infinite}
+  @keyframes k_w104{0%{opacity:0}57.273%{opacity:1}57.436%,100%{opacity:0}}
+  .w105{animation:k_w105 55s step-end infinite}
+  @keyframes k_w105{0%{opacity:0}57.436%{opacity:1}57.600%,100%{opacity:0}}
+  .w106{animation:k_w106 55s step-end infinite}
+  @keyframes k_w106{0%{opacity:0}57.600%{opacity:1}57.764%,100%{opacity:0}}
+  .w107{animation:k_w107 55s step-end infinite}
+  @keyframes k_w107{0%{opacity:0}57.764%{opacity:1}57.927%,100%{opacity:0}}
+  .w108{animation:k_w108 55s step-end infinite}
+  @keyframes k_w108{0%{opacity:0}57.927%{opacity:1}58.091%,100%{opacity:0}}
+  .w109{animation:k_w109 55s step-end infinite}
+  @keyframes k_w109{0%{opacity:0}58.091%{opacity:1}74.545%,100%{opacity:0}}
+  .w110{animation:k_w110 55s step-end infinite}
+  @keyframes k_w110{0%{opacity:0}59.273%{opacity:1}62.545%,100%{opacity:0}}
+  .w111{animation:k_w111 55s step-end infinite}
+  @keyframes k_w111{0%{opacity:0}62.545%{opacity:1}62.700%,100%{opacity:0}}
+  .w112{animation:k_w112 55s step-end infinite}
+  @keyframes k_w112{0%{opacity:0}62.700%{opacity:1}62.855%,100%{opacity:0}}
+  .w113{animation:k_w113 55s step-end infinite}
+  @keyframes k_w113{0%{opacity:0}62.855%{opacity:1}63.009%,100%{opacity:0}}
+  .w114{animation:k_w114 55s step-end infinite}
+  @keyframes k_w114{0%{opacity:0}63.009%{opacity:1}63.164%,100%{opacity:0}}
+  .w115{animation:k_w115 55s step-end infinite}
+  @keyframes k_w115{0%{opacity:0}63.164%{opacity:1}63.318%,100%{opacity:0}}
+  .w116{animation:k_w116 55s step-end infinite}
+  @keyframes k_w116{0%{opacity:0}63.318%{opacity:1}63.473%,100%{opacity:0}}
+  .w117{animation:k_w117 55s step-end infinite}
+  @keyframes k_w117{0%{opacity:0}63.473%{opacity:1}63.627%,100%{opacity:0}}
+  .w118{animation:k_w118 55s step-end infinite}
+  @keyframes k_w118{0%{opacity:0}63.627%{opacity:1}63.782%,100%{opacity:0}}
+  .w119{animation:k_w119 55s step-end infinite}
+  @keyframes k_w119{0%{opacity:0}63.782%{opacity:1}74.545%,100%{opacity:0}}
+  .w120{animation:k_w120 55s step-end infinite}
+  @keyframes k_w120{0%{opacity:0}64.727%{opacity:1}74.545%,100%{opacity:0}}
+  .w121{animation:k_w121 55s step-end infinite}
+  @keyframes k_w121{0%{opacity:0}74.545%{opacity:1}87.273%,100%{opacity:0}}
+  .w122{animation:k_w122 55s step-end infinite}
+  @keyframes k_w122{0%{opacity:0}87.273%{opacity:1}87.427%,100%{opacity:0}}
+  .w123{animation:k_w123 55s step-end infinite}
+  @keyframes k_w123{0%{opacity:0}87.427%{opacity:1}87.582%,100%{opacity:0}}
+  .w124{animation:k_w124 55s step-end infinite}
+  @keyframes k_w124{0%{opacity:0}87.582%{opacity:1}87.736%,100%{opacity:0}}
+  .w125{animation:k_w125 55s step-end infinite}
+  @keyframes k_w125{0%{opacity:0}87.736%{opacity:1}87.891%,100%{opacity:0}}
+  .w126{animation:k_w126 55s step-end infinite}
+  @keyframes k_w126{0%{opacity:0}87.891%{opacity:1}88.045%,100%{opacity:0}}
+  .w127{animation:k_w127 55s step-end infinite}
+  @keyframes k_w127{0%{opacity:0}88.045%{opacity:1}88.200%,100%{opacity:0}}
+  .w128{animation:k_w128 55s step-end infinite}
+  @keyframes k_w128{0%{opacity:0}88.200%{opacity:1}88.355%,100%{opacity:0}}
+  .w129{animation:k_w129 55s step-end infinite}
+  @keyframes k_w129{0%{opacity:0}88.355%{opacity:1}88.509%,100%{opacity:0}}
+  .w130{animation:k_w130 55s step-end infinite}
+  @keyframes k_w130{0%{opacity:0}88.509%,100%{opacity:1}}
+  .w131{animation:k_w131 55s step-end infinite}
+  @keyframes k_w131{0%{opacity:0}90.000%,100%{opacity:1}}
+  .prog{transform-origin:0 0;animation:k_prog 55s linear infinite}
+  @keyframes k_prog{0%{transform:scaleX(0)}100%{transform:scaleX(1)}}
+  .p1-crash-border{animation:k_p1cb 55s step-end infinite}
+  @keyframes k_p1cb{0%{opacity:0}59.636%{opacity:1}74.545%,100%{opacity:0}}
+  .p2-alarm-border{animation:k_p2ab 55s step-end infinite}
+  @keyframes k_p2ab{0%{opacity:0}20.182%,100%{opacity:1}}
+</style>
+<defs>
+  <clipPath id="clip-p1"><rect x="14" y="78" width="459" height="190"/></clipPath>
+  <clipPath id="clip-p2"><rect x="487" y="78" width="459" height="190"/></clipPath>
+  <clipPath id="clip-p3"><rect x="14" y="310" width="932" height="214"/></clipPath>
+</defs>
+
+<!-- Outer Window -->
+<rect x="0" y="0" width="960" height="540" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<rect x="1" y="1" width="958" height="37" rx="11" fill="#161b22"/>
+<rect x="1" y="26" width="958" height="12" fill="#161b22"/>
+<line x1="0" y1="38" x2="960" y2="38" stroke="#30363d" stroke-width="1"/>
+
+<!-- macOS Traffic Lights -->
+<circle cx="20" cy="19" r="5.5" fill="#ff5f56"/>
+<circle cx="38" cy="19" r="5.5" fill="#ffbd2e"/>
+<circle cx="56" cy="19" r="5.5" fill="#27c93f"/>
+
+<!-- Title -->
+<text x="76" y="23" font-size="12.5" font-weight="600" fill="#e6edf3">rawbox — my-workspace</text>
+
+<!-- Phase Badges -->
+<g class="w0">
+        <rect x="773" y="8" width="173" height="22" rx="11" fill="#13233a" stroke="#1f6feb" stroke-width="1"/>
+        <text x="859.5" y="23" text-anchor="middle" font-size="11" font-weight="600" fill="#58a6ff">1/4 · Start workflows</text>
+      </g>
+<g class="w1">
+        <rect x="794" y="8" width="152" height="22" rx="11" fill="#12261e" stroke="#238636" stroke-width="1"/>
+        <text x="870" y="23" text-anchor="middle" font-size="11" font-weight="600" fill="#3fb950">2/4 · Check health</text>
+      </g>
+<g class="w2">
+        <rect x="780" y="8" width="166" height="22" rx="11" fill="#2d1417" stroke="#da3633" stroke-width="1"/>
+        <text x="863" y="23" text-anchor="middle" font-size="11" font-weight="600" fill="#f85149">3/4 · Crash producer</text>
+      </g>
+<g class="w3">
+        <rect x="722" y="8" width="224" height="22" rx="11" fill="#13233a" stroke="#1f6feb" stroke-width="1"/>
+        <text x="834" y="23" text-anchor="middle" font-size="11" font-weight="600" fill="#79c0ff">4/4 · Resume from checkpoint</text>
+      </g>
+
+<!-- Progress Bar -->
+<rect x="0" y="38" width="960" height="2.5" fill="#21262d"/>
+<rect class="prog" x="0" y="38" width="960" height="2.5" fill="#58a6ff"/>
+
+<!-- Terminal 1: producer -->
+<rect x="12" y="50" width="463" height="222" rx="8" fill="#090d13" stroke="#30363d" stroke-width="1"/>
+<rect class="p1-crash-border" x="12" y="50" width="463" height="222" rx="8" fill="none" stroke="#f85149" stroke-width="1.5"/>
+<rect x="13" y="51" width="461" height="27" rx="7" fill="#161b22"/>
+<rect x="13" y="70" width="461" height="8" fill="#161b22"/>
+<line x1="12" y1="78" x2="475" y2="78" stroke="#21262d" stroke-width="1"/>
+<text x="24" y="68" font-size="11.5" font-weight="600" fill="#c9d1d9">Terminal 1 · producer</text>
+<g class="w132">
+      <rect x="408" y="55" width="57" height="18" rx="9" fill="#21262d"/>
+      <text x="436.5" y="67.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#8b949e">● idle</text>
+    </g>
+<g class="w133">
+      <rect x="388" y="55" width="77" height="18" rx="9" fill="#12261e"/>
+      <text x="426.5" y="67.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3fb950">● running</text>
+    </g>
+<g class="w134">
+      <rect x="388" y="55" width="77" height="18" rx="9" fill="#2d1417"/>
+      <text x="426.5" y="67.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#f85149">● crashed</text>
+    </g>
+<g class="w135">
+      <rect x="388" y="55" width="77" height="18" rx="9" fill="#12261e"/>
+      <text x="426.5" y="67.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3fb950">● running</text>
+    </g>
+<g clip-path="url(#clip-p1)">
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w4"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w5"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">raw</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w6"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w7"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cl</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w8"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli r</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w9"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w10"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run wor</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w11"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workfl</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w12"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w13"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/pr</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w14"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/produ</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w15"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/producer</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w16"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/producer.wo</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w17"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/producer.workf</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w18"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/producer.workflow</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w19"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/producer.workflow.ya</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w20"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/producer.workflow.yaml</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w21"><tspan fill="#e6edf3" font-weight="600">WORKFLOW producer ·····································</tspan></text>
+<text x="26" y="136" font-size="12" xml:space="preserve" class="w22"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> tick          value-ops/increment                 0ms</tspan></text>
+<text x="26" y="155" font-size="12" xml:space="preserve" class="w23"><tspan fill="#8b949e">  [info] reading</tspan></text>
+<text x="26" y="174" font-size="12" xml:space="preserve" class="w24"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> announce      observability/log                   0ms</tspan></text>
+<text x="26" y="193" font-size="12" xml:space="preserve" class="w25"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> throttle      time/workflow-throttle              0ms</tspan></text>
+<text x="26" y="212" font-size="12" xml:space="preserve" class="w26"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> loop          control-flow/jump                   1ms</tspan></text>
+<text x="26" y="231" font-size="12" xml:space="preserve" class="w27"><tspan fill="#f85149" font-weight="600">Killed</tspan><tspan fill="#8b949e">  (SIGKILL → pid 7423)</tspan></text>
+<text x="26" y="98" font-size="12" xml:space="preserve" class="w28"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/producer.workflow.yaml \</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w29"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  -</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w30"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --re</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w31"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resum</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w32"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume r</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w33"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w34"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-179</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w35"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-179830</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w36"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-179830311</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w37"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-179830311689</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w38"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-1798303116897-0</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w39"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-1798303116897-07ie</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="26" y="117" font-size="12" xml:space="preserve" class="w40"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --resume run-1798303116897-07iei</tspan></text>
+<text x="26" y="136" font-size="12" xml:space="preserve" class="w41"><tspan fill="#79c0ff" font-weight="600">↻ Resumed from checkpoint (reading kept)</tspan></text>
+<text x="26" y="155" font-size="12" xml:space="preserve" class="w42"><tspan fill="#e6edf3" font-weight="600">WORKFLOW producer ·····································</tspan></text>
+<text x="26" y="174" font-size="12" xml:space="preserve" class="w43"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> throttle      time/workflow-throttle              0ms</tspan></text>
+<text x="26" y="193" font-size="12" xml:space="preserve" class="w44"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> loop          control-flow/jump                   1ms</tspan></text>
+<text x="26" y="212" font-size="12" xml:space="preserve" class="w45"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> tick          value-ops/increment                 0ms</tspan></text>
+<text x="26" y="231" font-size="12" xml:space="preserve" class="w46"><tspan fill="#8b949e">  [info] reading</tspan></text>
+</g>
+
+<!-- Terminal 2: guard -->
+<rect x="485" y="50" width="463" height="222" rx="8" fill="#090d13" stroke="#30363d" stroke-width="1"/>
+<rect class="p2-alarm-border" x="485" y="50" width="463" height="222" rx="8" fill="none" stroke="#d29922" stroke-width="1.2"/>
+<rect x="486" y="51" width="461" height="27" rx="7" fill="#161b22"/>
+<rect x="486" y="70" width="461" height="8" fill="#161b22"/>
+<line x1="485" y1="78" x2="948" y2="78" stroke="#21262d" stroke-width="1"/>
+<text x="497" y="68" font-size="11.5" font-weight="600" fill="#c9d1d9">Terminal 2 · guard</text>
+<g class="w136">
+      <rect x="881" y="55" width="57" height="18" rx="9" fill="#21262d"/>
+      <text x="909.5" y="67.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#8b949e">● idle</text>
+    </g>
+<g class="w137">
+      <rect x="861" y="55" width="77" height="18" rx="9" fill="#12261e"/>
+      <text x="899.5" y="67.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3fb950">● running</text>
+    </g>
+<g class="w71">
+      <rect x="874" y="55" width="64" height="18" rx="9" fill="#2d2208"/>
+      <text x="906" y="67.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#d29922">⚠ alarm</text>
+    </g>
+<g clip-path="url(#clip-p2)">
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w47"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w48"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawb</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w49"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-c</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w50"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli r</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w51"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run w</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w52"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workf</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w53"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w54"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/gua</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w55"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/guard.w</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w56"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/guard.workf</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w57"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/guard.workflow.</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w58"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/guard.workflow.yaml</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="98" font-size="12" xml:space="preserve" class="w59"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli run workflows/guard.workflow.yaml \</tspan></text>
+<text x="499" y="117" font-size="12" xml:space="preserve" class="w60"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  -</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="117" font-size="12" xml:space="preserve" class="w61"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --se</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="117" font-size="12" xml:space="preserve" class="w62"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --seed </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="117" font-size="12" xml:space="preserve" class="w63"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --seed thr</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="117" font-size="12" xml:space="preserve" class="w64"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --seed thresh</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="117" font-size="12" xml:space="preserve" class="w65"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --seed threshold</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="499" y="117" font-size="12" xml:space="preserve" class="w66"><tspan fill="#58a6ff" font-weight="600"></tspan><tspan fill="#e6edf3">  --seed threshold=2</tspan></text>
+<text x="499" y="136" font-size="12" xml:space="preserve" class="w67"><tspan fill="#e6edf3" font-weight="600">WORKFLOW guard ········································</tspan></text>
+<text x="499" y="155" font-size="12" xml:space="preserve" class="w68"><tspan fill="#79c0ff">  seed override: threshold ← the --seed flag</tspan></text>
+<text x="499" y="174" font-size="12" xml:space="preserve" class="w69"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> check         value-ops/compare                   0ms</tspan></text>
+<text x="499" y="193" font-size="12" xml:space="preserve" class="w70"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> decide        control-flow/branch                 0ms</tspan></text>
+<text x="499" y="212" font-size="12" xml:space="preserve" class="w71"><tspan fill="#d29922" font-weight="600">  [warn] Threshold exceeded</tspan></text>
+<text x="499" y="231" font-size="12" xml:space="preserve" class="w72"><tspan fill="#3fb950" font-weight="600">✔</tspan><tspan fill="#e6edf3"> raise-alarm   observability/log                   1ms</tspan></text>
+<g class="w73"><circle cx="503" cy="258" r="3" fill="#3fb950">
+    <animate attributeName="opacity" values="1;0.25;1" dur="1.4s" repeatCount="indefinite"/>
+  </circle>
+  <text x="512" y="262" font-size="10.5" fill="#8b949e">watching reading · still alive</text></g>
+</g>
+
+<!-- Terminal 3: inspect & control -->
+<rect x="12" y="282" width="936" height="246" rx="8" fill="#090d13" stroke="#30363d" stroke-width="1"/>
+<rect x="13" y="283" width="934" height="27" rx="7" fill="#161b22"/>
+<rect x="13" y="302" width="934" height="8" fill="#161b22"/>
+<line x1="12" y1="310" x2="948" y2="310" stroke="#21262d" stroke-width="1"/>
+<text x="26" y="300" font-size="11.5" font-weight="600" fill="#c9d1d9">Terminal 3 · inspect &amp; control</text>
+<g clip-path="url(#clip-p3)">
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w0"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w74"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">raw</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w75"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w76"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cl</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w77"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli w</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w78"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli work</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w79"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspa</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w80"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w81"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace hea</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w82"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace health</tspan></text>
+<text x="28" y="346" font-size="12.2" xml:space="preserve" class="w83"><tspan fill="#3fb950" font-weight="600">HEALTHY</tspan><tspan fill="#e6edf3">  my-workspace</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w83"><tspan fill="#e6edf3"></tspan></text>
+<text x="28" y="382" font-size="12.2" xml:space="preserve" class="w83"><tspan fill="#e6edf3">  </tspan><tspan fill="#3fb950" font-weight="600">healthy</tspan><tspan fill="#e6edf3">    </tspan><tspan fill="#79c0ff">producer</tspan><tspan fill="#e6edf3">  </tspan><tspan fill="#8b949e">reading was last written 822ms ago (maxAgeMs 4s)</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w83"><tspan fill="#e6edf3">  </tspan><tspan fill="#3fb950" font-weight="600">healthy</tspan><tspan fill="#e6edf3">    </tspan><tspan fill="#79c0ff">guard</tspan><tspan fill="#e6edf3">     </tspan><tspan fill="#8b949e">alarm_active was last written 942ms ago (maxAgeMs 4s)</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w84"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">raw</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w85"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w86"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cl</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w87"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli r</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w88"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w89"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs li</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w90"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs list</tspan></text>
+<text x="28" y="346" font-size="12.2" xml:space="preserve" class="w91"><tspan fill="#8b949e" font-weight="600">RUN ID                   WORKFLOW  STATUS   AGE  DURATION  STEPS</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w91"><tspan fill="#e6edf3">run-1798303117773-s0tcx</tspan><tspan fill="#e6edf3">  </tspan><tspan fill="#e6edf3">guard</tspan><tspan fill="#e6edf3">     </tspan><tspan fill="#3fb950" font-weight="600">running</tspan><tspan fill="#8b949e">  2s   -         -</tspan></text>
+<text x="28" y="382" font-size="12.2" xml:space="preserve" class="w91"><tspan fill="#79c0ff">run-1798303116897-07iei</tspan><tspan fill="#e6edf3">  </tspan><tspan fill="#e6edf3">producer</tspan><tspan fill="#e6edf3">  </tspan><tspan fill="#3fb950" font-weight="600">running</tspan><tspan fill="#8b949e">  3s   -         -</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w92"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawb</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w93"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-c</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w94"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli r</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w95"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w96"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs show</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w97"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs show run</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w98"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs show run-179</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w99"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs show run-1798303</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w100"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs show run-17983031168</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w101"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs show run-1798303116897-0</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w102"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli runs show run-1798303116897-07iei</tspan></text>
+<text x="28" y="418" font-size="12.2" xml:space="preserve" class="w103"><tspan fill="#8b949e">...</tspan></text>
+<text x="28" y="436" font-size="12.2" xml:space="preserve" class="w103"><tspan fill="#8b949e">run           </tspan><tspan fill="#79c0ff">run-1798303116897-07iei</tspan></text>
+<text x="28" y="454" font-size="12.2" xml:space="preserve" class="w103"><tspan fill="#8b949e">workflow      </tspan><tspan fill="#e6edf3">producer</tspan></text>
+<text x="28" y="472" font-size="12.2" xml:space="preserve" class="w103"><tspan fill="#8b949e">status        </tspan><tspan fill="#3fb950">running</tspan></text>
+<text x="28" y="490" font-size="12.2" xml:space="preserve" class="w103"><tspan fill="#8b949e">pid           </tspan><tspan fill="#d29922" font-weight="600">7423</tspan></text>
+<text x="28" y="508" font-size="12.2" xml:space="preserve" class="w103"><tspan fill="#8b949e">...</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w104"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">ki</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w105"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">kill</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w106"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">kill -</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w107"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">kill -9 </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w108"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">kill -9 74</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w109"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">kill -9 7423</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w110"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w111"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">raw</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w112"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w113"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cl</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w114"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli w</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w115"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli work</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w116"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspa</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w117"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w118"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace hea</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w119"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace health</tspan></text>
+<text x="28" y="382" font-size="12.2" xml:space="preserve" class="w120"><tspan fill="#f85149" font-weight="600">UNHEALTHY</tspan><tspan fill="#e6edf3">  my-workspace</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w120"><tspan fill="#e6edf3"></tspan></text>
+<text x="28" y="418" font-size="12.2" xml:space="preserve" class="w120"><tspan fill="#e6edf3">  </tspan><tspan fill="#f85149" font-weight="600">unhealthy</tspan><tspan fill="#e6edf3">  </tspan><tspan fill="#79c0ff">producer</tspan><tspan fill="#e6edf3">  </tspan><tspan fill="#f85149">the run crashed</tspan></text>
+<text x="28" y="436" font-size="12.2" xml:space="preserve" class="w120"><tspan fill="#e6edf3">  </tspan><tspan fill="#3fb950" font-weight="600">healthy</tspan><tspan fill="#e6edf3">    </tspan><tspan fill="#79c0ff">guard</tspan><tspan fill="#e6edf3">     </tspan><tspan fill="#8b949e">alarm_active was last written 771ms ago (maxAgeMs 4s)</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w121"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w122"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">raw</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w123"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w124"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cl</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w125"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli w</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w126"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli work</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w127"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspa</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w128"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace </tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w129"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace hea</tspan><tspan fill="#79c0ff">▋</tspan></text>
+<text x="28" y="328" font-size="12.2" xml:space="preserve" class="w130"><tspan fill="#58a6ff" font-weight="600">$ </tspan><tspan fill="#e6edf3">rawbox-cli workspace health</tspan></text>
+<text x="28" y="346" font-size="12.2" xml:space="preserve" class="w131"><tspan fill="#3fb950" font-weight="600">HEALTHY</tspan><tspan fill="#e6edf3">  my-workspace</tspan></text>
+<text x="28" y="364" font-size="12.2" xml:space="preserve" class="w131"><tspan fill="#e6edf3"></tspan></text>
+<text x="28" y="382" font-size="12.2" xml:space="preserve" class="w131"><tspan fill="#e6edf3">  </tspan><tspan fill="#3fb950" font-weight="600">healthy</tspan><tspan fill="#e6edf3">    </tspan><tspan fill="#79c0ff">producer</tspan><tspan fill="#e6edf3">  </tspan><tspan fill="#8b949e">reading was last written 471ms ago (maxAgeMs 4s)</tspan></text>
+<text x="28" y="400" font-size="12.2" xml:space="preserve" class="w131"><tspan fill="#e6edf3">  </tspan><tspan fill="#3fb950" font-weight="600">healthy</tspan><tspan fill="#e6edf3">    </tspan><tspan fill="#79c0ff">guard</tspan><tspan fill="#e6edf3">     </tspan><tspan fill="#8b949e">alarm_active was last written 665ms ago (maxAgeMs 4s)</tspan></text>
+</g>
+</svg>

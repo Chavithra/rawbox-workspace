@@ -1,67 +1,23 @@
 /**
- * The step actor: load the step's definition, hand the input record to its
- * validated handler, report what came back — and, for a **bounded step**, stop
- * waiting when the step's `timeoutMs` expires.
- *
- * ## Two exits, and why a timeout takes the second one
- *
- * This function has two shapes of return and they mean different things to the
- * machine:
- *
- * - **`ok({ doneStep: { errorRecord } })`** — the *handler declared a logical
- *   failure*. That record was validated against the plugin's `errorSchema`
- *   inside `validatedHandler`, so it is contract-shaped; the machine writes the
- *   step's `errors:` bindings from it and **continues to the next step**.
- * - **`err(Error)`** — the *step itself failed*. `context.error` is assigned,
- *   `doneStep` stays `null`, `exitFunc` writes nothing, and the run ends
- *   `outcome: "error"`.
- *
- * A timeout is the second kind, and the choice is not stylistic. A record the
- * runner minted is not contract-shaped, so pushing one through the first exit
- * would reach `buildBoxRecord` (`@rawbox/store`'s `box-utils.ts`) and fail there
- * with an unrelated "Field <x> not found in the values record" for any step
- * declaring `errors:` — while a step declaring none would silently *continue the
- * workflow*. One event, two behaviours, selected by an authoring choice that has
- * nothing to do with timeouts. Hence: **`errors:` bindings cannot catch a
- * timeout, and that is intended.** A bound is the operator's statement that the
- * run should stop, not a control-flow construct the document can handle.
- *
- * ## Known limitations of the bound
- *
- * These are the honest edges of "stop waiting", recorded here rather than fixed:
- *
- * - **The orphaned handler keeps running.** A bound limits the *wait*, not the
- *   *execution*: nothing here is an abort signal. No late store write is
- *   possible — handlers never touch the store, and every write happens from
- *   `doneStep`, which is `null` on this path — but a side effect outside the
- *   store (an HTTP POST already in flight, a file already opened) is not undone.
- * - **Log lines from an abandoned handler are misattributed.** The run-event
- *   channel `emitRunEvent` writes to is a process-wide `Symbol.for` global, and
- *   the producer stamps a `log`/`step.progress` event with whichever step is in
- *   flight *when it arrives*. An orphaned handler that logs after its step was
- *   abandoned therefore lands under a later step. This is pre-existing on the
- *   SIGTERM path (an interrupted run abandons its in-flight handler the same
- *   way); a timeout makes it reachable without an operator.
- * - **A pending timer survives an interrupt.** See {@link startDeadline} and
- *   `RunWorkflowOptions.signal`.
- * - **The bound covers this actor only.** `preloadStepDefinitions` in
- *   `start-actor.ts` imports every step's definition module during preflight,
- *   which is where a definition module's top-level `await` actually hangs. A
- *   per-step bound cannot cover a preflight that runs before any step is
- *   selected — the bound is declared *inside* the contract, which is not
- *   readable until the module has loaded. That gap is closed by a separate,
- *   runner-level bound (`RunWorkflowOptions.preflightTimeoutMs`), built on the
- *   same {@link startDeadline} primitive; see `start-actor.ts` for why the two
- *   have opposite defaults.
+ * The step actor: load the step's definition, hand the input record and an
+ * abortable `HandlerContext` to its validated handler, report what came back —
+ * cancelling the attempt's `AbortSignal` on `timeoutMs` expiry or when the run is stopped, and
+ * retrying transient failures according to `step.retry`.
  */
 
-import { fromPromise } from 'xstate';
 import { ok, err, type Result } from 'neverthrow';
-import { loadDefinition } from '@rawbox/plugin/core';
+import {
+  loadDefinition,
+  type ContractRegistryCache,
+  type LoadedControlFlowDefinition,
+  type LoadedOperationDefinition,
+} from '@rawbox/plugin/core';
 
-import type { ContractRegistryCache } from '@rawbox/plugin/core';
+import type { StepHandlerContextHandle } from '../../events/producer.js';
 import type { DoneStep, MachineExecution } from '../machine-types.js';
+import type { ResolvedStep } from '../../workflow/step-types.js';
 import type { ResolvedWorkflow } from '../../workflow/workflow-types.js';
+import { quotedLabel } from '../quoted-label.js';
 import { TIMED_OUT, startDeadline } from './deadline.js';
 
 // ---------------------------------------------------------------------------
@@ -70,14 +26,6 @@ import { TIMED_OUT, startDeadline } from './deadline.js';
 
 /**
  * The failure a bounded step reports when its bound expired.
- *
- * A named class rather than a bare `Error` so a caller — the machine's error
- * assigner, an embedder, a test — can tell "the bound expired" apart from "the
- * handler threw" without parsing the message. The assigner nevertheless reads
- * {@link timeoutMs} *structurally* rather than via `instanceof`: two copies of
- * this package in one dependency tree would give the class two identities, and a
- * timeout that stopped being reported as one because of a duplicated install
- * would be a very hard thing to see.
  */
 export class StepTimeoutError extends Error {
   /** The bound that expired, in milliseconds — the step's effective `timeoutMs`. */
@@ -93,23 +41,339 @@ export class StepTimeoutError extends Error {
 /**
  * The one sentence a human reads for a timeout — in the terminal, in
  * `run.end.error.message`, and in the `step.end` error record.
- *
- * It names the step the way the document does (index, plus the authored label
- * when there is one), states the bound rather than the elapsed time, and says in
- * words what "timed out" means here: the handler did not return. That last
- * clause is what stops a reader concluding the work was cancelled — it was not
- * (see this module's "Known limitations").
  */
 function describeTimeout(
   stepIndex: number,
   label: string | undefined,
   timeoutMs: number,
 ): string {
-  const named = label === undefined || label === '' ? '' : ` "${label}"`;
   return (
-    `Step ${stepIndex}${named} timed out after ${timeoutMs} ms ` +
+    `Step ${stepIndex}${quotedLabel(label)} timed out after ${timeoutMs} ms ` +
     `(the handler did not return).`
   );
+}
+
+// ---------------------------------------------------------------------------
+// One attempt, and what it can come to
+// ---------------------------------------------------------------------------
+
+type AttemptOutcome =
+  /** The handler answered, with outputs or with an error its contract declares. */
+  | { readonly kind: 'done'; readonly doneStep: DoneStep }
+  | { readonly kind: 'handler-threw'; readonly error: Error }
+  | {
+      readonly kind: 'timed-out';
+      readonly during: 'load' | 'handler';
+      readonly error: StepTimeoutError;
+    }
+  /** The handler was given, or returned, a value its contract does not admit. */
+  | { readonly kind: 'contract-violation'; readonly error: Error }
+  | { readonly kind: 'load-failed'; readonly error: Error }
+  | { readonly kind: 'aborted'; readonly error: Error };
+
+/** The step being executed, and everything its attempts share. */
+interface StepExecution {
+  readonly step: ResolvedStep;
+  readonly stepIndex: number;
+  readonly handlerInput: Record<string, unknown>;
+  readonly contractRegistryCache: ContractRegistryCache;
+  readonly createStepHandlerContext:
+    | ((signal?: AbortSignal) => StepHandlerContextHandle)
+    | undefined;
+  /** The machine's own signal and the run's: either one stops the step. */
+  readonly parentSignals: readonly AbortSignal[];
+}
+
+/**
+ * The prefixes `validatedHandler` gives a contract violation. `@rawbox/plugin`
+ * returns a plain `Error` for these as for a throwing handler, so its message is
+ * the only thing that tells the two apart; {@link outcomeOfHandler} is the only
+ * reader.
+ */
+const CONTRACT_VIOLATION_PREFIX_LIST = [
+  'Input validation error:',
+  'Output validation error:',
+  'Handler Result.Error:',
+] as const;
+
+type HandlerResult = Awaited<
+  ReturnType<(LoadedOperationDefinition | LoadedControlFlowDefinition)['validatedHandler']>
+>;
+
+/** Classifies what `validatedHandler` returned. */
+function outcomeOfHandler(
+  stepIndex: number,
+  result: HandlerResult,
+): AttemptOutcome {
+  if (result.isErr()) {
+    const error = result.error instanceof Error ? result.error : new Error(String(result.error));
+    const isContractViolation = CONTRACT_VIOLATION_PREFIX_LIST.some((prefix) =>
+      error.message.startsWith(prefix),
+    );
+    return { kind: isContractViolation ? 'contract-violation' : 'handler-threw', error };
+  }
+
+  const logicResult = result.value;
+  return {
+    kind: 'done',
+    doneStep: logicResult.isErr()
+      ? { kind: 'error', index: stepIndex, errorRecord: logicResult.error }
+      : { kind: 'ok', index: stepIndex, outputRecord: logicResult.value },
+  };
+}
+
+function isAnyAborted(signals: readonly AbortSignal[]): boolean {
+  return signals.some((signal) => signal.aborted);
+}
+
+function abortedOutcome(): AttemptOutcome {
+  return { kind: 'aborted', error: new Error('Step aborted') };
+}
+
+/**
+ * Isolates each attempt's handler input so a failing or timed-out attempt that
+ * mutates nested objects or arrays cannot corrupt subsequent retry attempts.
+ */
+function cloneAttemptInput(input: Record<string, unknown>): Record<string, unknown> {
+  try {
+    return structuredClone(input);
+  } catch {
+    return { ...input };
+  }
+}
+
+interface AttemptScope {
+  readonly controller: AbortController;
+  readonly deadline: ReturnType<typeof startDeadline>;
+  readonly timeoutError: () => StepTimeoutError;
+  readonly setStepContext: (handle: StepHandlerContextHandle | undefined) => void;
+  readonly emitRunEvent: StepHandlerContextHandle['context']['emitRunEvent'];
+  readonly dispose: () => void;
+}
+
+function startAttemptScope({ step, stepIndex, parentSignals }: StepExecution): AttemptScope {
+  const controller = new AbortController();
+  let stepContext: StepHandlerContextHandle | undefined;
+  const revokeStepContext = (): void => {
+    stepContext?.revoke();
+    stepContext = undefined;
+  };
+
+  const timeoutMs = step.timeoutMs ?? 0;
+  const timeoutError = (): StepTimeoutError =>
+    new StepTimeoutError(describeTimeout(stepIndex, step.label, timeoutMs), timeoutMs);
+  const deadline = startDeadline(timeoutMs, () => {
+    revokeStepContext();
+    controller.abort(timeoutError());
+  });
+
+  const onParentAbort = (): void => {
+    revokeStepContext();
+    deadline.cancel();
+    controller.abort(new Error('Step aborted'));
+  };
+  for (const signal of parentSignals) {
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  return {
+    controller,
+    deadline,
+    timeoutError,
+    setStepContext: (handle) => {
+      stepContext = handle;
+    },
+    emitRunEvent: (event) => stepContext?.context.emitRunEvent(event) ?? false,
+    dispose: () => {
+      revokeStepContext();
+      deadline.cancel();
+      for (const signal of parentSignals) {
+        signal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
+async function loadStepDefinition(
+  execution: StepExecution,
+  scope: AttemptScope,
+): Promise<Result<LoadedOperationDefinition | LoadedControlFlowDefinition, AttemptOutcome>> {
+  const definitionResult = await scope.deadline.race(
+    loadDefinition(execution.step.definitionLocation, execution.contractRegistryCache),
+  );
+  if (isAnyAborted(execution.parentSignals)) {
+    return err(abortedOutcome());
+  }
+  if (definitionResult === TIMED_OUT || scope.deadline.expired) {
+    return err({ kind: 'timed-out', during: 'load', error: scope.timeoutError() });
+  }
+  if (definitionResult.isErr()) {
+    return err({ kind: 'load-failed', error: new Error(definitionResult.error) });
+  }
+  return ok(definitionResult.value);
+}
+
+async function invokeStepHandler(
+  definition: LoadedOperationDefinition | LoadedControlFlowDefinition,
+  execution: StepExecution,
+  scope: AttemptScope,
+): Promise<AttemptOutcome> {
+  scope.setStepContext(execution.createStepHandlerContext?.(scope.controller.signal));
+  const handlerResult = await scope.deadline.race(
+    definition.validatedHandler(cloneAttemptInput(execution.handlerInput), {
+      emitRunEvent: scope.emitRunEvent,
+      signal: scope.controller.signal,
+    }),
+  );
+  if (isAnyAborted(execution.parentSignals)) {
+    return abortedOutcome();
+  }
+  if (handlerResult === TIMED_OUT || scope.deadline.expired) {
+    return { kind: 'timed-out', during: 'handler', error: scope.timeoutError() };
+  }
+  return outcomeOfHandler(execution.stepIndex, handlerResult);
+}
+
+/**
+ * Loads the definition and calls its handler once, under one deadline covering
+ * both.
+ *
+ * The handler's context is revoked before its signal aborts, so a handler
+ * reacting to the abort can no longer write to the run's stream.
+ */
+async function runAttempt(execution: StepExecution): Promise<AttemptOutcome> {
+  if (isAnyAborted(execution.parentSignals)) {
+    return abortedOutcome();
+  }
+
+  const scope = startAttemptScope(execution);
+  try {
+    const definition = await loadStepDefinition(execution, scope);
+    if (definition.isErr()) {
+      return definition.error;
+    }
+    return await invokeStepHandler(definition.value, execution, scope);
+  } finally {
+    scope.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Retrying
+// ---------------------------------------------------------------------------
+
+export function summarizeLogicalError(errorRecord: Record<string, unknown>): string {
+  const msg = errorRecord['message'];
+  if (typeof msg === 'string' && msg.length > 0) {
+    return msg;
+  }
+  try {
+    return JSON.stringify(errorRecord);
+  } catch {
+    return String(errorRecord);
+  }
+}
+
+/**
+ * Why another attempt could end differently, or `undefined` when it could not:
+ * a broken contract, an unloadable definition and a stopped run stay that way.
+ */
+function retryReasonOf(outcome: AttemptOutcome): string | undefined {
+  switch (outcome.kind) {
+    case 'handler-threw':
+    case 'timed-out':
+      return outcome.error.message;
+    case 'done':
+      return outcome.doneStep.kind === 'error'
+        ? summarizeLogicalError(outcome.doneStep.errorRecord)
+        : undefined;
+    case 'contract-violation':
+    case 'load-failed':
+    case 'aborted':
+      return undefined;
+  }
+}
+
+/** The step's result when `outcome` is the last word on it. */
+function stepResultOf(outcome: AttemptOutcome): Result<{ doneStep: DoneStep }, Error> {
+  return outcome.kind === 'done' ? ok({ doneStep: outcome.doneStep }) : err(outcome.error);
+}
+
+/**
+ * Logs that the step is about to be retried. The attempt's own context is
+ * revoked by the time it has an outcome, so this takes one of its own.
+ */
+function warnOfRetry(
+  { stepIndex, createStepHandlerContext }: StepExecution,
+  retry: { attempt: number; maxAttempts: number; backoffMs: number; reason: string },
+): void {
+  const { attempt, maxAttempts, backoffMs, reason } = retry;
+  const handle = createStepHandlerContext?.();
+  try {
+    handle?.context.emitRunEvent({
+      event: 'log',
+      level: 'warn',
+      message: `Step ${stepIndex} attempt ${attempt}/${maxAttempts} failed (${reason}); retrying in ${backoffMs}ms`,
+      data: { attempt, maxAttempts, backoffMs, reason },
+    });
+  } finally {
+    handle?.revoke();
+  }
+}
+
+/**
+ * Sleeps for `ms` milliseconds, resolving `false` the moment any of `signals`
+ * aborts. Leaves no timer and no listener behind either way.
+ */
+function sleepAbortable(ms: number, signals: readonly AbortSignal[]): Promise<boolean> {
+  if (isAnyAborted(signals)) {
+    return Promise.resolve(false);
+  }
+  if (ms <= 0) {
+    return Promise.resolve(true);
+  }
+
+  return new Promise<boolean>((resolve) => {
+    const settle = (sleptThrough: boolean): void => {
+      clearTimeout(timer);
+      for (const signal of signals) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve(sleptThrough);
+    };
+    const onAbort = (): void => settle(false);
+    const timer = setTimeout(() => settle(true), ms);
+    for (const signal of signals) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+/** Runs the step until an outcome is final, its attempts are used up, or the run is stopped. */
+async function runWithRetry(
+  execution: StepExecution,
+): Promise<Result<{ doneStep: DoneStep }, Error>> {
+  const { maxAttempts, backoffMs } = execution.step.retry ?? { maxAttempts: 1, backoffMs: 0 };
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const outcome = await runAttempt(execution);
+    const reason = attempt < maxAttempts ? retryReasonOf(outcome) : undefined;
+    if (reason === undefined) {
+      return stepResultOf(outcome);
+    }
+    if (isAnyAborted(execution.parentSignals)) {
+      return stepResultOf(abortedOutcome());
+    }
+    // A definition that was slow to load is retried silently.
+    if (outcome.kind !== 'timed-out' || outcome.during === 'handler') {
+      warnOfRetry(execution, { attempt, maxAttempts, backoffMs, reason });
+    }
+    if (!(await sleepAbortable(backoffMs, execution.parentSignals))) {
+      return stepResultOf(abortedOutcome());
+    }
+  }
+
+  return err(new Error(`Step ${execution.stepIndex} exhausted all ${maxAttempts} retry attempts.`));
 }
 
 // ---------------------------------------------------------------------------
@@ -117,13 +381,25 @@ function describeTimeout(
 // ---------------------------------------------------------------------------
 
 export const runFunc = async ({
-  input: { contractRegistryCache, workflow, execution },
+  input: {
+    contractRegistryCache,
+    workflow,
+    execution,
+    createStepHandlerContext,
+    signal: externalSignal,
+  },
+  signal: actorSignal,
 }: {
   input: {
     contractRegistryCache: ContractRegistryCache;
     workflow: ResolvedWorkflow;
     execution: MachineExecution;
+    createStepHandlerContext?:
+      | ((signal?: AbortSignal) => StepHandlerContextHandle)
+      | undefined;
+    signal?: AbortSignal | undefined;
   };
+  signal?: AbortSignal | undefined;
 }): Promise<Result<{
   doneStep: DoneStep;
 }, Error>> => {
@@ -133,7 +409,6 @@ export const runFunc = async ({
   }
 
   const stepList = workflow.stepList;
-  const handlerInput: Record<string, unknown> = todoStep.inputRecord;
   const stepIndex = todoStep.index;
   const step = stepList[stepIndex];
 
@@ -141,88 +416,12 @@ export const runFunc = async ({
     return err(new Error(`Step at index ${stepIndex} not found in stepList`));
   }
 
-  // Armed here — as early as the step's own `timeoutMs` is readable, and before
-  // the definition load — so the bound spans the *whole* actor body rather than
-  // only the handler call. Two reasons it is drawn this wide:
-  //
-  //   1. A definition module's dynamic `import()` is itself something that can
-  //      hang (a module with a top-level `await`), and a bound that did not
-  //      cover it would leave the one blocking await in this function
-  //      unbounded.
-  //   2. `step.end.duration_ms` is measured by the producer from `step.start`,
-  //      which precedes this call. Measuring the bound from any *later* point
-  //      would let a timed-out `step.end` report a `duration_ms` smaller than
-  //      its own `timeout_ms` — a log line that reads as a bug in the runner
-  //      even though nothing went wrong.
-  const timeoutMs = step.timeoutMs;
-  const deadline = startDeadline(timeoutMs);
-
-  /**
-   * The `err` a lost race returns. `timeoutMs` is a real bound on every path
-   * that reaches this — an unbounded deadline never resolves with
-   * {@link TIMED_OUT} — so the `?? 0` is unreachable; it is here only because
-   * that invariant lives inside {@link startDeadline} rather than in a type
-   * this function can narrow.
-   */
-  const timedOut = (): Result<never, Error> => {
-    const bound = timeoutMs ?? 0;
-    return err(
-      new StepTimeoutError(describeTimeout(stepIndex, step.label, bound), bound),
-    );
-  };
-
-  try {
-    const definitionResult = await deadline.race(
-      loadDefinition(step.definitionLocation, contractRegistryCache),
-    );
-
-    if (definitionResult === TIMED_OUT) {
-      return timedOut();
-    }
-
-    if (definitionResult.isErr()) {
-      return err(new Error(definitionResult.error));
-    }
-
-    const definition = definitionResult.value;
-
-    const handlerResult = await deadline.race(
-      definition.validatedHandler(handlerInput),
-    );
-
-    if (handlerResult === TIMED_OUT) {
-      return timedOut();
-    }
-
-    if (handlerResult.isErr()) {
-      return err(handlerResult.error instanceof Error ? handlerResult.error : new Error(String(handlerResult.error)));
-    }
-
-    const logicResult = handlerResult.value;
-
-    if (logicResult.isErr()) {
-      return ok({
-        doneStep: {
-          index: stepIndex,
-          errorRecord: logicResult.error,
-        },
-      });
-    }
-
-    return ok({
-      doneStep: {
-        index: stepIndex,
-        outputRecord: logicResult.value,
-      },
-    });
-  } finally {
-    // Every exit above disarms the timer, so a step that finished well within
-    // its bound leaves nothing behind holding the event loop open. The one path
-    // that skips this is an interrupt: a stopped actor's promise is abandoned
-    // without ever resuming, so this `finally` never runs and the timer stays
-    // armed for the remainder of the bound (see `RunWorkflowOptions.signal`).
-    deadline.cancel();
-  }
+  return runWithRetry({
+    step,
+    stepIndex,
+    handlerInput: todoStep.inputRecord,
+    contractRegistryCache,
+    createStepHandlerContext,
+    parentSignals: [actorSignal, externalSignal].filter((signal) => signal !== undefined),
+  });
 };
-
-export const runActor = fromPromise(runFunc);

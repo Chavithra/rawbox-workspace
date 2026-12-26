@@ -1,11 +1,15 @@
-import { fromPromise } from 'xstate';
 import { ok, err, type Result } from 'neverthrow';
 
-import { buildBoxRecord, type Box, type BoxStore } from '@rawbox/store';
+import {
+  buildBoxRecord,
+  type Box,
+  type BoxStore,
+} from '@rawbox/store';
 
 import type { MachineExecution } from '../machine-types.js';
 import type { ResolvedStep } from '../../workflow/step-types.js';
 import type { ResolvedWorkflow } from '../../workflow/workflow-types.js';
+import { buildCheckpointBox, type CheckpointTarget } from '../checkpoint.js';
 
 export const getOutputBoxRecord = (
   doneStep: MachineExecution['doneStep'],
@@ -13,10 +17,8 @@ export const getOutputBoxRecord = (
   workflow: string,
   workspace: string,
 ): Result<Record<string, Box<unknown>>, string> => {
-  const outputBoxRecord: Record<string, Box<unknown>> = {};
-
   if (!doneStep) {
-    return ok(outputBoxRecord);
+    return ok({});
   }
 
   const stepIndex = doneStep.index;
@@ -26,65 +28,73 @@ export const getOutputBoxRecord = (
     return err(`Can't find the step with index ${stepIndex}`);
   }
 
-  if (doneStep.outputRecord) {
-    const outputBoxRecordResult = buildBoxRecord(
-      step.storageLocation.output,
-      doneStep.outputRecord as Record<string, Box<unknown>>,
-      workflow,
-      workspace,
-    );
-
-    if (outputBoxRecordResult.isErr()) {
-      return err(outputBoxRecordResult.error);
-    }
-
-    Object.assign(outputBoxRecord, outputBoxRecordResult.value);
-  }
-
-  if (doneStep.errorRecord) {
-    const errorBoxRecordResult = buildBoxRecord(
-      step.storageLocation.error,
-      doneStep.errorRecord as Record<string, Box<unknown>>,
-      workflow,
-      workspace,
-    );
-
-    if (errorBoxRecordResult.isErr()) {
-      return err(errorBoxRecordResult.error);
-    }
-
-    Object.assign(outputBoxRecord, errorBoxRecordResult.value);
-  }
-
-  return ok(outputBoxRecord);
+  return doneStep.kind === 'ok'
+    ? buildBoxRecord(
+        step.storageLocation.output,
+        doneStep.outputRecord,
+        workflow,
+        workspace,
+      )
+    : buildBoxRecord(
+        step.storageLocation.error,
+        doneStep.errorRecord,
+        workflow,
+        workspace,
+      );
 };
 
 export const exitFunc = async ({
-  input: { boxStore, workflow, workspace, execution },
+  input: {
+    boxStore,
+    workflow,
+    workspace,
+    execution,
+    runId,
+    checkpoint,
+    hasError,
+  },
 }: {
   input: {
     boxStore: BoxStore;
     workflow: ResolvedWorkflow;
     workspace: string;
     execution: MachineExecution;
+    runId: string;
+    checkpoint: CheckpointTarget;
+    hasError?: boolean | undefined;
   };
 }): Promise<Result<void, Error>> => {
+  if (hasError) {
+    return ok(undefined);
+  }
+
   const doneStep = execution.doneStep;
-  if (!doneStep) {
-    return ok(undefined);
+  const outputBoxes: Box<unknown>[] = [];
+
+  if (doneStep) {
+    const stepList = workflow.stepList;
+    const outputBoxRecordResult = getOutputBoxRecord(
+      doneStep,
+      stepList,
+      workflow.name,
+      workspace,
+    );
+    if (outputBoxRecordResult.isErr()) {
+      return err(new Error(outputBoxRecordResult.error));
+    }
+    outputBoxes.push(...Object.values(outputBoxRecordResult.value));
   }
 
-  const stepList = workflow.stepList;
-  const outputBoxRecordResult = getOutputBoxRecord(doneStep, stepList, workflow.name, workspace);
-  if (outputBoxRecordResult.isErr()) {
-    return err(new Error(outputBoxRecordResult.error));
-  }
-  const outputBoxRecord = outputBoxRecordResult.value;
-
-  const outputBoxes = Object.values(outputBoxRecord);
-  if (outputBoxes.length === 0) {
-    return ok(undefined);
-  }
+  outputBoxes.push(
+    buildCheckpointBox({
+      runId,
+      workflow: workflow.name,
+      workspace,
+      target: checkpoint,
+      position: { status: 'completed' },
+      iterationByStepIndex: execution.iterationByStepIndex ?? {},
+    }),
+  );
 
   const writeResult = await boxStore.transact({ puts: outputBoxes });
 
@@ -94,5 +104,3 @@ export const exitFunc = async ({
 
   return ok(undefined);
 };
-
-export const exitActor = fromPromise(exitFunc);

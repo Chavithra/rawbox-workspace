@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-import { RunEventProducer, type RunSnapshotView } from '../../src/events/producer.js';
+import { RunEventProducer } from '../../src/events/producer.js';
+import type { WorkflowRunSnapshot } from '../../src/machine/machine-types.js';
 import { MemoryRunEventSink } from '../../src/events/sink.js';
 import type { RunHeartbeatEvent, StepEndEvent } from '../../src/events/event-types.js';
 
@@ -8,48 +9,47 @@ import type { RunHeartbeatEvent, StepEndEvent } from '../../src/events/event-typ
 // `run.heartbeat` (OBSERVABILITY.md, "`run.heartbeat`").
 //
 // Driven directly against `RunEventProducer.observe()` with hand-built
-// snapshots, the same technique `machine-instance.test.ts` uses for the
-// machine's own reducer — this is a unit test of the timer's lifecycle, not
-// of the XState machine, so a real workflow run (already covered by
+// snapshots — this is a unit test of the timer's lifecycle, not of a
+// `WorkflowRun`, so a real workflow run (already covered by
 // `events.test.ts`) would only add real-clock flakiness for no extra
 // coverage.
 // ---------------------------------------------------------------------------
 
-/** A snapshot where the machine has just entered `running.running` for `index`. */
-function runningSnapshot(index: number): RunSnapshotView {
+/** A snapshot where the run has just entered `running` for `index`. */
+function runningSnapshot(index: number): WorkflowRunSnapshot {
   return {
-    value: { running: 'running' },
+    phase: 'running',
     context: {
       execution: { todoStep: { index }, doneStep: null },
     },
-  } as unknown as RunSnapshotView;
+  } as unknown as WorkflowRunSnapshot;
 }
 
-/** A snapshot where the machine has just left `running.running`, reporting `doneStep`. */
-function doneSnapshot(index: number): RunSnapshotView {
+/** A snapshot where the run has just left `running`, reporting `doneStep`. */
+function doneSnapshot(index: number): WorkflowRunSnapshot {
   return {
-    value: 'stopping',
+    phase: 'stopping',
     context: {
-      execution: { todoStep: null, doneStep: { index, outputRecord: {} } },
+      execution: { todoStep: null, doneStep: { kind: 'ok', index, outputRecord: {} } },
     },
-  } as unknown as RunSnapshotView;
+  } as unknown as WorkflowRunSnapshot;
 }
 
 /**
- * A snapshot where the machine has just left `running.running` with **no**
+ * A snapshot where the run has just left `running` with **no**
  * `doneStep` — the step itself failed rather than the handler declaring a
  * logical failure, so `context.error` is the only record of what happened.
  * `timeoutMs` is present exactly when that failure was a bounded step's bound
- * expiring (`StepTimeoutError`, carried across by `resultErrorAssigner`).
+ * expiring (`StepTimeoutError`, carried across by `failureOf`).
  */
-function failedSnapshot(message: string, timeoutMs?: number): RunSnapshotView {
+function failedSnapshot(message: string, timeoutMs?: number): WorkflowRunSnapshot {
   return {
-    value: 'stopping',
+    phase: 'stopping',
     context: {
       execution: { todoStep: null, doneStep: null },
       error: { message, ...(timeoutMs === undefined ? {} : { timeoutMs }) },
     },
-  } as unknown as RunSnapshotView;
+  } as unknown as WorkflowRunSnapshot;
 }
 
 function heartbeats(sink: MemoryRunEventSink): RunHeartbeatEvent[] {

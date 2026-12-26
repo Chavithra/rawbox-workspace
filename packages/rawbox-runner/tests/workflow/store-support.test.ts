@@ -24,7 +24,6 @@ function workflowWith(storage: Workflow['storage']): Workflow {
     kind: 'Workflow',
     formatVersion: '1.0',
     name: 'store-support-workflow',
-    plugins: {},
     storage,
     steps: [],
   } as unknown as Workflow;
@@ -34,6 +33,11 @@ const LMDB_KV = { name: 'lmdb-kv', valueSizeMax: 1900 } as const;
 const LMDB_FIFO = {
   name: 'lmdb-fifo',
   queueSizeMax: 8,
+  valueSizeMax: 1900,
+} as const;
+const PG_KV = {
+  name: 'pg-kv',
+  backend: 'main',
   valueSizeMax: 1900,
 } as const;
 
@@ -85,5 +89,61 @@ describe('collectUnwiredStrategyProblems', () => {
         }),
       ),
     ).toEqual([]);
+  });
+
+  it('reports an unwired defaultStrategy once even when multiple keys inherit it', () => {
+    const problems = collectUnwiredStrategyProblems(
+      workflowWith({
+        defaultStrategy: PG_KV,
+        keys: {
+          first: { seed: 1 },
+          second: { seed: 2 },
+        },
+      }),
+      ['lmdb-kv', 'lmdb-fifo'],
+    );
+
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('Strategy "pg-kv" is declared at storage.defaultStrategy');
+    expect(problems[0]).toContain('lmdb-kv, lmdb-fifo');
+    expect(problems[0]).not.toContain('pg-kv, pg-fifo');
+  });
+
+  it('reports an unwired per-key strategy override while omitting wired overrides', () => {
+    const problems = collectUnwiredStrategyProblems(
+      workflowWith({
+        defaultStrategy: LMDB_KV,
+        keys: {
+          inherited: { seed: 'ok' },
+          queue: { strategy: LMDB_FIFO },
+          remote: { strategy: PG_KV },
+        },
+      }),
+      ['lmdb-kv', 'lmdb-fifo'],
+    );
+
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain('Strategy "pg-kv" is declared at storage.keys.remote.strategy');
+    expect(problems[0]).toContain('lmdb-kv, lmdb-fifo');
+  });
+
+  it('reports both an unwired defaultStrategy and an unwired per-key override', () => {
+    const problems = collectUnwiredStrategyProblems(
+      workflowWith({
+        defaultStrategy: PG_KV,
+        keys: {
+          inherited: { seed: 'a' },
+          local: { strategy: LMDB_KV },
+          otherRemote: { strategy: PG_KV },
+        },
+      }),
+      ['lmdb-kv'],
+    );
+
+    expect(problems).toHaveLength(2);
+    expect(problems[0]).toContain('storage.defaultStrategy');
+    expect(problems[1]).toContain('storage.keys.otherRemote.strategy');
+    expect(problems[0]).toContain('(lmdb-kv)');
+    expect(problems[1]).toContain('(lmdb-kv)');
   });
 });

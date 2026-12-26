@@ -1,19 +1,26 @@
-import { ok, err, type Result } from 'neverthrow';
+import { ok, err, Result } from 'neverthrow';
 
 import { type BoxLocation } from '../box.js';
+import { errorMessage } from '../error-message.js';
 import { descriptorFor, seedCapacityOf } from '../strategy/descriptor.js';
 import { type BoxObserverAsync } from './box-observer.js';
-import { type BoxInspection, type BoxQueueDepth } from './box-peek.js';
+import {
+  isInternalBoxKey,
+  type BoxInspection,
+  type BoxQueueDepth,
+} from './box-peek.js';
 import {
   decodePgValue,
   type PgPool,
   type PgPoolCache,
   wrongPgStrategyMessage,
 } from './box-store-pg.js';
-
-function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
+import {
+  checkObservedWorkspace,
+  closedObserverMessage,
+  isPgStrategy,
+  type PgBoxTarget,
+} from './store-guards.js';
 
 function unsupportedStrategyError(strategyName: string): string {
   return (
@@ -55,6 +62,30 @@ interface FifoPayloadRow extends Record<string, unknown> {
   readonly payload: Uint8Array;
 }
 
+function inspectCell({ key, kv_payload }: BoxSummaryRow): BoxInspection {
+  const valueSizeBytes = kv_payload?.byteLength ?? 0;
+  return {
+    key,
+    strategy: 'pg-kv',
+    entryCount: kv_payload === null ? 0 : 1,
+    valueSizeBytes,
+    valueSizeMaxBytes: valueSizeBytes,
+  };
+}
+
+/** `stats` covers the queue's items; a queue without any has none. */
+function inspectQueue(row: BoxSummaryRow, stats: FifoStatsRow | undefined): BoxInspection {
+  const entryCount = Number(stats?.entry_count ?? row.fifo_depth);
+  return {
+    key: row.key,
+    strategy: 'pg-fifo',
+    entryCount,
+    valueSizeBytes: Number(stats?.total_bytes ?? 0),
+    valueSizeMaxBytes: Number(stats?.max_bytes ?? 0),
+    queueDepth: entryCount,
+  };
+}
+
 /**
  * PostgreSQL implementation of {@link BoxObserverAsync} for observing
  * `pg-kv` and `pg-fifo` boxes across multihost runs without mutating state.
@@ -80,11 +111,7 @@ export class BoxObserverPg implements BoxObserverAsync {
   }
 
   public async listWorkflows(): Promise<Result<string[], string>> {
-    if (this.closed) {
-      return err(`Observer for workspace '${this.workspace}' is closed`);
-    }
-
-    try {
+    return this.observe('listWorkflows failed', async () => {
       const result = await this.pool.query<WorkflowRow>(
         `SELECT DISTINCT workflow
          FROM rawbox_boxes
@@ -93,17 +120,11 @@ export class BoxObserverPg implements BoxObserverAsync {
         [this.workspace],
       );
       return ok(result.rows.map((row) => row.workflow));
-    } catch (e: unknown) {
-      return err(`PostgreSQL listWorkflows failed: ${errorMessage(e)}`);
-    }
+    });
   }
 
   public async listKeys(workflow: string): Promise<Result<BoxInspection[], string>> {
-    if (this.closed) {
-      return err(`Observer for workspace '${this.workspace}' is closed`);
-    }
-
-    try {
+    return this.observe('listKeys failed', async () => {
       const boxRes = await this.pool.query<BoxSummaryRow>(
         `SELECT key, strategy, kv_payload, fifo_depth
          FROM rawbox_boxes
@@ -111,239 +132,176 @@ export class BoxObserverPg implements BoxObserverAsync {
          ORDER BY key ASC`,
         [this.workspace, workflow],
       );
-
       const hasFifo = boxRes.rows.some((row) => row.strategy === 'pg-fifo');
-      const fifoStatsMap = new Map<string, FifoStatsRow>();
-
-      if (hasFifo) {
-        const statsRes = await this.pool.query<FifoStatsRow>(
-          `SELECT
-             key,
-             COUNT(*) AS entry_count,
-             COALESCE(SUM(OCTET_LENGTH(payload)), 0) AS total_bytes,
-             COALESCE(MAX(OCTET_LENGTH(payload)), 0) AS max_bytes
-           FROM rawbox_fifo_items
-           WHERE workspace = $1 AND workflow = $2
-           GROUP BY key`,
-          [this.workspace, workflow],
-        );
-
-        for (const row of statsRes.rows) {
-          fifoStatsMap.set(row.key, row);
-        }
-      }
+      const statsByKey = hasFifo
+        ? await this.readFifoStats(workflow)
+        : new Map<string, FifoStatsRow>();
 
       const inspectionList: BoxInspection[] = [];
-
       for (const row of boxRes.rows) {
-        if (row.strategy === 'pg-kv') {
-          const byteLength = row.kv_payload !== null ? row.kv_payload.byteLength : 0;
-          inspectionList.push({
-            key: row.key,
-            strategy: 'pg-kv',
-            entryCount: row.kv_payload !== null ? 1 : 0,
-            valueSizeBytes: byteLength,
-            valueSizeMaxBytes: byteLength,
-          });
+        if (isInternalBoxKey(row.key)) {
           continue;
         }
-
-        if (row.strategy === 'pg-fifo') {
-          const stats = fifoStatsMap.get(row.key);
-          const entryCount = stats !== undefined ? Number(stats.entry_count) : Number(row.fifo_depth);
-          const valueSizeBytes = stats !== undefined ? Number(stats.total_bytes) : 0;
-          const valueSizeMaxBytes = stats !== undefined ? Number(stats.max_bytes) : 0;
-
-          inspectionList.push({
-            key: row.key,
-            strategy: 'pg-fifo',
-            entryCount,
-            valueSizeBytes,
-            valueSizeMaxBytes,
-            queueDepth: entryCount,
-          });
+        if (row.strategy === 'pg-kv') {
+          inspectionList.push(inspectCell(row));
+        } else if (row.strategy === 'pg-fifo') {
+          inspectionList.push(inspectQueue(row, statsByKey.get(row.key)));
         }
       }
-
       return ok(inspectionList);
-    } catch (e: unknown) {
-      return err(`PostgreSQL listKeys failed: ${errorMessage(e)}`);
-    }
-  }
-
-  private checkLocation(
-    boxLocation: BoxLocation,
-    allowedNameList: readonly string[],
-  ): Result<void, string> {
-    if (this.closed) {
-      return err(`Observer for workspace '${this.workspace}' is closed`);
-    }
-
-    if (boxLocation.workspace !== this.workspace) {
-      return err(
-        `Location addresses workspace '${boxLocation.workspace}' but this observer is open on '${this.workspace}'`,
-      );
-    }
-
-    if (!allowedNameList.includes(boxLocation.strategy.name)) {
-      return err(unsupportedStrategyError(boxLocation.strategy.name));
-    }
-
-    return ok();
+    });
   }
 
   public async peek(boxLocation: BoxLocation): Promise<Result<unknown, string>> {
-    const checkResult = this.checkLocation(boxLocation, ['pg-kv', 'pg-fifo']);
-    if (checkResult.isErr()) {
-      return err(checkResult.error);
-    }
-
-    const { workflow, key, strategy } = boxLocation;
-
-    try {
-      if (strategy.name === 'pg-kv') {
-        const res = await this.pool.query<BoxStrategyAndKvRow>(
-          `SELECT strategy, kv_payload
-           FROM rawbox_boxes
-           WHERE workspace = $1 AND workflow = $2 AND key = $3`,
-          [this.workspace, workflow, key],
-        );
-        const row = res.rows[0];
-        if (row === undefined) {
-          return err(descriptorFor(strategy).emptyReadMessage);
-        }
-        if (row.strategy !== 'pg-kv') {
-          return err(wrongPgStrategyMessage(key, 'pg-kv', row.strategy));
-        }
-        if (row.kv_payload === null) {
-          return err(descriptorFor(strategy).emptyReadMessage);
-        }
-        return decodePgValue(row.kv_payload);
-      }
-
-      const metaRes = await this.pool.query<BoxStrategyAndDepthRow>(
-        `SELECT strategy, fifo_depth
-         FROM rawbox_boxes
-         WHERE workspace = $1 AND workflow = $2 AND key = $3`,
-        [this.workspace, workflow, key],
-      );
-      const meta = metaRes.rows[0];
-      if (meta === undefined) {
-        return err(descriptorFor(strategy).emptyReadMessage);
-      }
-      if (meta.strategy !== 'pg-fifo') {
-        return err(wrongPgStrategyMessage(key, 'pg-fifo', meta.strategy));
-      }
-      if (Number(meta.fifo_depth) <= 0) {
-        return err(descriptorFor(strategy).emptyReadMessage);
-      }
-
-      const itemRes = await this.pool.query<FifoPayloadRow>(
-        `SELECT payload
-         FROM rawbox_fifo_items
-         WHERE workspace = $1 AND workflow = $2 AND key = $3
-         ORDER BY id ASC
-         LIMIT 1`,
-        [this.workspace, workflow, key],
-      );
-      const head = itemRes.rows[0];
-      if (head === undefined) {
-        return err(descriptorFor(strategy).emptyReadMessage);
-      }
-      return decodePgValue(head.payload);
-    } catch (e: unknown) {
-      return err(`PostgreSQL peek failed for key '${key}': ${errorMessage(e)}`);
-    }
+    return this.observeBox('peek', boxLocation, (target) =>
+      target.strategy.name === 'pg-kv' ? this.peekCell(target) : this.peekHead(target),
+    );
   }
 
   public async peekAll(boxLocation: BoxLocation): Promise<Result<unknown[], string>> {
-    const checkResult = this.checkLocation(boxLocation, ['pg-kv', 'pg-fifo']);
-    if (checkResult.isErr()) {
-      return err(checkResult.error);
-    }
-
-    const { workflow, key, strategy } = boxLocation;
-
-    if (strategy.name === 'pg-kv') {
-      const peekResult = await this.peek(boxLocation);
-      return peekResult.isOk() ? ok([peekResult.value]) : err(peekResult.error);
-    }
-
-    try {
-      const metaRes = await this.pool.query<BoxStrategyAndDepthRow>(
-        `SELECT strategy, fifo_depth
-         FROM rawbox_boxes
-         WHERE workspace = $1 AND workflow = $2 AND key = $3`,
-        [this.workspace, workflow, key],
-      );
-      const meta = metaRes.rows[0];
-      if (meta === undefined) {
-        return err(descriptorFor(strategy).emptyReadMessage);
-      }
-      if (meta.strategy !== 'pg-fifo') {
-        return err(wrongPgStrategyMessage(key, 'pg-fifo', meta.strategy));
+    return this.observeBox('peekAll', boxLocation, async (target) => {
+      if (target.strategy.name === 'pg-kv') {
+        return (await this.peekCell(target)).map((content) => [content]);
       }
 
-      const itemRes = await this.pool.query<FifoPayloadRow>(
-        `SELECT payload
-         FROM rawbox_fifo_items
-         WHERE workspace = $1 AND workflow = $2 AND key = $3
-         ORDER BY id ASC`,
-        [this.workspace, workflow, key],
-      );
-
-      if (itemRes.rows.length === 0) {
-        return err(descriptorFor(strategy).emptyReadMessage);
+      const depthResult = await this.readFifoDepth(target);
+      if (depthResult.isErr()) {
+        return err(depthResult.error);
       }
 
-      const decodedList: unknown[] = [];
-      for (const row of itemRes.rows) {
-        const decoded = decodePgValue(row.payload);
-        if (decoded.isErr()) {
-          return err(decoded.error);
-        }
-        decodedList.push(decoded.value);
-      }
-      return ok(decodedList);
-    } catch (e: unknown) {
-      return err(`PostgreSQL peekAll failed for key '${key}': ${errorMessage(e)}`);
-    }
+      const payloadList = await this.readFifoPayloads(target, '');
+      return payloadList.length > 0
+        ? Result.combine(payloadList.map(decodePgValue))
+        : err(descriptorFor(target.strategy).emptyReadMessage);
+    });
   }
 
   public async depth(boxLocation: BoxLocation): Promise<Result<BoxQueueDepth, string>> {
-    const checkResult = this.checkLocation(boxLocation, ['pg-kv', 'pg-fifo']);
-    if (checkResult.isErr()) {
-      return err(checkResult.error);
-    }
-
-    const { workflow, key, strategy } = boxLocation;
-    if (strategy.name !== 'pg-fifo') {
-      return err(
-        `Depth is not a property of strategy '${strategy.name}'; key '${key}' has no depth to report`,
-      );
-    }
-
-    try {
-      const metaRes = await this.pool.query<BoxStrategyAndDepthRow>(
-        `SELECT strategy, fifo_depth
-         FROM rawbox_boxes
-         WHERE workspace = $1 AND workflow = $2 AND key = $3`,
-        [this.workspace, workflow, key],
-      );
-      const meta = metaRes.rows[0];
-      if (meta !== undefined && meta.strategy !== 'pg-fifo') {
-        return err(wrongPgStrategyMessage(key, 'pg-fifo', meta.strategy));
+    return this.observeBox('depth', boxLocation, async (target) => {
+      const { key, strategy } = target;
+      if (strategy.name !== 'pg-fifo') {
+        return err(
+          `Depth is not a property of strategy '${strategy.name}'; key '${key}' has no depth to report`,
+        );
       }
 
-      const used = meta !== undefined ? Number(meta.fifo_depth) : 0;
+      const depthResult = await this.readFifoDepth(target);
       const capacity = seedCapacityOf(strategy) ?? strategy.queueSizeMax;
-      return ok({ used, capacity });
-    } catch (e: unknown) {
-      return err(`PostgreSQL depth failed for key '${key}': ${errorMessage(e)}`);
-    }
+      return depthResult.map((used) => ({ used, capacity }));
+    });
   }
 
   public async close(): Promise<void> {
     this.closed = true;
+  }
+
+  /** Runs `read` unless the observer is closed; a throw is reported under `failureLabel`. */
+  private async observe<TValue>(
+    failureLabel: string,
+    read: () => Promise<Result<TValue, string>>,
+  ): Promise<Result<TValue, string>> {
+    if (this.closed) {
+      return err(closedObserverMessage(this.workspace));
+    }
+    try {
+      return await read();
+    } catch (e: unknown) {
+      return err(`PostgreSQL ${failureLabel}: ${errorMessage(e)}`);
+    }
+  }
+
+  /** {@link observe} for one box, once its location is one this observer reads. */
+  private async observeBox<TValue>(
+    operation: string,
+    boxLocation: BoxLocation,
+    read: (target: PgBoxTarget) => Promise<Result<TValue, string>>,
+  ): Promise<Result<TValue, string>> {
+    const { workflow, key, strategy } = boxLocation;
+    return this.observe(`${operation} failed for key '${key}'`, async () => {
+      const checkResult = checkObservedWorkspace(boxLocation, this.workspace);
+      if (checkResult.isErr()) {
+        return err(checkResult.error);
+      }
+      return isPgStrategy(strategy)
+        ? read({ workflow, key, strategy })
+        : err(unsupportedStrategyError(strategy.name));
+    });
+  }
+
+  private async peekCell({ workflow, key, strategy }: PgBoxTarget): Promise<Result<unknown, string>> {
+    const result = await this.pool.query<BoxStrategyAndKvRow>(
+      `SELECT strategy, kv_payload
+       FROM rawbox_boxes
+       WHERE workspace = $1 AND workflow = $2 AND key = $3`,
+      [this.workspace, workflow, key],
+    );
+    const row = result.rows[0];
+    if (row !== undefined && row.strategy !== 'pg-kv') {
+      return err(wrongPgStrategyMessage(key, 'pg-kv', row.strategy));
+    }
+    const payload = row?.kv_payload ?? undefined;
+    return payload === undefined
+      ? err(descriptorFor(strategy).emptyReadMessage)
+      : decodePgValue(payload);
+  }
+
+  private async peekHead(target: PgBoxTarget): Promise<Result<unknown, string>> {
+    const depthResult = await this.readFifoDepth(target);
+    if (depthResult.isErr()) {
+      return err(depthResult.error);
+    }
+
+    const [head] = depthResult.value > 0 ? await this.readFifoPayloads(target, 'LIMIT 1') : [];
+    return head === undefined
+      ? err(descriptorFor(target.strategy).emptyReadMessage)
+      : decodePgValue(head);
+  }
+
+  /**
+   * A queue's recorded depth, 0 when nothing was ever put in it.
+   * An `Err` when the key holds another strategy's data.
+   */
+  private async readFifoDepth({ workflow, key }: PgBoxTarget): Promise<Result<number, string>> {
+    const result = await this.pool.query<BoxStrategyAndDepthRow>(
+      `SELECT strategy, fifo_depth
+       FROM rawbox_boxes
+       WHERE workspace = $1 AND workflow = $2 AND key = $3`,
+      [this.workspace, workflow, key],
+    );
+    const row = result.rows[0];
+    return row === undefined || row.strategy === 'pg-fifo'
+      ? ok(Number(row?.fifo_depth ?? 0))
+      : err(wrongPgStrategyMessage(key, 'pg-fifo', row.strategy));
+  }
+
+  /** The encoded entries of a queue, oldest first. */
+  private async readFifoPayloads(
+    { workflow, key }: PgBoxTarget,
+    limitClause: '' | 'LIMIT 1',
+  ): Promise<Uint8Array[]> {
+    const result = await this.pool.query<FifoPayloadRow>(
+      `SELECT payload
+       FROM rawbox_fifo_items
+       WHERE workspace = $1 AND workflow = $2 AND key = $3
+       ORDER BY id ASC
+       ${limitClause}`,
+      [this.workspace, workflow, key],
+    );
+    return result.rows.map((row) => row.payload);
+  }
+
+  private async readFifoStats(workflow: string): Promise<Map<string, FifoStatsRow>> {
+    const result = await this.pool.query<FifoStatsRow>(
+      `SELECT
+         key,
+         COUNT(*) AS entry_count,
+         COALESCE(SUM(OCTET_LENGTH(payload)), 0) AS total_bytes,
+         COALESCE(MAX(OCTET_LENGTH(payload)), 0) AS max_bytes
+       FROM rawbox_fifo_items
+       WHERE workspace = $1 AND workflow = $2
+       GROUP BY key`,
+      [this.workspace, workflow],
+    );
+    return new Map(result.rows.map((row) => [row.key, row]));
   }
 }

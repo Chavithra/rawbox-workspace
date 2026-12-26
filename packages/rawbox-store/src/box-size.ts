@@ -10,6 +10,13 @@ import { Packr } from 'msgpackr';
 import { ok, err, type Result } from 'neverthrow';
 
 import { type BoxStrategy } from './box.js';
+import {
+  fifoDataKey,
+  fifoHeadKey,
+  fifoTailKey,
+  ringCapacity,
+} from './box-store/fifo-ring.js';
+import { errorMessage } from './error-message.js';
 
 // ---------------------------------------------------------------------------
 // Rawbox's key-size contract — see `@rawbox/runner`'s FORMAT.md, "Storage
@@ -410,17 +417,6 @@ interface EncoderCarrier {
 }
 
 /**
- * The shape {@link readMaxKeySize} probes for on a `Database`. Like `encoder`
- * above, `maxKeySize` is **undocumented in lmdb-js's typings** — it is set on
- * the instance at `lmdb/open.js:200` from `env.getMaxKeySize()` and never
- * declared in `lmdb/index.d.ts` — so it is reached for structurally rather than
- * by type.
- */
-interface MaxKeySizeCarrier {
-  readonly maxKeySize?: unknown;
-}
-
-/**
  * LMDB's maximum key size, **read from the open database** rather than assumed.
  *
  * `MDB_MAXKEYSIZE` is compile-time and unsettable at runtime, so the only
@@ -442,11 +438,15 @@ interface MaxKeySizeCarrier {
  * difference from `measureValueSize`'s encoder probe is deliberate — a
  * standalone `Packr` is a faithful stand-in for `db.encoder`, but there is no
  * stand-in for a compile-time constant of a library that stopped reporting it.
+ *
+ * Like `encoder`, `maxKeySize` is **undocumented in lmdb-js's typings**: it is
+ * set on the instance at `lmdb/open.js:200` from `env.getMaxKeySize()` and never
+ * declared in `lmdb/index.d.ts`, so it is looked for rather than assumed.
  */
 export function readMaxKeySize(
   db: Database<unknown, string>,
 ): Result<number, string> {
-  const reported = (db as MaxKeySizeCarrier).maxKeySize;
+  const reported = 'maxKeySize' in db ? db.maxKeySize : undefined;
 
   if (typeof reported !== 'number' || !Number.isInteger(reported) || reported <= 0) {
     return err(
@@ -508,11 +508,14 @@ export function measureValueSize(
   content: unknown,
   db?: Database<unknown, string>,
 ): Result<number, string> {
+  // The cast names a property lmdb-js sets but does not declare; what is there
+  // is checked before it is used.
   const encoder = (db as EncoderCarrier | undefined)?.encoder;
+  const encoderPack = encoder?.pack;
 
   const pack =
-    typeof encoder?.pack === 'function'
-      ? (value: unknown) => encoder.pack!.call(encoder, value)
+    typeof encoderPack === 'function'
+      ? (value: unknown) => encoderPack.call(encoder, value)
       : packWithFallback;
 
   let result: Result<number, string>;
@@ -531,8 +534,7 @@ export function measureValueSize(
             `Failed to measure value size: encoder returned no byte length for the packed value`,
           );
   } catch (e: unknown) {
-    const error = e instanceof Error ? e.message : String(e);
-    result = err(`Failed to measure value size: ${error}`);
+    result = err(`Failed to measure value size: ${errorMessage(e)}`);
   }
 
   return result;
@@ -700,11 +702,6 @@ function overflowPagesForEntries(
         LMDB_PAGE_SIZE_DEFAULT,
     )
   );
-}
-
-/** Decimal digit count of a non-negative integer. */
-function digits(value: number): number {
-  return String(value).length;
 }
 
 /**
@@ -909,12 +906,12 @@ export function budgetForFifoKey(
 ): KeyBudget {
   const valueSizeMax = strategy.valueSizeMax;
   const queueSizeMax = strategy.queueSizeMax;
-  const slotCount = queueSizeMax - 1;
+  const slotCount = ringCapacity(queueSizeMax);
 
-  const dataKeyPrefixSize = measureKeySize(`fifo:${key}:data:`);
-  const dataKeySize = dataKeyPrefixSize + digits(queueSizeMax - 1);
-  const headKeySize = measureKeySize(`fifo:${key}:head`);
-  const tailKeySize = measureKeySize(`fifo:${key}:tail`);
+  // The ring's highest index has the most digits, so its key is the widest.
+  const dataKeySize = measureKeySize(fifoDataKey(key, queueSizeMax - 1));
+  const headKeySize = measureKeySize(fifoHeadKey(key));
+  const tailKeySize = measureKeySize(fifoTailKey(key));
 
   const dataBytesMax =
     slotCount * entryDataBytes(dataKeySize, valueSizeMax) +
@@ -958,27 +955,11 @@ export function budgetForFifoKey(
 }
 
 // ---------------------------------------------------------------------------
-// Where the per-strategy choice went
+// `budgetForKey` and `budgetForStorage` are in `strategy/budget.ts`
 //
-// `budgetForKey` and `budgetForStorage` used to live here, and the choice
-// between the two functions above was a `strategy.name === 'lmdb-fifo'`
-// ternary whose `else` charged **LMDB page arithmetic to every other
-// strategy** — so a backend with no page model at all would have been handed
-// invented provisioning numbers rather than reported as unprovisionable.
-//
-// Both moved to `strategy/budget.ts`, together, because the fix requires
-// consulting `StrategyDescriptor.budget` (optional by design: absent means
-// "not provisionable from the document") and **this file must never import
-// `strategy/`**. The dependency runs descriptor → box-size and never back:
-// `strategy/descriptor.ts` imports `budgetForKvKey` / `budgetForFifoKey` from
-// here, so an import in the other direction closes a cycle. Moving only the
-// dispatcher would not have been enough — `budgetForStorage` calls it once per
-// key — which is exactly the condition the old comment here named.
-//
-// What stays here is the page model and the two concrete budget functions;
-// what left is the choice between them and the sum over a `storage:` block.
-// The public names are unchanged: `src/index.ts` re-exports both from their new
-// home.
+// They consult `StrategyDescriptor.budget`, and **this file must never import
+// `strategy/`**: `strategy/descriptor.ts` imports `budgetForKvKey` /
+// `budgetForFifoKey` from here, so the reverse import closes a cycle.
 // ---------------------------------------------------------------------------
 
 /**

@@ -4,6 +4,7 @@ import type { KeyBudget, StorageBudget, UnbudgetableKey } from '@rawbox/store';
 import {
   formatBoundKeyNoteLine,
   formatKeyBudgetLine,
+  formatStorageBudgetSummaryLines,
   formatUnbudgetableKeyLine,
   formatUnbudgetableKeyNoteLine,
   formatWorkspaceUnbudgetableKeyLines,
@@ -14,11 +15,8 @@ import {
 //
 // `StrategyDescriptor.budget` is optional (`@rawbox/store`,
 // `strategy/descriptor.ts`), so `budgetForStorage` can return keys it could not
-// charge. **Both strategies shipping today have budgets**, so no real document
-// can reach these lines yet — which is exactly why the renderer takes plain
-// records rather than a whole command's output: the wording is pinned here,
-// against hand-built values, instead of first being exercised by whichever
-// backend lands next.
+// charge: `pg-kv` and `pg-fifo` declare none. The wording is pinned here against
+// hand-built records; the planner tests cover it reached from a document.
 //
 // What is asserted is one rule above all: a key with no budget must never
 // render as `0`. Zero would sit in a column of byte counts and read as "this
@@ -195,5 +193,26 @@ describe('budget-report — keys with no budget', () => {
       expect(lines[2]).toContain('remote_b');
       expect(lines.join('\n')).not.toMatch(/\b0 bytes\b/);
     });
+  });
+});
+
+describe('budget-report — formatStorageBudgetSummaryLines', () => {
+  it.each([
+    [1, "1 workflow's dbis"],
+    [2, "2 workflows' dbis"],
+  ])('writes the possessive for %i workflow(s)', (workflowCount, expected) => {
+    const lines = formatStorageBudgetSummaryLines(
+      {
+        workflowCount,
+        entryCount: 3,
+        dataBytesMax: 100,
+        pageCountMax: 1,
+        residualFactor: 1.15,
+        recommendedVolumeBytes: 262_144,
+      },
+      'Workflow "w"',
+    );
+
+    expect(lines.join('\n')).toContain(expected);
   });
 });

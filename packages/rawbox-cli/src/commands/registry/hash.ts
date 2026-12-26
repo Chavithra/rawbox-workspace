@@ -1,4 +1,4 @@
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -6,6 +6,7 @@ import * as p from '@clack/prompts';
 import pc from 'picocolors';
 import { ContractRegistryCache, type Contract, type ContractRegistry } from '@rawbox/plugin/core';
 import { getErrorMessage } from '../../utils/error.js';
+import type { ExitCode } from '../../utils/exit.js';
 
 /**
  * The `--import tsx` argument for the child process, or `undefined` when the
@@ -39,14 +40,17 @@ function tsxImportArgs(target: string): string[] {
   }
 }
 
-export async function registryHash(registryPath: string, options: { json?: boolean } = {}) {
+export async function registryHash(
+  registryPath: string,
+  options: { json?: boolean } = {},
+): Promise<ExitCode> {
   const absolutePath = path.resolve(process.cwd(), registryPath);
 
   try {
-    const normalizedPath = absolutePath.replace(/\\/g, '/');
-
+    // The path travels as an argument, never inside the script text or a
+    // shell line, so quotes and shell metacharacters in it are inert.
     const evalCode = `
-      import('${normalizedPath}')
+      import(require('node:url').pathToFileURL(process.argv[1]).href)
         .then(m => {
           const reg = m.default || m.contractRegistry;
           if (!reg || !reg.contractRecord) {
@@ -61,10 +65,9 @@ export async function registryHash(registryPath: string, options: { json?: boole
         });
     `;
 
-    const importArgs = tsxImportArgs(absolutePath).join(' ');
-
-    const stdout = execSync(
-      `node ${importArgs} --eval "${evalCode.replace(/"/g, '\\"')}"`,
+    const stdout = execFileSync(
+      process.execPath,
+      [...tsxImportArgs(absolutePath), '--eval', evalCode, absolutePath],
       {
         encoding: 'utf-8',
         stdio: ['pipe', 'pipe', 'inherit'],
@@ -85,6 +88,7 @@ export async function registryHash(registryPath: string, options: { json?: boole
     }
   } catch (error) {
     p.log.error(pc.red(`Failed to calculate registry hash: ${getErrorMessage(error)}`));
-    process.exit(1);
+    return 1;
   }
+  return 0;
 }

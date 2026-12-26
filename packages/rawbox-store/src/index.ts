@@ -86,11 +86,13 @@ export type {
 // box-store-lmdb`, `@rawbox/store/box-observer-lmdb`) so importing the
 // package for its types does not drag in an environment opener.
 export {
+  RAWBOX_INTERNAL_KEY_PREFIX,
   depthStatic,
   fifoDataKey,
   fifoHeadKey,
   fifoTailKey,
   inspectStatic,
+  isInternalBoxKey,
   parseDerivedFifoKey,
   peekAllStatic,
   peekStatic,

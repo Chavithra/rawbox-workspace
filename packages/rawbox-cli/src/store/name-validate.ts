@@ -8,7 +8,7 @@
  * (`@rawbox/store/box-store-lmdb`). A `URL` resolves `..` segments and `/`
  * exactly like a filesystem path, so an identifier such as `../../etc` or
  * `a/b` would walk the resolved directory outside the workspace's own data
- * root — a traversal hazard the store package documents as pre-existing and
+ * root — a traversal hazard the store package documents and
  * defers to its callers to close (OBSERVABILITY.md, "CLI surfaces";
  * rawbox-store/README.md, "Observation — `peek` is not `get`"). The CLI is that boundary: every path into
  * `BoxObserverLmdb.openSync` — the raw-name form typed by a user and the

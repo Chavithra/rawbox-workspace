@@ -46,7 +46,6 @@ function makeWorkflow(block: Record<string, unknown>, name = 'example'): Workflo
     kind: 'Workflow',
     formatVersion: '1.0',
     name,
-    plugins: {},
     storage: { defaultStrategy: KV, ...block },
     steps: [],
   } as unknown as Workflow;
@@ -106,7 +105,7 @@ function expectRefused(
 function seedByKey(workflow: Workflow): Record<string, unknown> {
   const record: Record<string, unknown> = {};
   for (const entry of resolveKeyTable(workflow.storage).entryList) {
-    if (entry.hasSeed) record[entry.key] = entry.seed;
+    if (entry.seed !== undefined) record[entry.key] = entry.seed.value;
   }
   return record;
 }
@@ -173,7 +172,7 @@ describe('applySeedOverrides — replacing a declared seed', () => {
     // `declaredAt` still names the field the author wrote, so every later
     // diagnostic points at something the document contains.
     expect(
-      resolveKeyTable(merged.storage).byKey.get('sleep_ms')?.declaredAt.seed,
+      resolveKeyTable(merged.storage).byKey.get('sleep_ms')?.seed?.declaredAt,
     ).toBe('storage.keys.sleep_ms.seed');
   });
 
@@ -220,6 +219,15 @@ describe('applySeedOverrides — replacing a declared seed', () => {
 
     expect(result.isOk()).toBe(true);
     expect(result._unsafeUnwrap()).toBe(workflow);
+  });
+
+  it('keeps the maxAgeMs declared beside the seed it replaces', () => {
+    const merged = expectMerged(
+      makeWorkflow({ keys: { sleep_ms: { seed: 2000, maxAgeMs: 30000 } } }),
+      { sleep_ms: 500 },
+    );
+
+    expect(merged.storage.keys?.sleep_ms).toEqual({ seed: 500, maxAgeMs: 30000 });
   });
 
   it('lets a later layer replace an earlier one, key by key', () => {

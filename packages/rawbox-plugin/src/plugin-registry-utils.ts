@@ -20,8 +20,20 @@ export function setupPluginRegistry<
   operationsRecord?: TOperationsRecord;
   controlFlowRecord?: TControlFlowRecord;
 }) {
-  const opsRecord = options.operationsRecord ?? ({} as TOperationsRecord);
-  const cfRecord = options.controlFlowRecord ?? ({} as TControlFlowRecord);
+  // An omitted half is an empty record, which no `TRecord` extending a
+  // non-empty-keyed constraint can be proven to be. Shallow-snapshot both so
+  // later mutations on the caller's input objects cannot drift from the builders.
+  const opsRecord = { ...(options.operationsRecord ?? ({} as TOperationsRecord)) };
+  const cfRecord = { ...(options.controlFlowRecord ?? ({} as TControlFlowRecord)) };
+
+  for (const definitionPath of Object.keys(cfRecord)) {
+    if (Object.hasOwn(opsRecord, definitionPath)) {
+      throw new Error(
+        `"${definitionPath}" is declared in both operationsRecord and controlFlowRecord; ` +
+          'a definition path names exactly one contract.',
+      );
+    }
+  }
 
   const contractRecord = {
     ...opsRecord,

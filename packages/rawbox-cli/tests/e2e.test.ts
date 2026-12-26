@@ -83,10 +83,10 @@ const lockFile = path.join(workspaceDir, 'rawbox.lock');
 /** Contents of the scaffolded workflow, captured before anything reads it. */
 let scaffoldedWorkflow: string;
 
-// --- reporting harness (same shape as verify.test.ts) ----------------------
+// --- reporting harness -------------------------------------------------------
 
 let messageList: string[];
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function captureLog(): any {
@@ -97,9 +97,7 @@ function captureLog(): any {
 
 beforeEach(() => {
   messageList = [];
-  exitSpy = vi
-    .spyOn(process, 'exit')
-    .mockImplementation((() => undefined) as never);
+  exitCode = undefined;
   vi.spyOn(p.log, 'error').mockImplementation(captureLog());
   vi.spyOn(p.log, 'warn').mockImplementation(captureLog());
   vi.spyOn(p.log, 'info').mockImplementation(captureLog());
@@ -116,7 +114,7 @@ function reported(): string {
 }
 
 function expectPassed(): void {
-  expect(exitSpy, reported()).not.toHaveBeenCalled();
+  expect(exitCode, reported()).toBe(0);
 }
 
 /** Parses a run log — NDJSON, one typed run event per line. */
@@ -134,7 +132,7 @@ beforeAll(async () => {
   await fs.mkdir(tempDir, { recursive: true });
 
   process.chdir(tempDir);
-  await createWorkspace({ name: WORKSPACE_NAME });
+  exitCode = await createWorkspace({ name: WORKSPACE_NAME });
   process.chdir(originalCwd);
 
   // The scaffolder always emits the published registry range (`^0.1.0`), even
@@ -147,9 +145,9 @@ beforeAll(async () => {
   //
   // Nothing else in the generated document is touched.
   const generated = await fs.readFile(workflowFile, 'utf-8');
-  scaffoldedWorkflow = generated.replace(
-    `"${PLUGIN_PACKAGE}": "^0.1.0"`,
-    `"${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"`,
+  scaffoldedWorkflow = generated.replaceAll(
+    'specifier: "^0.1.0"',
+    `specifier: "file:${PLUGIN_DIR}"`,
   );
   expect(
     scaffoldedWorkflow,
@@ -170,19 +168,25 @@ describe('e2e — scaffold', () => {
     expect(parsed.kind).toBe('Workflow');
     expect(parsed.formatVersion).toBe('1.0');
     expect(parsed.name).toBe(WORKFLOW_NAME);
+    expect(parsed.dependencies).toBeUndefined();
     for (const step of parsed.steps) {
-      expect(Object.keys(parsed.plugins)).toContain(step.plugin);
+      expect(typeof step.plugin).toBe('string');
+      expect(step.plugin.length).toBeGreaterThan(0);
+      expect(typeof step.specifier).toBe('string');
+      expect(step.specifier.length).toBeGreaterThan(0);
     }
   });
 });
 
 describe('e2e — setup', () => {
-  it('installs the declared plugin into the target folder', async () => {
+  it("installs the declared plugin into the workflow's env under the target folder", async () => {
     const result = await setupWorkspace(workspaceFile, targetDir);
     expect(result.isOk(), result.isErr() ? result.error : '').toBe(true);
+    const [env] = result._unsafeUnwrap().envs;
+    expect(path.dirname(env!.envDir)).toBe(path.join(targetDir, 'envs'));
 
     const generatedPackageJson = JSON.parse(
-      await fs.readFile(path.join(targetDir, 'package.json'), 'utf-8'),
+      await fs.readFile(path.join(env!.envDir, 'package.json'), 'utf-8'),
     );
 
     // npm resolves a relative `file:` specifier against the generated
@@ -194,20 +198,25 @@ describe('e2e — setup', () => {
     );
 
     // And npm actually installed it, rather than setup merely writing a manifest.
-    const installed = path.join(targetDir, 'node_modules', PLUGIN_PACKAGE);
+    const installed = path.join(env!.envDir, 'node_modules', PLUGIN_PACKAGE);
     expect(await fs.stat(installed)).toBeDefined();
   }, 300_000);
 });
 
 describe('e2e — lock', () => {
   it('writes rawbox.lock without modifying the workflow file', async () => {
-    await lockWorkflow(workflowFile);
+    exitCode = await lockWorkflow(workflowFile);
     expectPassed();
 
     const lock = YAML.parse(await fs.readFile(lockFile, 'utf-8'));
     expect(lock.version).toBe('1');
 
-    const entry = lock.plugins[PLUGIN_PACKAGE];
+    const entryList = Object.values(lock.dependencies[PLUGIN_PACKAGE] ?? {}) as Array<{
+      resolved: string;
+      registryHash: string;
+    }>;
+    expect(entryList).toHaveLength(1);
+    const entry = entryList[0]!;
     expect(entry, 'no lock entry for the declared plugin').toBeDefined();
     expect(entry.resolved).toMatch(/^\d+\.\d+\.\d+/);
     expect(entry.registryHash).toMatch(/^[0-9a-f]{64}$/);
@@ -225,7 +234,7 @@ describe('e2e — lock', () => {
 describe('e2e — verify', () => {
   it('verifies the workspace', async () => {
     process.chdir(workspaceDir);
-    await verifyWorkspace('./workspace.yaml');
+    exitCode = await verifyWorkspace('./workspace.yaml');
     process.chdir(originalCwd);
 
     expectPassed();
@@ -235,7 +244,7 @@ describe('e2e — verify', () => {
     // Runs after the lock test, so this also covers the lock-agreement path
     // rather than only the unlocked one.
     process.chdir(workspaceDir);
-    await verifyWorkflow('./workflows/launch.workflow.yaml');
+    exitCode = await verifyWorkflow('./workflows/launch.workflow.yaml');
     process.chdir(originalCwd);
 
     expectPassed();
@@ -407,7 +416,11 @@ describe('e2e — lock integrity on the run path', () => {
   it('refuses to run when rawbox.lock disagrees with what is installed', async () => {
     const original = await fs.readFile(lockFile, 'utf-8');
     const lock = YAML.parse(original);
-    lock.plugins[PLUGIN_PACKAGE].registryHash = 'f'.repeat(64);
+    for (const entry of Object.values(lock.dependencies[PLUGIN_PACKAGE]) as Array<{
+      registryHash: string;
+    }>) {
+      entry.registryHash = 'f'.repeat(64);
+    }
     await fs.writeFile(lockFile, YAML.stringify(lock), 'utf-8');
 
     try {

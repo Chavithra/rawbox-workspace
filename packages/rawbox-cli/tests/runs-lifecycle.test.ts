@@ -1,13 +1,14 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as p from '@clack/prompts';
 
 import { runWorkflowCommand } from '../src/commands/workflow/run.js';
-import { readRegistryEntry, runsDirFor } from '../src/runs/registry-io.js';
-import { RUN_STATUS } from '../src/runs/types.js';
-import { getProcessStartedAtMs, isProcessAlive } from '../src/runs/pid-probe.js';
+import { writeRegistryEntrySync } from '../src/runs/registry-io.js';
+import { readRegistryEntry, runsDirFor, RUN_REGISTRY_FORMAT, RUN_STATUS } from '@rawbox/runner/observe';
+import { DEFAULT_PRUNE_KEEP, getProcessStartedAtMs, isProcessAlive } from '@rawbox/runner';
+
+vi.mock('@clack/prompts', async () => (await import('./clack-transcript.js')).clackMock);
 
 // ---------------------------------------------------------------------------
 // End-to-end run registry lifecycle, through the real CLI wiring
@@ -26,18 +27,10 @@ const rootDir = path.join(__dirname, 'temp-runs-lifecycle-test');
 const PLUGIN_PACKAGE = '@rawbox/rawbox-plugin-default';
 const PLUGIN_DIR = path.join(repoRoot, 'packages', 'rawbox-plugin-default');
 
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 beforeEach(() => {
-  exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
-  vi.spyOn(p.log, 'error').mockImplementation((() => undefined) as never);
-  vi.spyOn(p.log, 'warn').mockImplementation((() => undefined) as never);
-  vi.spyOn(p.log, 'info').mockImplementation((() => undefined) as never);
-  vi.spyOn(p.log, 'step').mockImplementation((() => undefined) as never);
-});
-
-afterEach(() => {
-  vi.restoreAllMocks();
+  exitCode = undefined;
 });
 
 beforeAll(async () => {
@@ -96,8 +89,6 @@ describe('run registry — end-to-end lifecycle', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: lifecycle-ok-workflow
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -108,6 +99,7 @@ storage:
 steps:
   - label: sleep-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -119,8 +111,8 @@ steps:
     );
 
     const startedBefore = Date.now();
-    await runWorkflowCommand(scenario.workflowPath, { workspace: scenario.workspacePath });
-    expect(exitSpy).not.toHaveBeenCalled();
+    exitCode = await runWorkflowCommand(scenario.workflowPath, { workspace: scenario.workspacePath });
+    expect(exitCode).toBe(0);
 
     const entry = await findRegistryEntry(scenario);
     expect(entry.status).toBe(RUN_STATUS.OK);
@@ -148,7 +140,7 @@ steps:
 
   it('a run that fails a step at runtime leaves a registry entry ending "error", with no bootstrap failure involved', async () => {
     // `value-ops/echo` writing into a key whose declared `valueSizeMax` is far
-    // smaller than the echoed value fails inside `syncDbActor`'s `putSync` —
+    // smaller than the echoed value fails inside `syncDbFunc`'s `putSync` —
     // a genuine mid-run failure, resolved and running well past every
     // preflight stage, so this exercises the plain "error" status distinctly
     // from "bootstrap-failed" below.
@@ -158,8 +150,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: lifecycle-error-workflow
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -174,6 +164,7 @@ storage:
 steps:
   - label: echo-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: value-ops/echo
     inputs:
       value: echo_input
@@ -182,8 +173,8 @@ steps:
 `.trim(),
     );
 
-    await runWorkflowCommand(scenario.workflowPath, { workspace: scenario.workspacePath });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    exitCode = await runWorkflowCommand(scenario.workflowPath, { workspace: scenario.workspacePath });
+    expect(exitCode).toBe(1);
 
     const entry = await findRegistryEntry(scenario);
     expect(entry.status).toBe(RUN_STATUS.ERROR);
@@ -197,8 +188,6 @@ steps:
 kind: Workflow
 formatVersion: "1.0"
 name: lifecycle-bootstrap-failed-workflow
-plugins:
-  "rawbox-plugin-nonexistent-e2e": "file:${path.join(rootDir, 'no-such-plugin-dir')}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -206,19 +195,68 @@ storage:
 steps:
   - label: unreachable-step
     plugin: "rawbox-plugin-nonexistent-e2e"
+    specifier: "file:${path.join(rootDir, 'no-such-plugin-dir')}"
     operation: whatever/op
     inputs: {}
 `.trim(),
     );
 
-    await runWorkflowCommand(scenario.workflowPath, {
+    exitCode = await runWorkflowCommand(scenario.workflowPath, {
       workspace: scenario.workspacePath,
       setup: false,
     });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(exitCode).toBe(1);
 
     const entry = await findRegistryEntry(scenario);
     expect(entry.status).toBe(RUN_STATUS.BOOTSTRAP_FAILED);
     expect(entry.error).toBeDefined();
+  }, 60_000);
+
+  it('a workspace document that does not load prunes none of its earlier runs', async () => {
+    // Its own `logs.prune:` is unknown; the built-in default could delete
+    // runs that document keeps.
+    const scenario = await makeScenario(
+      'lifecycle-broken-workspace',
+      `
+kind: Workflow
+formatVersion: "1.0"
+name: lifecycle-broken-workspace-workflow
+storage:
+  defaultStrategy:
+    name: lmdb-kv
+    valueSizeMax: 1900
+steps:
+  - label: sleep-step
+    plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
+    operation: time/sleep
+    inputs: {}
+`.trim(),
+    );
+    await fs.writeFile(scenario.workspacePath, 'kind: Workspace\nname: [unterminated\n', 'utf-8');
+    // An unloadable document resolves its target folder to its own directory.
+    const runsDir = runsDirFor(scenario.directory);
+    const earlierRunIdList = Array.from({ length: DEFAULT_PRUNE_KEEP + 3 }, (_, index) => `run-earlier-${index}`);
+    for (const [index, runId] of earlierRunIdList.entries()) {
+      writeRegistryEntrySync(path.join(runsDir, `${runId}.json`), {
+        format: RUN_REGISTRY_FORMAT,
+        run_id: runId,
+        workspace: 'lifecycle-broken-workspace',
+        workflow: 'wf',
+        pid: process.pid,
+        pid_started_at: 0,
+        started_at: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+        log_path: path.join(runsDir, `${runId}.ndjson`),
+        error_log_path: path.join(runsDir, `${runId}.error.ndjson`),
+        status: RUN_STATUS.OK,
+      });
+    }
+
+    exitCode = await runWorkflowCommand(scenario.workflowPath, { workspace: scenario.workspacePath, setup: false });
+
+    const remaining = await fs.readdir(runsDir);
+    for (const runId of earlierRunIdList) {
+      expect(remaining).toContain(`${runId}.json`);
+    }
   }, 60_000);
 });

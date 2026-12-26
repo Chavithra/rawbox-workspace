@@ -12,8 +12,4 @@ export {
 export {
   OperationDefinition,
 } from './definition/operation-definition.js';
-export {
-  OperationDefinitionCache,
-  loadOperationDefinition,
-  OperationDynamicCaller,
-} from './definition/operation-definition-cache.js';
+export { loadOperationDefinition } from './definition/load-operation-definition.js';

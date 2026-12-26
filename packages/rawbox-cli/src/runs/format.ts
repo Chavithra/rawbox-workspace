@@ -5,29 +5,29 @@
  * commands render registry entries and log summaries, never a `RunEvent`.
  */
 
+import { stripVTControlCharacters } from 'node:util';
+
 import pc from 'picocolors';
 
-import { DISPLAY_STATUS, type DisplayStatus } from './types.js';
+import { DISPLAY_STATUS, formatDurationMs, type DisplayStatus } from '@rawbox/runner/observe';
 
-/** `123ms`, `45s`, `12m`, `3h`, `2d` — one unit, no fractional composition. */
-export function formatDurationMs(ms: number): string {
-  if (ms < 1000) {
-    return `${ms}ms`;
+/** `512B`, `1.5KB`, `3.0MB` — one decimal above a kilobyte, capped at megabytes. */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes}B`;
   }
-  const totalSeconds = Math.floor(ms / 1000);
-  if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)}KB`;
   }
-  const totalMinutes = Math.floor(totalSeconds / 60);
-  if (totalMinutes < 60) {
-    return `${totalMinutes}m`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+/** Formats a run's step counts as `ok/total`, or `-` when either count is absent. */
+export function stepsCell(okCount: number | undefined, total: number | undefined): string {
+  if (okCount === undefined || total === undefined) {
+    return '-';
   }
-  const totalHours = Math.floor(totalMinutes / 60);
-  if (totalHours < 24) {
-    return `${totalHours}h`;
-  }
-  const totalDays = Math.floor(totalHours / 24);
-  return `${totalDays}d`;
+  return `${okCount}/${total}`;
 }
 
 /** How long ago `sinceIso` was, rendered with {@link formatDurationMs}. `?` for an unparseable instant. */
@@ -71,15 +71,15 @@ export function renderTable(rows: readonly (readonly string[])[]): string {
   if (rows.length === 0) {
     return '';
   }
-  const columnCount = rows[0]!.length;
+  const columnCount = Math.max(...rows.map((row) => row.length));
   const widthList = Array.from({ length: columnCount }, (_unused, columnIndex) =>
-    Math.max(...rows.map((row) => stripAnsi(row[columnIndex] ?? '').length)),
+    Math.max(...rows.map((row) => stripVTControlCharacters(row[columnIndex] ?? '').length)),
   );
 
   return rows
     .map((row) =>
       row
-        .map((cell, columnIndex) => padCell(cell, widthList[columnIndex]!))
+        .map((cell, columnIndex) => padCell(cell, widthList[columnIndex] ?? 0))
         .join('  ')
         .trimEnd(),
     )
@@ -88,13 +88,6 @@ export function renderTable(rows: readonly (readonly string[])[]): string {
 
 /** Right-pads `cell` to `width`, accounting for ANSI escape codes that add no visible width. */
 function padCell(cell: string, width: number): string {
-  const visibleLength = stripAnsi(cell).length;
+  const visibleLength = stripVTControlCharacters(cell).length;
   return cell + ' '.repeat(Math.max(0, width - visibleLength));
-}
-
-// eslint-disable-next-line no-control-regex
-const ANSI_PATTERN = /\x1b\[[0-9;]*m/g;
-
-function stripAnsi(text: string): string {
-  return text.replace(ANSI_PATTERN, '');
 }

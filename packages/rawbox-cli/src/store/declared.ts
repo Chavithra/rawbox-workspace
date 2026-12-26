@@ -43,9 +43,9 @@ import {
 } from '@rawbox/runner';
 import type { BoxStrategy } from '@rawbox/store';
 
-export type DeclaredSource = 'declared' | 'bound';
+type DeclaredSource = 'declared' | 'bound';
 
-export interface DeclaredKeyInfo {
+interface DeclaredKeyInfo {
   readonly key: string;
   readonly strategy: BoxStrategy;
   readonly source: DeclaredSource;
@@ -94,7 +94,7 @@ export async function buildDeclaredIndex(
       // would then show as "declared but absent" for as long as this workflow
       // merely reads it. The owning workflow contributes it to the index from
       // its own entry, which is where it actually lives.
-      if (entry.workflow !== undefined) continue;
+      if (entry.owner !== undefined) continue;
 
       perKey.set(entry.key, {
         key: entry.key,

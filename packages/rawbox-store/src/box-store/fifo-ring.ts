@@ -97,22 +97,10 @@ export function parseDerivedFifoKey(dbiKey: string): DerivedFifoKey | undefined 
     return undefined;
   }
 
-  const key = match[1];
-
-  if (key === undefined) {
-    return undefined;
-  }
-
-  const cursor = match[2];
+  const [, key = '', cursor, index = ''] = match;
 
   if (cursor === 'head' || cursor === 'tail') {
     return { kind: cursor, key };
-  }
-
-  const index = match[3];
-
-  if (index === undefined) {
-    return undefined;
   }
 
   return { kind: 'data', key, index: Number(index) };

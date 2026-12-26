@@ -3,9 +3,15 @@ import { Packr } from 'msgpackr';
 import { ok, err, type Result } from 'neverthrow';
 
 import { type Box, type BoxLocation } from '../box.js';
-import { measureValueSize } from '../box-size.js';
+import { errorMessage } from '../error-message.js';
 import { descriptorFor } from '../strategy/descriptor.js';
 import { type BoxStore, type BoxTransactionBatch } from './box-store.js';
+import {
+  checkValueSize,
+  isPgStrategy,
+  type PgBoxTarget,
+  type PgStrategy,
+} from './store-guards.js';
 
 export interface PgQueryResult<
   TRow extends Record<string, unknown> = Record<string, unknown>,
@@ -34,10 +40,6 @@ export interface PgPool {
 const PG_SCHEMA_LOCK_ID = 729269;
 const PG_HASH_PARTITION_COUNT = 16;
 
-function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
 const pgPackr = new Packr({ copyBuffers: true });
 
 export function encodePgValue(content: unknown): Result<Buffer, string> {
@@ -60,7 +62,7 @@ export function decodePgValue(raw: Uint8Array): Result<unknown, string> {
 
 export function wrongPgStrategyMessage(
   key: string,
-  expectedStrategy: 'pg-kv' | 'pg-fifo',
+  expectedStrategy: PgStrategy['name'],
   foundStrategy: string,
 ): string {
   return (
@@ -76,24 +78,6 @@ function unsupportedStrategyError(strategyName: string): string {
     `Unsupported strategy: '${strategyName}' — BoxStorePg routes 'pg-kv' and 'pg-fifo' only. ` +
     `Open a store for that backend, or declare a PostgreSQL strategy for this key.`
   );
-}
-
-function checkValueSize(
-  content: unknown,
-  valueSizeMax: number,
-  key: string,
-): Result<void, string> {
-  const sizeResult = measureValueSize(content);
-  if (sizeResult.isErr()) {
-    return err(sizeResult.error);
-  }
-  const size = sizeResult.value;
-  if (size > valueSizeMax) {
-    return err(
-      `Value for key '${key}' exceeds valueSizeMax: ${size} bytes encoded, limit ${valueSizeMax}`,
-    );
-  }
-  return ok();
 }
 
 /**
@@ -113,12 +97,24 @@ export function validatePgConnectionString(connection: string): Result<string, s
   return ok(connection);
 }
 
+async function rollbackQuietly(client: PgPoolClient): Promise<void> {
+  try {
+    await client.query('ROLLBACK');
+  } catch {
+    // The failure being rolled back is the one worth reporting.
+  }
+}
+
 /**
- * Bootstraps the partitioned `rawbox_boxes` and `rawbox_fifo_items` schema
- * idempotently using an advisory transaction lock so concurrent runners on a
- * fresh database do not race on DDL.
+ * Runs `body` inside one transaction on one client. Commits when it answers
+ * `Ok`; rolls back when it answers `Err`, which is returned unchanged, or when
+ * a statement throws, which is reported under `failureLabel`.
  */
-export async function ensurePgSchema(pool: PgPool): Promise<Result<void, string>> {
+async function runPgTransaction<TValue>(
+  pool: PgPool,
+  failureLabel: string,
+  body: (client: PgPoolClient) => Promise<Result<TValue, string>>,
+): Promise<Result<TValue, string>> {
   let client: PgPoolClient;
   try {
     client = await pool.connect();
@@ -128,6 +124,28 @@ export async function ensurePgSchema(pool: PgPool): Promise<Result<void, string>
 
   try {
     await client.query('BEGIN');
+    const result = await body(client);
+    if (result.isErr()) {
+      await rollbackQuietly(client);
+      return result;
+    }
+    await client.query('COMMIT');
+    return result;
+  } catch (e: unknown) {
+    await rollbackQuietly(client);
+    return err(`${failureLabel}: ${errorMessage(e)}`);
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Bootstraps the partitioned `rawbox_boxes` and `rawbox_fifo_items` schema
+ * idempotently using an advisory transaction lock so concurrent runners on a
+ * fresh database do not race on DDL.
+ */
+export async function ensurePgSchema(pool: PgPool): Promise<Result<void, string>> {
+  return runPgTransaction(pool, 'PostgreSQL schema initialization failed', async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(${PG_SCHEMA_LOCK_ID})`);
 
     await client.query(`
@@ -176,19 +194,36 @@ export async function ensurePgSchema(pool: PgPool): Promise<Result<void, string>
       `);
     }
 
-    await client.query('COMMIT');
     return ok();
-  } catch (e: unknown) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      // Ignore rollback failures after connection error.
-    }
-    return err(`PostgreSQL schema initialization failed: ${errorMessage(e)}`);
-  } finally {
-    client.release();
-  }
+  });
 }
+
+/** `pg` takes mutable parameter lists, so each call hands it a copy. */
+function toPgPool(pool: Pool): PgPool {
+  return {
+    query: <TRow extends Record<string, unknown>>(text: string, values?: readonly unknown[]) =>
+      pool.query<TRow>(text, values && [...values]),
+    async connect(): Promise<PgPoolClient> {
+      const client = await pool.connect();
+      return {
+        query: <TRow extends Record<string, unknown>>(text: string, values?: readonly unknown[]) =>
+          client.query<TRow>(text, values && [...values]),
+        release: (e) => client.release(e),
+      };
+    },
+    end: () => pool.end(),
+  };
+}
+
+/** A pool for one connection string, and whether its opener also wants it ended. */
+export interface PgPoolHandle {
+  readonly pool: PgPool;
+  /** `true` when {@link PgPoolCache.closeAll} ends the pool. */
+  readonly isOwned: boolean;
+}
+
+/** Supplies the pool of a connection string. It need not connect yet. */
+export type PgPoolOpener = (connection: string) => PgPoolHandle;
 
 /**
  * Pools PostgreSQL connections per connection URL for one workflow run or CLI
@@ -197,7 +232,11 @@ export async function ensurePgSchema(pool: PgPool): Promise<Result<void, string>
 export class PgPoolCache {
   private static readonly testPools = new Map<string, PgPool>();
 
-  /** Registers an external/in-memory pool (e.g. PGlite) for a connection string during tests. */
+  /**
+   * Registers an external/in-memory pool (e.g. PGlite) for a connection string
+   * during tests. For code that builds its own `PgPoolCache`; a caller that
+   * holds the cache passes a {@link PgPoolOpener} instead.
+   */
   public static registerTestPool(connection: string, pool: PgPool): void {
     PgPoolCache.testPools.set(connection, pool);
   }
@@ -207,27 +246,10 @@ export class PgPoolCache {
     PgPoolCache.testPools.delete(connection);
   }
 
-  private readonly poolMap = new Map<string, { pool: PgPool; isOwned: boolean }>();
-
-  public async getOrCreatePool(connection: string): Promise<Result<PgPool, string>> {
-    const validResult = validatePgConnectionString(connection);
-    if (validResult.isErr()) {
-      return err(validResult.error);
-    }
-
-    const cached = this.poolMap.get(connection);
-    if (cached !== undefined) {
-      return ok(cached.pool);
-    }
-
+  private static openDefaultPool(this: void, connection: string): PgPoolHandle {
     const testPool = PgPoolCache.testPools.get(connection);
     if (testPool !== undefined) {
-      const schemaResult = await ensurePgSchema(testPool);
-      if (schemaResult.isErr()) {
-        return err(schemaResult.error);
-      }
-      this.poolMap.set(connection, { pool: testPool, isOwned: false });
-      return ok(testPool);
+      return { pool: testPool, isOwned: false };
     }
 
     const pgPool = new Pool({
@@ -239,55 +261,177 @@ export class PgPoolCache {
     pgPool.on('error', () => {
       // Prevent idle client errors from becoming uncaught EventEmitter crashes.
     });
+    return { pool: toPgPool(pgPool), isOwned: true };
+  }
 
-    const wrappedPool = pgPool as unknown as PgPool;
-    const schemaResult = await ensurePgSchema(wrappedPool);
-    if (schemaResult.isErr()) {
-      try {
-        await pgPool.end();
-      } catch {
-        // Ignore cleanup errors after connection/schema failure.
-      }
-      return err(schemaResult.error);
+  private static async endOwnedPool({ pool, isOwned }: PgPoolHandle): Promise<void> {
+    if (!isOwned) {
+      return;
+    }
+    try {
+      await pool.end();
+    } catch {
+      // Ending a pool is cleanup; never throw.
+    }
+  }
+
+  /** Holds a pool from the moment it starts opening, so no two callers open the same one. */
+  private readonly openingMap = new Map<string, Promise<Result<PgPoolHandle, string>>>();
+
+  public constructor(
+    private readonly openPool: PgPoolOpener = PgPoolCache.openDefaultPool,
+  ) {}
+
+  public async getOrCreatePool(connection: string): Promise<Result<PgPool, string>> {
+    const validResult = validatePgConnectionString(connection);
+    if (validResult.isErr()) {
+      return err(validResult.error);
     }
 
-    this.poolMap.set(connection, { pool: wrappedPool, isOwned: true });
-    return ok(wrappedPool);
+    let opening = this.openingMap.get(connection);
+    if (opening === undefined) {
+      opening = this.openWithSchema(connection);
+      this.openingMap.set(connection, opening);
+    }
+
+    const handleResult = await opening;
+    if (handleResult.isErr() && this.openingMap.get(connection) === opening) {
+      this.openingMap.delete(connection);
+    }
+    return handleResult.map(({ pool }) => pool);
+  }
+
+  private async openWithSchema(connection: string): Promise<Result<PgPoolHandle, string>> {
+    let handle: PgPoolHandle;
+    try {
+      handle = this.openPool(connection);
+    } catch (e: unknown) {
+      return err(`PostgreSQL connection failed: ${errorMessage(e)}`);
+    }
+
+    const schemaResult = await ensurePgSchema(handle.pool);
+    if (schemaResult.isErr()) {
+      await PgPoolCache.endOwnedPool(handle);
+      return err(schemaResult.error);
+    }
+    return ok(handle);
   }
 
   public async closeAll(): Promise<void> {
-    const entries = [...this.poolMap.values()];
-    this.poolMap.clear();
-    for (const entry of entries) {
-      if (!entry.isOwned) {
-        continue;
-      }
-      try {
-        await entry.pool.end();
-      } catch {
-        // Closing is cleanup; never throw.
+    const openingList = [...this.openingMap.values()];
+    this.openingMap.clear();
+    for (const opening of openingList) {
+      const handleResult = await opening;
+      if (handleResult.isOk()) {
+        await PgPoolCache.endOwnedPool(handleResult.value);
       }
     }
   }
 }
 
 interface PreparedPut {
-  readonly box: Box<unknown>;
+  readonly target: PgBoxTarget;
   readonly encoded: Buffer;
 }
 
-interface BoxMetaRow extends Record<string, unknown> {
+interface PreparedGet {
+  readonly name: string;
+  readonly target: PgBoxTarget;
+}
+
+interface PreparedBatch {
+  readonly putList: readonly PreparedPut[];
+  readonly getList: readonly PreparedGet[];
+}
+
+/**
+ * What a box's locked row says, plus the effects of the batch so far. Only this
+ * transaction can change the row, so it is read once and then kept up to date
+ * by {@link planPut} and {@link planGet}.
+ */
+interface BoxState {
+  readonly strategy: string;
+  readonly fifoDepth: number;
+}
+
+interface BoxStateRow extends Record<string, unknown> {
+  readonly workflow: string;
+  readonly key: string;
   readonly strategy: string;
   readonly fifo_depth: number | string;
 }
 
-interface BoxKvRow extends Record<string, unknown> {
-  readonly strategy: string;
+interface KvPayloadRow extends Record<string, unknown> {
   readonly kv_payload: Uint8Array | null;
 }
 
 interface FifoPayloadRow extends Record<string, unknown> {
   readonly payload: Uint8Array;
+}
+
+type BoxAddress = Pick<PgBoxTarget, 'workflow' | 'key'>;
+
+function boxIdOf({ workflow, key }: BoxAddress): string {
+  return `${workflow}\u0000${key}`;
+}
+
+/** Not `localeCompare`: its order follows the host's locale, and hosts must agree. */
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * The distinct boxes of `targetList` by workflow, then key: the order every
+ * transaction creates rows in. A box named twice keeps its first strategy.
+ */
+function sortedDistinctTargets(targetList: readonly PgBoxTarget[]): PgBoxTarget[] {
+  const targetById = new Map<string, PgBoxTarget>();
+  for (const target of targetList) {
+    const id = boxIdOf(target);
+    if (!targetById.has(id)) {
+      targetById.set(id, target);
+    }
+  }
+  return [...targetById.values()].sort(
+    (a, b) => compareCodeUnits(a.workflow, b.workflow) || compareCodeUnits(a.key, b.key),
+  );
+}
+
+/** The state a put leaves its box in, or why the box cannot take it. */
+function planPut(
+  { key, strategy }: PgBoxTarget,
+  state: BoxState | undefined,
+): Result<BoxState, string> {
+  if (state !== undefined && state.strategy !== strategy.name) {
+    return err(wrongPgStrategyMessage(key, strategy.name, state.strategy));
+  }
+  if (strategy.name === 'pg-kv') {
+    return ok({ strategy: strategy.name, fifoDepth: 0 });
+  }
+
+  const fifoDepth = state?.fifoDepth ?? 0;
+  return fifoDepth < strategy.queueSizeMax
+    ? ok({ strategy: strategy.name, fifoDepth: fifoDepth + 1 })
+    : err(`Queue is full '${strategy.name}'`);
+}
+
+/** The state a get leaves its box in, or why there is nothing to read. */
+function planGet(
+  { key, strategy }: PgBoxTarget,
+  state: BoxState | undefined,
+): Result<BoxState, string> {
+  if (state === undefined) {
+    return err(descriptorFor(strategy).emptyReadMessage);
+  }
+  if (state.strategy !== strategy.name) {
+    return err(wrongPgStrategyMessage(key, strategy.name, state.strategy));
+  }
+  if (strategy.name === 'pg-kv') {
+    return ok(state);
+  }
+  return state.fifoDepth > 0
+    ? ok({ ...state, fifoDepth: state.fifoDepth - 1 })
+    : err(descriptorFor(strategy).emptyReadMessage);
 }
 
 export class BoxStorePg implements BoxStore {
@@ -324,289 +468,364 @@ export class BoxStorePg implements BoxStore {
     return ok();
   }
 
+  /**
+   * Checks and encodes the whole batch, takes every lock it needs, then applies
+   * puts and gets in order against the state those locks protect.
+   */
   public async transact(
     batch: BoxTransactionBatch,
   ): Promise<Result<Record<string, unknown>, string>> {
-    const puts = batch.puts ?? [];
-    const getEntries = Object.entries(batch.gets ?? {});
+    const preparedResult = this.prepareBatch(batch);
+    if (preparedResult.isErr()) {
+      return err(preparedResult.error);
+    }
 
-    if (puts.length === 0 && getEntries.length === 0) {
+    const { putList, getList } = preparedResult.value;
+    if (putList.length === 0 && getList.length === 0 && batch.afterGets === undefined) {
       return ok({});
     }
 
-    // Stage 1: Client preflight (zero DB round trips on malformed inputs)
-    const preparedPuts: PreparedPut[] = [];
-    for (const box of puts) {
-      if (box.location.workspace !== this.workspace) {
-        return err(
-          `Workspace mismatch: store is for '${this.workspace}', box location specifies '${box.location.workspace}'`,
-        );
+    return runPgTransaction(this.pool, 'PostgreSQL transaction failed', async (client) => {
+      const putTargetList = putList.map(({ target }) => target);
+      const getTargetList = getList.map(({ target }) => target);
+
+      await this.createMissingRows(client, sortedDistinctTargets(putTargetList));
+      const stateById = await this.lockBoxes(
+        client,
+        sortedDistinctTargets([...putTargetList, ...getTargetList]),
+      );
+
+      const putResult = await this.applyPuts(client, putList, stateById);
+      if (putResult.isErr()) {
+        return err(putResult.error);
+      }
+      const getResult = await this.applyGets(client, getList, stateById);
+      if (getResult.isErr()) {
+        return err(getResult.error);
       }
 
-      const { strategy, key } = box.location;
-      if (strategy.name !== 'pg-kv' && strategy.name !== 'pg-fifo') {
-        return err(unsupportedStrategyError(strategy.name));
+      const afterGetsResult = await this.applyAfterGets(
+        client,
+        batch.afterGets,
+        getResult.value,
+        stateById,
+      );
+      if (afterGetsResult.isErr()) {
+        return err(afterGetsResult.error);
       }
 
-      const sizeResult = checkValueSize(box.content, strategy.valueSizeMax, key);
-      if (sizeResult.isErr()) {
-        return err(sizeResult.error);
-      }
-
-      const encodedResult = encodePgValue(box.content);
-      if (encodedResult.isErr()) {
-        return err(encodedResult.error);
-      }
-
-      preparedPuts.push({ box, encoded: encodedResult.value });
-    }
-
-    for (const [, loc] of getEntries) {
-      if (loc.workspace !== this.workspace) {
-        return err(
-          `Workspace mismatch: store is for '${this.workspace}', box location specifies '${loc.workspace}'`,
-        );
-      }
-      if (loc.strategy.name !== 'pg-kv' && loc.strategy.name !== 'pg-fifo') {
-        return err(unsupportedStrategyError(loc.strategy.name));
-      }
-    }
-
-    // Collect distinct target keys in deterministic order for deadlock-free row locking
-    const lockTargetMap = new Map<string, { workflow: string; key: string }>();
-    for (const { box } of preparedPuts) {
-      const id = `${box.location.workflow}\u0000${box.location.key}`;
-      lockTargetMap.set(id, {
-        workflow: box.location.workflow,
-        key: box.location.key,
-      });
-    }
-    for (const [, loc] of getEntries) {
-      const id = `${loc.workflow}\u0000${loc.key}`;
-      lockTargetMap.set(id, { workflow: loc.workflow, key: loc.key });
-    }
-    const sortedTargets = [...lockTargetMap.values()].sort((a, b) => {
-      const wfCmp = a.workflow.localeCompare(b.workflow);
-      return wfCmp !== 0 ? wfCmp : a.key.localeCompare(b.key);
-    });
-
-    // Stage 2: Native ACID PostgreSQL transaction
-    let client: PgPoolClient;
-    try {
-      client = await this.pool.connect();
-    } catch (e: unknown) {
-      return err(`PostgreSQL connection failed: ${errorMessage(e)}`);
-    }
-
-    const abortTx = async (reason: string): Promise<Result<Record<string, unknown>, string>> => {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // Ignore rollback failure when already aborting.
-      }
-      return err(reason);
-    };
-
-    try {
-      await client.query('BEGIN');
-
-      if (sortedTargets.length > 0) {
-        await client.query(
-          `SELECT b.workflow, b.key
-           FROM rawbox_boxes AS b
-           JOIN UNNEST($2::text[], $3::text[]) AS t(workflow, key)
-             ON b.workspace = $1 AND b.workflow = t.workflow AND b.key = t.key
-           ORDER BY b.workflow ASC, b.key ASC
-           FOR UPDATE`,
-          [
-            this.workspace,
-            sortedTargets.map((t) => t.workflow),
-            sortedTargets.map((t) => t.key),
-          ],
-        );
-      }
-
-      let hasMutations = false;
-
-      for (const { box, encoded } of preparedPuts) {
-        const { workflow, key, strategy } = box.location;
-
-        if (strategy.name === 'pg-kv') {
-          const existingRes = await client.query<BoxMetaRow>(
-            `SELECT strategy, fifo_depth
-             FROM rawbox_boxes
-             WHERE workspace = $1 AND workflow = $2 AND key = $3
-             FOR UPDATE`,
-            [this.workspace, workflow, key],
-          );
-
-          const existing = existingRes.rows[0];
-          if (existing !== undefined && existing.strategy !== 'pg-kv') {
-            return await abortTx(wrongPgStrategyMessage(key, 'pg-kv', existing.strategy));
-          }
-
-          await client.query(
-            `INSERT INTO rawbox_boxes (workspace, workflow, key, strategy, kv_payload, fifo_depth, updated_at)
-             VALUES ($1, $2, $3, 'pg-kv', $4, 0, now())
-             ON CONFLICT (workspace, workflow, key)
-             DO UPDATE SET
-               kv_payload = EXCLUDED.kv_payload,
-               updated_at = now()`,
-            [this.workspace, workflow, key, encoded],
-          );
-          hasMutations = true;
-          continue;
-        }
-
-        if (strategy.name === 'pg-fifo') {
-          const existingRes = await client.query<BoxMetaRow>(
-            `SELECT strategy, fifo_depth
-             FROM rawbox_boxes
-             WHERE workspace = $1 AND workflow = $2 AND key = $3
-             FOR UPDATE`,
-            [this.workspace, workflow, key],
-          );
-
-          const existing = existingRes.rows[0];
-          if (existing !== undefined && existing.strategy !== 'pg-fifo') {
-            return await abortTx(wrongPgStrategyMessage(key, 'pg-fifo', existing.strategy));
-          }
-
-          const currentDepth = existing !== undefined ? Number(existing.fifo_depth) : 0;
-          if (currentDepth >= strategy.queueSizeMax) {
-            return await abortTx(`Queue is full '${strategy.name}'`);
-          }
-
-          const nextDepth = currentDepth + 1;
-          await client.query(
-            `INSERT INTO rawbox_boxes (workspace, workflow, key, strategy, kv_payload, fifo_depth, updated_at)
-             VALUES ($1, $2, $3, 'pg-fifo', NULL, $4, now())
-             ON CONFLICT (workspace, workflow, key)
-             DO UPDATE SET
-               fifo_depth = EXCLUDED.fifo_depth,
-               updated_at = now()`,
-            [this.workspace, workflow, key, nextDepth],
-          );
-
-          await client.query(
-            `INSERT INTO rawbox_fifo_items (workspace, workflow, key, payload)
-             VALUES ($1, $2, $3, $4)`,
-            [this.workspace, workflow, key, encoded],
-          );
-          hasMutations = true;
-        }
-      }
-
-      const outputRecord: Record<string, unknown> = {};
-
-      for (const [inputKey, loc] of getEntries) {
-        const { workflow, key, strategy } = loc;
-
-        if (strategy.name === 'pg-kv') {
-          const readRes = await client.query<BoxKvRow>(
-            `SELECT strategy, kv_payload
-             FROM rawbox_boxes
-             WHERE workspace = $1 AND workflow = $2 AND key = $3
-             FOR UPDATE`,
-            [this.workspace, workflow, key],
-          );
-
-          const row = readRes.rows[0];
-          if (row === undefined) {
-            return await abortTx(descriptorFor(strategy).emptyReadMessage);
-          }
-
-          if (row.strategy !== 'pg-kv') {
-            return await abortTx(wrongPgStrategyMessage(key, 'pg-kv', row.strategy));
-          }
-
-          if (row.kv_payload === null) {
-            return await abortTx(descriptorFor(strategy).emptyReadMessage);
-          }
-
-          const decoded = decodePgValue(row.kv_payload);
-          if (decoded.isErr()) {
-            return await abortTx(decoded.error);
-          }
-
-          outputRecord[inputKey] = decoded.value;
-          continue;
-        }
-
-        if (strategy.name === 'pg-fifo') {
-          const metaRes = await client.query<BoxMetaRow>(
-            `SELECT strategy, fifo_depth
-             FROM rawbox_boxes
-             WHERE workspace = $1 AND workflow = $2 AND key = $3
-             FOR UPDATE`,
-            [this.workspace, workflow, key],
-          );
-
-          const meta = metaRes.rows[0];
-          if (meta !== undefined && meta.strategy !== 'pg-fifo') {
-            return await abortTx(wrongPgStrategyMessage(key, 'pg-fifo', meta.strategy));
-          }
-
-          const currentDepth = meta !== undefined ? Number(meta.fifo_depth) : 0;
-          if (currentDepth <= 0) {
-            return await abortTx(descriptorFor(strategy).emptyReadMessage);
-          }
-
-          const popRes = await client.query<FifoPayloadRow>(
-            `DELETE FROM rawbox_fifo_items
-             WHERE workspace = $1 AND workflow = $2
-               AND id = (
-                 SELECT id
-                 FROM rawbox_fifo_items
-                 WHERE workspace = $1 AND workflow = $2 AND key = $3
-                 ORDER BY id ASC
-                 LIMIT 1
-               )
-             RETURNING payload`,
-            [this.workspace, workflow, key],
-          );
-
-          const popped = popRes.rows[0];
-          if (popped === undefined) {
-            return await abortTx(descriptorFor(strategy).emptyReadMessage);
-          }
-
-          await client.query(
-            `UPDATE rawbox_boxes
-             SET fifo_depth = fifo_depth - 1,
-                 updated_at = now()
-             WHERE workspace = $1 AND workflow = $2 AND key = $3`,
-            [this.workspace, workflow, key],
-          );
-
-          const decoded = decodePgValue(popped.payload);
-          if (decoded.isErr()) {
-            return await abortTx(decoded.error);
-          }
-
-          outputRecord[inputKey] = decoded.value;
-          hasMutations = true;
-        }
-      }
-
-      if (hasMutations) {
+      const isMutation =
+        putList.length > 0 ||
+        afterGetsResult.value ||
+        getTargetList.some(({ strategy }) => strategy.name === 'pg-fifo');
+      if (isMutation) {
         await client.query(
           `SELECT pg_notify('rawbox_store', $1)`,
           [JSON.stringify({ workspace: this.workspace })],
         );
       }
+      return ok(getResult.value);
+    });
+  }
 
-      await client.query('COMMIT');
-      return ok(outputRecord);
-    } catch (e: unknown) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // Ignore rollback failure.
-      }
-      return err(`PostgreSQL transaction failed: ${errorMessage(e)}`);
-    } finally {
-      client.release();
+  private async applyAfterGets(
+    client: PgPoolClient,
+    afterGets: BoxTransactionBatch['afterGets'],
+    got: Readonly<Record<string, unknown>>,
+    stateById: Map<string, BoxState>,
+  ): Promise<Result<boolean, string>> {
+    if (afterGets === undefined) {
+      return ok(false);
     }
+    const postPutListResult = this.preparePuts(afterGets(got));
+    if (postPutListResult.isErr()) {
+      return err(postPutListResult.error);
+    }
+    const postPutList = postPutListResult.value;
+    if (postPutList.length === 0) {
+      return ok(false);
+    }
+    const missingPostTargets = sortedDistinctTargets(
+      postPutList
+        .map(({ target }) => target)
+        .filter((target) => !stateById.has(boxIdOf(target))),
+    );
+    if (missingPostTargets.length > 0) {
+      await this.createMissingRows(client, missingPostTargets);
+      const postStateById = await this.lockBoxes(client, missingPostTargets);
+      for (const [id, state] of postStateById) {
+        stateById.set(id, state);
+      }
+    }
+    const postPutResult = await this.applyPuts(client, postPutList, stateById);
+    return postPutResult.isErr() ? err(postPutResult.error) : ok(true);
+  }
+
+  /** Everything that can be refused without a round trip. */
+  private prepareBatch(batch: BoxTransactionBatch): Result<PreparedBatch, string> {
+    const putListResult = this.preparePuts(batch.puts ?? []);
+    if (putListResult.isErr()) {
+      return err(putListResult.error);
+    }
+
+    const getList: PreparedGet[] = [];
+    for (const [name, location] of Object.entries(batch.gets ?? {})) {
+      const targetResult = this.targetOf(location);
+      if (targetResult.isErr()) {
+        return err(targetResult.error);
+      }
+      getList.push({ name, target: targetResult.value });
+    }
+
+    return ok({ putList: putListResult.value, getList });
+  }
+
+  private preparePuts(puts: readonly Box<unknown>[]): Result<PreparedPut[], string> {
+    const putList: PreparedPut[] = [];
+    for (const { location, content } of puts) {
+      const putResult = this.targetOf(location).andThen((target) =>
+        checkValueSize(content, target.strategy.valueSizeMax, target.key)
+          .andThen(() => encodePgValue(content))
+          .map((encoded) => ({ target, encoded })),
+      );
+      if (putResult.isErr()) {
+        return err(putResult.error);
+      }
+      putList.push(putResult.value);
+    }
+    return ok(putList);
+  }
+
+  private targetOf(location: BoxLocation): Result<PgBoxTarget, string> {
+    const { workspace, workflow, key, strategy } = location;
+    if (workspace !== this.workspace) {
+      return err(
+        `Workspace mismatch: store is for '${this.workspace}', box location specifies '${workspace}'`,
+      );
+    }
+    return isPgStrategy(strategy)
+      ? ok({ workflow, key, strategy })
+      : err(unsupportedStrategyError(strategy.name));
+  }
+
+  /**
+   * `FOR UPDATE` only locks rows that exist, so a key's first write would
+   * otherwise race another transaction's first write. Every put target gets
+   * its row up front (rolled back with the transaction if it aborts); a
+   * concurrent insert of the same key waits here on the unique index.
+   *
+   * Runs before any `FOR UPDATE`: a transaction waiting here holds nothing but
+   * rows it created itself, which no other transaction's `FOR UPDATE` can see.
+   */
+  private async createMissingRows(
+    client: PgPoolClient,
+    targetList: readonly PgBoxTarget[],
+  ): Promise<void> {
+    for (const { workflow, key, strategy } of targetList) {
+      await client.query(
+        `INSERT INTO rawbox_boxes (workspace, workflow, key, strategy, kv_payload, fifo_depth, updated_at)
+         VALUES ($1, $2, $3, $4, NULL, 0, now())
+         ON CONFLICT (workspace, workflow, key) DO NOTHING`,
+        [this.workspace, workflow, key, strategy.name],
+      );
+    }
+  }
+
+  /**
+   * Locks every box of the batch that has a row, and returns what each holds.
+   *
+   * A `FOR UPDATE` that waited returns the newest version of the rows it knew,
+   * but not rows committed since it began. Boxes it did not find are therefore
+   * looked up again until a later look finds nothing: that one began after every
+   * other lock was held, so the batch cannot see half of another transaction.
+   *
+   * The first look takes its locks in one order for every transaction. Only a
+   * row first created during that look is locked out of turn; should two
+   * transactions then wait on each other, the server fails one of them.
+   */
+  private async lockBoxes(
+    client: PgPoolClient,
+    targetList: readonly PgBoxTarget[],
+  ): Promise<Map<string, BoxState>> {
+    const stateById = new Map<string, BoxState>();
+    let missingList = targetList;
+    let isFirstLook = true;
+
+    while (missingList.length > 0) {
+      const rowList = await this.lockRows(client, missingList);
+      for (const row of rowList) {
+        stateById.set(boxIdOf(row), {
+          strategy: row.strategy,
+          fifoDepth: Number(row.fifo_depth),
+        });
+      }
+      if (rowList.length === 0 && !isFirstLook) {
+        break;
+      }
+      missingList = missingList.filter((target) => !stateById.has(boxIdOf(target)));
+      isFirstLook = false;
+    }
+
+    return stateById;
+  }
+
+  /** One statement, so the server takes the locks in its own `ORDER BY` order. */
+  private async lockRows(
+    client: PgPoolClient,
+    targetList: readonly PgBoxTarget[],
+  ): Promise<readonly BoxStateRow[]> {
+    const result = await client.query<BoxStateRow>(
+      `SELECT b.workflow, b.key, b.strategy, b.fifo_depth
+       FROM rawbox_boxes AS b
+       JOIN UNNEST($2::text[], $3::text[]) AS t(workflow, key)
+         ON b.workspace = $1 AND b.workflow = t.workflow AND b.key = t.key
+       ORDER BY b.workflow ASC, b.key ASC
+       FOR UPDATE`,
+      [
+        this.workspace,
+        targetList.map(({ workflow }) => workflow),
+        targetList.map(({ key }) => key),
+      ],
+    );
+    return result.rows;
+  }
+
+  private async applyPuts(
+    client: PgPoolClient,
+    putList: readonly PreparedPut[],
+    stateById: Map<string, BoxState>,
+  ): Promise<Result<void, string>> {
+    for (const { target, encoded } of putList) {
+      const id = boxIdOf(target);
+      const planResult = planPut(target, stateById.get(id));
+      if (planResult.isErr()) {
+        return err(planResult.error);
+      }
+
+      if (target.strategy.name === 'pg-kv') {
+        await this.writeCell(client, target, encoded);
+      } else {
+        await this.pushEntry(client, target, encoded);
+      }
+      stateById.set(id, planResult.value);
+    }
+    return ok();
+  }
+
+  private async applyGets(
+    client: PgPoolClient,
+    getList: readonly PreparedGet[],
+    stateById: Map<string, BoxState>,
+  ): Promise<Result<Record<string, unknown>, string>> {
+    const contentByName: Record<string, unknown> = {};
+
+    for (const { name, target } of getList) {
+      const id = boxIdOf(target);
+      const planResult = planGet(target, stateById.get(id));
+      if (planResult.isErr()) {
+        return err(planResult.error);
+      }
+
+      const payload =
+        target.strategy.name === 'pg-kv'
+          ? await this.readCell(client, target)
+          : await this.popEntry(client, target);
+      if (payload === undefined) {
+        return err(descriptorFor(target.strategy).emptyReadMessage);
+      }
+
+      const contentResult = decodePgValue(payload);
+      if (contentResult.isErr()) {
+        return err(contentResult.error);
+      }
+      contentByName[name] = contentResult.value;
+      stateById.set(id, planResult.value);
+    }
+
+    return ok(contentByName);
+  }
+
+  /** An upsert, because the row may have been deleted before it was locked. */
+  private async writeCell(
+    client: PgPoolClient,
+    { workflow, key }: BoxAddress,
+    encoded: Buffer,
+  ): Promise<void> {
+    await client.query(
+      `INSERT INTO rawbox_boxes (workspace, workflow, key, strategy, kv_payload, fifo_depth, updated_at)
+       VALUES ($1, $2, $3, 'pg-kv', $4, 0, now())
+       ON CONFLICT (workspace, workflow, key)
+       DO UPDATE SET
+         kv_payload = EXCLUDED.kv_payload,
+         updated_at = now()`,
+      [this.workspace, workflow, key, encoded],
+    );
+  }
+
+  private async readCell(
+    client: PgPoolClient,
+    { workflow, key }: BoxAddress,
+  ): Promise<Uint8Array | undefined> {
+    const result = await client.query<KvPayloadRow>(
+      `SELECT kv_payload
+       FROM rawbox_boxes
+       WHERE workspace = $1 AND workflow = $2 AND key = $3`,
+      [this.workspace, workflow, key],
+    );
+    return result.rows[0]?.kv_payload ?? undefined;
+  }
+
+  private async pushEntry(
+    client: PgPoolClient,
+    address: BoxAddress,
+    encoded: Buffer,
+  ): Promise<void> {
+    await this.moveFifoDepth(client, address, '+ 1');
+    await client.query(
+      `INSERT INTO rawbox_fifo_items (workspace, workflow, key, payload)
+       VALUES ($1, $2, $3, $4)`,
+      [this.workspace, address.workflow, address.key, encoded],
+    );
+  }
+
+  private async popEntry(
+    client: PgPoolClient,
+    address: BoxAddress,
+  ): Promise<Uint8Array | undefined> {
+    const result = await client.query<FifoPayloadRow>(
+      `DELETE FROM rawbox_fifo_items
+       WHERE workspace = $1 AND workflow = $2
+         AND id = (
+           SELECT id
+           FROM rawbox_fifo_items
+           WHERE workspace = $1 AND workflow = $2 AND key = $3
+           ORDER BY id ASC
+           LIMIT 1
+         )
+       RETURNING payload`,
+      [this.workspace, address.workflow, address.key],
+    );
+    const popped = result.rows[0];
+    if (popped === undefined) {
+      return undefined;
+    }
+
+    await this.moveFifoDepth(client, address, '- 1');
+    return popped.payload;
+  }
+
+  /** Relative to the row, so the counter never depends on a value read earlier. */
+  private async moveFifoDepth(
+    client: PgPoolClient,
+    { workflow, key }: BoxAddress,
+    step: '+ 1' | '- 1',
+  ): Promise<void> {
+    await client.query(
+      `UPDATE rawbox_boxes
+       SET fifo_depth = fifo_depth ${step},
+           updated_at = now()
+       WHERE workspace = $1 AND workflow = $2 AND key = $3`,
+      [this.workspace, workflow, key],
+    );
   }
 }

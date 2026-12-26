@@ -4,7 +4,11 @@ import type {
   ObjectSchemaLike,
   SpecificContractRegistry,
 } from '../../core/contracts/contract-registry-types.js';
-import type { Handler } from '../../core/definition/definition-types.js';
+import {
+  DefinitionBuilderBase,
+  type ContractHandler,
+  type ContractPath,
+} from '../../core/definition/definition-builder.js';
 import { OperationDefinition } from './operation-definition.js';
 
 /**
@@ -14,36 +18,12 @@ export class OperationDefinitionBuilder<
   TContractRecord extends ContractRecord<
     OperationContract<ObjectSchemaLike, ObjectSchemaLike, ObjectSchemaLike>
   >,
-> {
-  public constructor(private readonly contractRecord: TContractRecord) {}
-
-  public createDefinition<K extends Extract<keyof TContractRecord, string>>(
+> extends DefinitionBuilderBase<TContractRecord> {
+  public readonly createDefinition = <K extends ContractPath<TContractRecord>>(
     definitionPath: K,
-    handler: Handler<
-      TContractRecord[K]['errorSchema'],
-      TContractRecord[K]['inputSchema'],
-      TContractRecord[K]['outputSchema']
-    >,
-  ): OperationDefinition<TContractRecord[K]> {
-    const ContractRecord = this.contractRecord;
-
-    const contract = ContractRecord[definitionPath];
-    if (!contract) {
-      throw new Error(
-        `Contract for definition path "${definitionPath}" not found`,
-      );
-    }
-    const operationDefinition = new OperationDefinition(contract, handler);
-
-    return operationDefinition;
-  }
-
-  /**
-   * Returns a bound version of createDefinition.
-   */
-  public getDefinitionCreator(): this['createDefinition'] {
-    return this.createDefinition.bind(this) as this['createDefinition'];
-  }
+    handler: ContractHandler<TContractRecord, K, TContractRecord[K]['outputSchema']>,
+  ): OperationDefinition<TContractRecord[K]> =>
+    new OperationDefinition(this.resolveContract(definitionPath), handler);
 }
 
 export function getOperationDefinitionBuilder<
@@ -53,8 +33,7 @@ export function getOperationDefinitionBuilder<
 >(
   contractRegistry: SpecificContractRegistry<TContractRecord>,
 ): OperationDefinitionBuilder<TContractRecord>['createDefinition'] {
-  const builder = new OperationDefinitionBuilder(
+  return new OperationDefinitionBuilder(
     contractRegistry.contractRecord,
-  );
-  return builder.getDefinitionCreator();
+  ).getDefinitionCreator();
 }

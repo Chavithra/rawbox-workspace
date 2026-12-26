@@ -1,5 +1,6 @@
 import type {
   Contract,
+  ContractType,
   ContractRecord,
   ContractRegistryPath,
   SpecificContractRegistry,
@@ -84,9 +85,10 @@ export function setupContractRegistry<
   } = options;
 
   for (const [definitionPath, contract] of Object.entries(contractRecord)) {
-    const problem = describeTimeoutProblem(
-      (contract as { timeoutMs?: unknown } | undefined)?.timeoutMs,
-    );
+    // Widened, not narrowed: the declared type says a number, but this is the
+    // check that the value a plugin wrote at run time actually is one.
+    const declared: { timeoutMs?: unknown } | undefined = contract;
+    const problem = describeTimeoutProblem(declared?.timeoutMs);
 
     if (problem === undefined) continue;
 
@@ -111,4 +113,32 @@ export function setupContractRegistry<
     contractRegistryPath,
     rawboxPluginVersion: '1.0.0',
   } as SpecificContractRegistry<TContractRecord>;
+}
+
+const isNonNullObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null;
+
+/**
+ * Whether `contract` is an object of the given `type` with string `description`
+ * and `version`, every field in `requiredFieldList` present, and every
+ * `*Schema` field a non-null object. Never throws, whatever the argument.
+ */
+export function hasContractShape(
+  contract: unknown,
+  type: ContractType,
+  requiredFieldList: readonly string[],
+): boolean {
+  if (!isNonNullObject(contract)) {
+    return false;
+  }
+  if (
+    contract['type'] !== type ||
+    typeof contract['description'] !== 'string' ||
+    typeof contract['version'] !== 'string'
+  ) {
+    return false;
+  }
+  return requiredFieldList.every((field) =>
+    field.endsWith('Schema') ? isNonNullObject(contract[field]) : field in contract,
+  );
 }

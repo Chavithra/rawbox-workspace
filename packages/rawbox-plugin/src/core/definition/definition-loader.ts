@@ -3,10 +3,10 @@ import type { ContractRegistryCache } from '../contracts/contract-registry-cache
 import type { DefinitionLocation } from './definition-types.js';
 import {
   loadOperationDefinition,
-} from '../../operation/definition/operation-definition-cache.js';
+} from '../../operation/definition/load-operation-definition.js';
 import {
   loadControlFlowDefinition,
-} from '../../control-flow/definition/control-flow-definition-cache.js';
+} from '../../control-flow/definition/load-control-flow-definition.js';
 
 type ExtractOk<T> = T extends Result<infer OkType, unknown> ? OkType : never;
 
@@ -28,23 +28,26 @@ export async function loadDefinition(
       `Registry with hash "${definitionLocation.contractRegistryHash}" is not loaded in the cache. Make sure the plugin is registered/loaded in your workspace config.`,
     );
   }
-  const contract = registry.contractRecord[definitionLocation.definitionPath];
+  const contract = Object.hasOwn(registry.contractRecord, definitionLocation.definitionPath)
+    ? registry.contractRecord[definitionLocation.definitionPath]
+    : undefined;
   if (!contract) {
     return err(`Contract not found in registry: ${definitionLocation.definitionPath}`);
   }
 
+  const definitionFileLocation = {
+    // Never `registry.contractRegistryPath`: the cache holds one registry per
+    // hash, so that may be another version's copy.
+    contractRegistryPath: definitionLocation.contractRegistryPath,
+    definitionPath: definitionLocation.definitionPath,
+  };
+
   if (contract.type === 'operation') {
-    return await loadOperationDefinition({
-      contractRegistryHash: registry.contractRegistryPath,
-      definitionPath: definitionLocation.definitionPath,
-    });
+    return await loadOperationDefinition(definitionFileLocation);
   }
 
   if (contract.type === 'control-flow') {
-    return await loadControlFlowDefinition({
-      contractRegistryHash: registry.contractRegistryPath,
-      definitionPath: definitionLocation.definitionPath,
-    });
+    return await loadControlFlowDefinition(definitionFileLocation);
   }
 
   return err(`Unknown contract type: ${contract.type}`);

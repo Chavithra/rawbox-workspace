@@ -1,25 +1,36 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createActor } from 'xstate';
 import { ok, err, type Result } from 'neverthrow';
-import { Compile } from 'typebox/compile';
-import type { TLocalizedValidationError } from 'typebox/error';
 import { ContractRegistryCache } from '@rawbox/plugin/core';
+import { descriptorFor, type BoxLocation } from '@rawbox/store';
 
-import { createWorkflowMachine } from '../machine/machine-instance.js';
+import { WorkflowRun } from '../machine/workflow-run.js';
+import { runPreflight } from '../machine/preflight.js';
+import {
+  buildCheckpointBox,
+  checkpointLocationFor,
+  parseRunCheckpoint,
+  workflowStepsHash,
+  type CheckpointTarget,
+  type RunCheckpoint,
+} from '../machine/checkpoint.js';
 import { loadAndValidateWorkspace } from './setup-workspace.js';
 import type { Workspace } from '../workspace/workspace-types.js';
 import type { ResolvedWorkflow, Workflow } from '../workflow/workflow-types.js';
-import { RAWBOX_LOCK_FILENAME, RawboxLock } from '../workflow/lock-types.js';
-import { validateSeedData, validateWorkflowType } from '../workflow/validation.js';
+import { readRawboxLock, verifyRawboxLock } from '../workflow/lock.js';
+import { validateSeedData } from '../workflow/validation.js';
+import { loadWorkflowFile } from '../workflow/load-workflow.js';
 import { collectUnwiredStrategyProblems } from '../workflow/store-support.js';
-import { openWorkflowStore } from '../workflow/store-router.js';
+import { openWorkflowStore, type OpenedWorkflowStore } from '../workflow/store-router.js';
 import { resolveWorkflow } from '../workflow/resolver.js';
 import {
-  PluginDiscoverer,
-  type SkippedPlugin,
-} from '../workflow/plugin-discoverer.js';
+  loadPluginDependencies,
+  type SkippedPluginDependency,
+} from '../workflow/plugin-dependencies.js';
 import { resolveTargetFolder } from '../workspace/workspace-types.js';
+import {
+  collectWorkflowDependencies,
+  resolveDependencyEnvDir,
+} from '../workflow/dependency-env.js';
 import {
   collectLogRotationProblems,
   type ResolvedLogRotate,
@@ -31,21 +42,19 @@ import {
   summarizeAppliedSeedOverrides,
   type SeedOverrideLayer,
 } from '../workspace/seed-overrides.js';
-import { parseConfig } from '../utils/config.js';
 import { getErrorMessage } from '../utils/error.js';
 import {
   BOOTSTRAP_STAGE,
   OUTCOME,
+  RunEventEmitter,
   RunEventProducer,
+  buildRunPlan,
   buildStepDescriptorList,
   createNdjsonFileSink,
   type BootstrapStage,
   type RunEventSink,
   type StepDetail,
 } from '../events/index.js';
-
-
-const lockValidator = Compile(RawboxLock);
 
 /**
  * Collapses a resolution-base list to its distinct absolute paths, preserving
@@ -72,55 +81,14 @@ export function dedupePathList(pathList: readonly string[]): string[] {
 
 
 /** Renders a plugin skip list as an indented block, or '' when there are none. */
-function formatSkipped(skipped: readonly SkippedPlugin[]): string {
+function formatSkipped(skipped: readonly SkippedPluginDependency[]): string {
   if (skipped.length === 0) {
     return '';
   }
   return (
     `\n\nPlugins that could not be loaded:\n` +
-    skipped.map((s) => `  - '${s.name}': ${s.reason}`).join('\n')
+    skipped.map((s) => `  - '${s.plugin}' (${s.specifier}): ${s.reason}`).join('\n')
   );
-}
-
-/**
- * Reads `rawbox.lock` from the workspace directory when one is present.
- *
- * A missing lock is not an error — it means "resolve whatever is installed".
- * A lock that exists but is unreadable or malformed *is* an error: silently
- * ignoring it would defeat the integrity guarantee it was written to provide.
- */
-async function readWorkspaceLock(
-  workspaceDir: string,
-): Promise<Result<RawboxLock | undefined, string>> {
-  const lockPath = path.join(workspaceDir, RAWBOX_LOCK_FILENAME);
-
-  let content: string;
-  try {
-    content = await fs.readFile(lockPath, 'utf-8');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-      return ok(undefined);
-    }
-    return err(`Failed to read "${lockPath}": ${getErrorMessage(e)}`);
-  }
-
-  const parsed = parseConfig(content, lockPath);
-  if (parsed.isErr()) {
-    return err(parsed.error);
-  }
-  const lockData: unknown = parsed.value;
-
-  if (!lockValidator.Check(lockData)) {
-    const errorDetails = Array.from(lockValidator.Errors(lockData))
-      .map((error: TLocalizedValidationError) => `  - Path: "${error.instancePath}" : ${error.message}`)
-      .join('\n');
-    return err(
-      `Lock file validation failed for "${lockPath}":\n${errorDetails}\n` +
-        `Regenerate it with: npx rawbox-cli workflow lock <workflow file>`,
-    );
-  }
-
-  return ok(lockData);
 }
 
 /**
@@ -151,6 +119,17 @@ function deriveErrorLogFilePath(logFilePath: string): string {
  */
 export function createRunId(): string {
   return `run-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+}
+
+/**
+ * A run id names files (`runs/<run-id>.json`, `<run-id>.ndjson`) and the run's
+ * checkpoint key, so it must be a plain file name: no separators, no leading
+ * dot, bounded length.
+ */
+const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export function isValidRunId(runId: string): boolean {
+  return RUN_ID_PATTERN.test(runId);
 }
 
 /**
@@ -191,6 +170,9 @@ export interface RunWorkflowOptions {
    * `<run-id>.ndjson` / `<run-id>.error.ndjson` (OBSERVABILITY.md, "The
    * run-event stream") — must generate the id *before* building those paths and pass it
    * here, so the filename and the events inside it never disagree.
+   *
+   * An id {@link isValidRunId} rejects fails the run before any file is written
+   * or store opened: the result is an `err`, and no event is emitted.
    */
   runId?: string;
   /**
@@ -207,7 +189,7 @@ export interface RunWorkflowOptions {
    * entirely. `@rawbox/cli`'s `--preflight-timeout <ms>` sets this.
    *
    * Before any step is selected, the runner imports every step's definition
-   * module (`preloadStepDefinitions` in `machine/actors/start-actor.ts`). A
+   * module (`preloadStepDefinitions` in `machine/preflight.ts`). A
    * module that blocks at import — a top-level `await` that never settles, a
    * socket opened at evaluation — hangs there, and preflight has no step, so it
    * emits no `run.heartbeat` and no `step.start`: the stream simply stops after
@@ -219,7 +201,7 @@ export interface RunWorkflowOptions {
    * can be the product working (a feed waiting for a tick), so "absent means
    * unbounded" is load-bearing there. Module *evaluation* has no such case, so
    * the default here is a generous backstop rather than nothing. See
-   * `start-actor.ts`'s module doc for the full argument.
+   * `preflight.ts`'s module doc for the full argument.
    *
    * An expired bound ends the run the same way any preflight failure does — an
    * error `run.end` carrying the diagnostic, which names the step and the
@@ -247,9 +229,8 @@ export interface RunWorkflowOptions {
    * concludes promptly with a `run.end` of `outcome: "interrupted"` as its
    * final event, followed by the normal sink flush/close. A step handler in
    * flight is **not** waited for — its promise is abandoned (no `step.end` is
-   * written for it) and `runWorkflowInstance` resolves within a short bounded
-   * time ({@link INTERRUPT_GRACE_MS}, ~2s) even against a permanently blocked
-   * handler. The result is `ok({ outcome: "interrupted" })` — the run did what
+   * written for it) and `runWorkflowInstance` resolves promptly even against a
+   * permanently blocked handler. The result is `ok({ outcome: "interrupted" })` — the run did what
    * it was told; the caller (the CLI) decides the exit code.
    *
    * An abort during preflight does not cancel the preflight stages mid-way:
@@ -258,20 +239,13 @@ export interface RunWorkflowOptions {
    * by the time preflight completes concludes the run with an interrupted
    * `run.end` — zero steps executed — before the machine ever starts.
    *
-   * **One timer can outlive an interrupt.** If the abandoned actor held an
-   * armed bound — a **bounded step**'s `timeoutMs`, or the preflight bound of
-   * {@link preflightTimeoutMs} when the abort arrived mid-preload — its
-   * deadline timer is still armed: the actor's promise is never resumed, so the
-   * `finally` that would clear it never runs, and the timer stays pending for
-   * the remainder of the bound. It is deliberately not `.unref()`ed — a bound
-   * that only fires while something else holds the loop open is not a bound
-   * (see `startDeadline`) — so an **embedder's** event loop can be held open
-   * for up to that long after `runWorkflowInstance` resolves. Nothing is
-   * emitted when it fires; the run has already concluded, and its `run.end`
-   * says `interrupted` with no timeout fields, because an operator stop that
-   * raced a bound is still an operator stop. `@rawbox/cli` is unaffected: it
-   * exits the process rather than returning to an idle loop. An embedder for
-   * which this matters should keep its bounds short, or exit rather than idle.
+   * Both a bounded step's `timeoutMs` deadline (`run-actor.ts`) and
+   * preflight's {@link preflightTimeoutMs} deadline (`preflight.ts`) cancel
+   * their timers cleanly when the signal aborts, so neither deadline timer
+   * outlives an interrupt. An abandoned step handler's own pending timers or
+   * open handles, however, can still keep an embedder's event loop open if the
+   * handler ignores `context.signal`; `@rawbox/cli` is unaffected because it
+   * exits on a non-zero exit code rather than idling.
    */
   signal?: AbortSignal;
   /**
@@ -334,6 +308,12 @@ export interface RunWorkflowOptions {
    * "`logs.steps`" section.
    */
   logsSteps?: StepDetail;
+  /**
+   * Resume an existing run from its last committed checkpoint in storage.
+   * Requires an explicit `runId`. When `true`, `seedData` is NOT re-written
+   * and execution starts at the checkpointed `nextStepIndex`.
+   */
+  resume?: boolean;
 }
 
 /**
@@ -345,14 +325,6 @@ export interface RunWorkflowOptions {
 export interface RunConclusion {
   outcome: typeof OUTCOME.OK | typeof OUTCOME.INTERRUPTED;
 }
-
-/**
- * Upper bound on how long an aborted run may take to conclude after the abort,
- * even with a step handler permanently blocked (a websocket that never ticks).
- * Stopping the machine is synchronous in practice, so this is a backstop, not
- * the expected path.
- */
-export const INTERRUPT_GRACE_MS = 2000;
 
 /**
  * Loads a workspace and a workflow file, resolves the workflow into the runtime
@@ -389,55 +361,30 @@ export async function runWorkflowInstance(
   workflowPath: string,
   logFilePath: string,
   errorLogFilePath?: string,
-  options?: RunWorkflowOptions,
+  options: RunWorkflowOptions = {},
 ): Promise<Result<RunConclusion, string>> {
-  // Path-based flow stays byte-equivalent: resolved to an absolute path here,
-  // exactly as before this type grew a second shape. The in-memory shape only
-  // needs its `dir` resolved the same way, so a caller passing a relative one
-  // behaves like every other path this module accepts.
-  const resolvedWorkspaceSource: WorkspaceSource =
-    typeof workspaceSource === 'string'
-      ? path.resolve(workspaceSource)
-      : { workspace: workspaceSource.workspace, dir: path.resolve(workspaceSource.dir) };
-  const absoluteWorkflowPath = path.resolve(workflowPath);
-  const absoluteLogFilePath = path.resolve(logFilePath);
-  const absoluteErrorLogFilePath = path.resolve(
-    errorLogFilePath ?? deriveErrorLogFilePath(logFilePath),
-  );
+  if (options.runId !== undefined && !isValidRunId(options.runId)) {
+    // Refused before the log files exist, so the caller's sinks are closed but
+    // receive no event.
+    await new RunEventEmitter(options.sinkList ?? []).close();
+    return err(
+      `Invalid runId ${JSON.stringify(options.runId)}: a run id is letters, digits, ".", "_" and "-", ` +
+        'starting with a letter or digit, at most 128 characters.',
+    );
+  }
 
-  // A forward reference: the sink is built *inside* the `RunEventProducer`
-  // constructor call below, but `onSegmentRotate` is only ever invoked later,
-  // during an actual roll — well after `producer` is assigned. A property on
-  // a `const` holder, rather than a `let`, so the closure captures a stable
-  // binding and reads whatever it holds at call time. See `producer.ts`'s
-  // `logRotate` for what the callback does once it runs.
-  const producerHolder: { producer?: RunEventProducer } = {};
-  const producer = new RunEventProducer({
-    runId: options?.runId ?? createRunId(),
-    sinkList: [
-      createNdjsonFileSink(absoluteLogFilePath, absoluteErrorLogFilePath, {
-        async: options?.logsAsync ?? false,
-        ...(options?.logsRotate !== undefined ? { rotate: options.logsRotate } : {}),
-        // Spread rather than defaulted here, exactly as `rotate` is: the sink
-        // owns the built-in `full`, so a caller that passes nothing gets it
-        // from one place instead of two that can drift.
-        ...(options?.logsSteps !== undefined ? { steps: options.logsSteps } : {}),
-        onSegmentRotate: (info) => producerHolder.producer?.logRotate(info),
-      }),
-      ...(options?.sinkList ?? []),
-    ],
-    ...(options?.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
-  });
-  producerHolder.producer = producer;
+  const producer = createRunProducer(
+    path.resolve(logFilePath),
+    path.resolve(errorLogFilePath ?? deriveErrorLogFilePath(logFilePath)),
+    options,
+  );
 
   try {
     return await executeWorkflowRun(
       producer,
-      resolvedWorkspaceSource,
-      absoluteWorkflowPath,
-      options?.signal,
-      options?.preflightTimeoutMs,
-      options?.seedOverrideLayerList ?? [],
+      absoluteWorkspaceSource(workspaceSource),
+      path.resolve(workflowPath),
+      options,
     );
   } catch (e) {
     // The backstop. Every stage above answers with a `Result` and none is
@@ -458,18 +405,59 @@ export async function runWorkflowInstance(
   }
 }
 
+function absoluteWorkspaceSource(source: WorkspaceSource): WorkspaceSource {
+  return typeof source === 'string'
+    ? path.resolve(source)
+    : { workspace: source.workspace, dir: path.resolve(source.dir) };
+}
+
+/** The run's producer, with the NDJSON file sink registered ahead of the caller's sinks. */
+function createRunProducer(
+  absoluteLogFilePath: string,
+  absoluteErrorLogFilePath: string,
+  options: RunWorkflowOptions,
+): RunEventProducer {
+  const fileSink = createNdjsonFileSink(absoluteLogFilePath, absoluteErrorLogFilePath, {
+    async: options.logsAsync ?? false,
+    ...(options.logsRotate !== undefined ? { rotate: options.logsRotate } : {}),
+    ...(options.logsSteps !== undefined ? { steps: options.logsSteps } : {}),
+    // The sink is a constructor argument of the producer it calls back into;
+    // a roll only ever happens while the producer emits, so the binding below
+    // is initialised by then.
+    onSegmentRotate: (info) => producer.logRotate(info),
+  });
+  const producer: RunEventProducer = new RunEventProducer({
+    runId: options.runId ?? createRunId(),
+    sinkList: [fileSink, ...(options.sinkList ?? [])],
+    ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
+  });
+  return producer;
+}
+
+/** Why a run stopped while still getting ready, and the stage it was in. */
+interface BootstrapFailure {
+  readonly stage: BootstrapStage;
+  readonly message: string;
+}
+
+function bootstrapFailure(
+  stage: BootstrapStage,
+  message: string,
+): Result<never, BootstrapFailure> {
+  return err({ stage, message });
+}
+
 /**
  * Emits a `bootstrap.error`, terminates the stream, and returns the diagnostic
  * to the caller unchanged.
  *
- * `end` is a no-op until `run.start` has been emitted, so a failure in the two
+ * `end` is a no-op until `run.start` has been emitted, so a failure in the
  * stages that establish the run's identity terminates the stream with the
  * bootstrap event alone — there is no `run.end` for a run that never started.
  */
 function failBootstrap(
   producer: RunEventProducer,
-  stage: BootstrapStage,
-  message: string,
+  { stage, message }: BootstrapFailure,
 ): Result<never, string> {
   producer.bootstrapError(stage, message);
   producer.end(OUTCOME.ERROR, { message });
@@ -477,137 +465,284 @@ function failBootstrap(
 }
 
 /**
- * The run itself, with every exit routed through `producer`.
+ * Ends the run with an error `run.end` and no `bootstrap.error`: how a failed
+ * preflight and a failed execution are both reported.
  *
- * Split out of {@link runWorkflowInstance} purely so that its many early
- * returns are covered by one `finally` that closes the sinks.
+ * `timeoutMs` is present when a runner bound ended the run. For a preflight
+ * timeout this `run.end` is the only event that can carry it, since no step
+ * ever started. See `machine-types.ts`'s `error` doc for why it travels beside
+ * the message rather than inside it.
+ */
+function failExecution(
+  producer: RunEventProducer,
+  error: { message: string; stack?: string | undefined; timeoutMs?: number | undefined },
+): Result<never, string> {
+  producer.end(
+    OUTCOME.ERROR,
+    { message: error.message, ...(error.stack ? { stack: error.stack } : {}) },
+    error.timeoutMs,
+  );
+  return err(`Workflow execution failed: ${error.message}`);
+}
+
+/**
+ * The final event of a run an operator stopped: the step counts that actually
+ * reported, no `severity` and no `error` — a stop is intent, not an alarm
+ * (OBSERVABILITY.md, "`severity`").
+ */
+function concludeInterrupted(producer: RunEventProducer): Result<RunConclusion, never> {
+  producer.end(OUTCOME.INTERRUPTED);
+  return ok({ outcome: OUTCOME.INTERRUPTED });
+}
+
+/**
+ * The run itself: load, resolve, preflight, open the store, seed or resume,
+ * drive the machine — every exit routed through `producer`.
+ *
+ * Nothing is written to storage, and no store is created, before every check
+ * that can refuse the run has passed. Once open, the store is always closed.
  */
 async function executeWorkflowRun(
   producer: RunEventProducer,
   workspaceSource: WorkspaceSource,
   absoluteWorkflowPath: string,
-  signal?: AbortSignal,
-  preflightTimeoutMs?: number,
-  extraSeedOverrideLayerList: readonly SeedOverrideLayer[] = [],
+  options: RunWorkflowOptions,
 ): Promise<Result<RunConclusion, string>> {
-  // 1. Load and validate workspace — or, for a workspace-less scratch run
-  // (README, "Implicit (workspace-less) workspaces"), accept the caller's
-  // already-validated in-memory `Workspace` and skip disk I/O entirely. Both
-  // branches produce the same two locals every step below reads, so nothing
-  // past this point needs to know which one ran.
-  let workspace: Workspace;
-  let workspaceDir: string;
-  // How the workspace is named in a diagnostic that has to point at it. A
-  // scratch run has no document to name, and saying so beats quoting a path
-  // that does not exist — see `WorkspaceSource`: nothing is read from or
-  // written to disk on that branch, and no `workspace.yaml` is ever
-  // synthesized.
-  let workspaceLabel: string;
+  const { signal, resume = false } = options;
+
+  if (resume && options.runId === undefined) {
+    return failBootstrap(producer, {
+      stage: BOOTSTRAP_STAGE.RESUME,
+      message: 'Resuming a workflow run requires an explicit non-empty runId.',
+    });
+  }
+
+  const documentsResult = await loadRunDocuments(
+    workspaceSource,
+    absoluteWorkflowPath,
+    options.seedOverrideLayerList ?? [],
+  );
+  if (documentsResult.isErr()) {
+    return failBootstrap(producer, documentsResult.error);
+  }
+  const documents = documentsResult.value;
+
+  // The documents are what establish the run's identity, so only their failures
+  // precede `run.start`. The applied overrides are echoed right after it: a
+  // `--seed` leaves no file, diff or lock entry, so the stream is the only
+  // artifact the run's behaviour can be reconstructed from.
+  producer.start(documents.workspace.name, documents.authoredWorkflow.name);
+  if (options.resume !== true) {
+    producer.seedOverrideApplied(documents.appliedSeedOverrideList);
+  }
+
+  const planResult = await resolveRunPlan(documents, producer);
+  if (planResult.isErr()) {
+    return failBootstrap(producer, planResult.error);
+  }
+  const plan = planResult.value;
+  producer.setStepDescriptorList(
+    buildStepDescriptorList(documents.authoredWorkflow, plan.workflow),
+  );
+  producer.runPlan(buildRunPlan(plan.workflow));
+
+  return runPreflightAndExecute(producer, documents, plan, absoluteWorkflowPath, {
+    preflightTimeoutMs: options.preflightTimeoutMs,
+    resume,
+    signal,
+  });
+}
+
+async function runPreflightAndExecute(
+  producer: RunEventProducer,
+  documents: RunDocuments,
+  plan: RunPlan,
+  absoluteWorkflowPath: string,
+  options: {
+    preflightTimeoutMs: number | undefined;
+    resume: boolean;
+    signal: AbortSignal | undefined;
+  },
+): Promise<Result<RunConclusion, string>> {
+  const { workflow, contractRegistryCache, resolvedTargetFolder } = plan;
+  const { signal, resume } = options;
+
+  const preflightResult = await runPreflight(
+    {
+      contractRegistryCache,
+      workflow,
+      workspace: documents.workspace.name,
+      preflightTimeoutMs: options.preflightTimeoutMs,
+    },
+    signal,
+  );
+  if (preflightResult.isErr()) {
+    return signal?.aborted
+      ? concludeInterrupted(producer)
+      : failExecution(producer, preflightResult.error);
+  }
+
+  const openedStoreResult = await openWorkflowStore({
+    authoredWorkflow: documents.authoredWorkflow,
+    resolvedWorkflow: workflow,
+    workspace: documents.workspace,
+    workspaceLabel: documents.workspaceLabel,
+    workflowLabel: absoluteWorkflowPath,
+    resolvedTargetFolder,
+    env: process.env,
+  });
+  if (openedStoreResult.isErr()) {
+    return failBootstrap(producer, {
+      stage: BOOTSTRAP_STAGE.STORE,
+      message: openedStoreResult.error,
+    });
+  }
+
+  const { close: closeStore, boxStore, checkpointStrategy } = openedStoreResult.value;
+  try {
+    return await executeWithStore(
+      {
+        boxStore,
+        checkpoint: { strategy: checkpointStrategy, workflowHash: workflowStepsHash(workflow) },
+        producer,
+        workflow,
+        workspaceName: documents.workspace.name,
+      },
+      contractRegistryCache,
+      { resume, signal },
+    );
+  } finally {
+    await closeStore();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Load: the two documents, and the seeds the run will really write
+// ---------------------------------------------------------------------------
+
+interface WorkspaceContext {
+  readonly workspace: Workspace;
+  readonly workspaceDir: string;
+  /**
+   * How a diagnostic names the workspace: its path, or a placeholder for an
+   * in-memory one, which has no document to point at.
+   */
+  readonly workspaceLabel: string;
+}
+
+interface RunDocuments extends WorkspaceContext {
+  /** The authoring document with every seed override merged in. */
+  readonly authoredWorkflow: Workflow;
+  readonly appliedSeedOverrideList: ReturnType<typeof summarizeAppliedSeedOverrides>;
+}
+
+async function loadRunDocuments(
+  workspaceSource: WorkspaceSource,
+  absoluteWorkflowPath: string,
+  extraSeedOverrideLayerList: readonly SeedOverrideLayer[],
+): Promise<Result<RunDocuments, BootstrapFailure>> {
+  const contextResult = await loadWorkspaceContext(workspaceSource);
+  if (contextResult.isErr()) {
+    return err(contextResult.error);
+  }
+  const context = contextResult.value;
+
+  const workflowResult = await loadAuthoredWorkflow(absoluteWorkflowPath);
+  if (workflowResult.isErr()) {
+    return err(workflowResult.error);
+  }
+
+  return mergeSeedOverrides(
+    context,
+    absoluteWorkflowPath,
+    workflowResult.value,
+    extraSeedOverrideLayerList,
+  ).map((merged) => ({ ...context, ...merged }));
+}
+
+async function loadWorkspaceContext(
+  workspaceSource: WorkspaceSource,
+): Promise<Result<WorkspaceContext, BootstrapFailure>> {
+  let context: WorkspaceContext;
   if (typeof workspaceSource === 'string') {
     const workspaceResult = await loadAndValidateWorkspace(workspaceSource);
     if (workspaceResult.isErr()) {
-      return failBootstrap(producer, BOOTSTRAP_STAGE.WORKSPACE, workspaceResult.error);
+      return bootstrapFailure(BOOTSTRAP_STAGE.WORKSPACE, workspaceResult.error);
     }
-    workspace = workspaceResult.value;
-    workspaceDir = path.dirname(workspaceSource);
-    workspaceLabel = workspaceSource;
+    context = {
+      workspace: workspaceResult.value,
+      workspaceDir: path.dirname(workspaceSource),
+      workspaceLabel: workspaceSource,
+    };
   } else {
-    workspace = workspaceSource.workspace;
-    workspaceDir = workspaceSource.dir;
-    workspaceLabel = `<in-memory workspace "${workspace.name}">`;
+    context = {
+      workspace: workspaceSource.workspace,
+      workspaceDir: workspaceSource.dir,
+      workspaceLabel: `<in-memory workspace "${workspaceSource.workspace.name}">`,
+    };
   }
 
-  // 1b. `logs.rotate` is not half-configured.
-  //
-  // The one cross-field check on `logs:` a schema cannot express — see
-  // `workspace/logs.ts`'s `collectLogRotationProblems`. Run here, right after
-  // the workspace document is in hand and before anything reads
-  // `workspace.logs`, so a half-configured rotate bound fails the run the same
-  // way `workflow verify` and `workspace verify` refuse it, rather than being
-  // silently resolved away by `resolveLogsConfig`. `BOOTSTRAP_STAGE.WORKSPACE`
-  // — unlike the seed-override checks below, this problem is entirely about
-  // the workspace document; no `--seed`/CLI layer is involved.
+  // The one cross-field check on `logs:` a schema cannot express. `workflow
+  // verify` and `workspace verify` refuse the same document, so a run must not
+  // silently resolve it away.
   const logRotationProblemList = collectLogRotationProblems({
-    logs: workspace.logs,
-    source: workspaceLabel,
+    logs: context.workspace.logs,
+    source: context.workspaceLabel,
   });
   if (logRotationProblemList.length > 0) {
-    return failBootstrap(
-      producer,
+    return bootstrapFailure(
       BOOTSTRAP_STAGE.WORKSPACE,
-      `Log rotation validation failed for workspace "${workspaceLabel}":\n` +
+      `Log rotation validation failed for workspace "${context.workspaceLabel}":\n` +
         logRotationProblemList.map((problem) => `  - ${problem}`).join('\n'),
     );
   }
+  return ok(context);
+}
 
-  // 2. Load and validate the workflow *document* (authoring model)
-  let authoredWorkflow: Workflow;
+async function loadAuthoredWorkflow(
+  absoluteWorkflowPath: string,
+): Promise<Result<Workflow, BootstrapFailure>> {
   try {
-    const content = await fs.readFile(absoluteWorkflowPath, 'utf-8');
-    const parsed = parseConfig(content, absoluteWorkflowPath);
-    if (parsed.isErr()) {
-      return failBootstrap(producer, BOOTSTRAP_STAGE.WORKFLOW, parsed.error);
-    }
-    const workflowData: unknown = parsed.value;
-
-    // A file with no `kind:` is rejected here, by name, as not being a Rawbox
-    // workflow document at all.
-    const typeResult = validateWorkflowType(workflowData, absoluteWorkflowPath);
-    if (typeResult.isErr()) {
-      return failBootstrap(
-        producer,
-        BOOTSTRAP_STAGE.WORKFLOW,
-        `Workflow validation failed for "${absoluteWorkflowPath}":\n${typeResult.error.message}`,
-      );
-    }
-    authoredWorkflow = workflowData as Workflow;
+    const loaded = await loadWorkflowFile(absoluteWorkflowPath, absoluteWorkflowPath);
+    return loaded.mapErr((failure) => ({
+      stage: BOOTSTRAP_STAGE.WORKFLOW,
+      message:
+        failure.kind === 'unparsable'
+          ? failure.message
+          : `Workflow validation failed for "${absoluteWorkflowPath}":\n${failure.message}`,
+    }));
   } catch (e) {
-    return failBootstrap(
-      producer,
+    return bootstrapFailure(
       BOOTSTRAP_STAGE.WORKFLOW,
       `Failed to load or validate workflow at "${absoluteWorkflowPath}": ${getErrorMessage(e)}`,
     );
   }
+}
 
-  // 2b. The workspace's seed overrides, merged in — ONE call, and the only
-  // place the workflow document's seeds are replaced.
-  //
-  // Everything below this line reads `authoredWorkflow` and must therefore read
-  // the **merged** document, not the authored one: `resolveWorkflow` expands
-  // seeds into the writes step 7's loop performs, and `validateSeedData` checks
-  // each of those against the consuming step's `inputSchema`. Merging anywhere
-  // later would type-check a value this run is not going to write, or write one
-  // nothing checked.
-  //
-  // `layerList` is the precedence order, lowest first. The workspace supplies
-  // the first layer; `extraSeedOverrideLayerList` — `@rawbox/cli`'s `--seed`,
-  // via `RunWorkflowOptions.seedOverrideLayerList` — is appended after it, which
-  // is the whole of `CLI > workspace > workflow`: no rule, diagnostic or other
-  // call site moves. Kept as a local so step 3 can report exactly what this call
-  // applied without re-deriving it.
-  //
-  // Placed after the workflow document is validated (an override is checked
-  // against a key table, which needs a schema-valid `storage:`) and before
-  // `run.start`, because a document whose overrides do not apply has not
-  // established a run to report against — the same reason stages 1 and 2 are
-  // the ones whose failures precede it.
-  //
-  // **The outer keys are checked here, and this is the entry point that used to
-  // check nothing.** A `seedOverrides:` block is keyed by workflow path, so
-  // "does this block name a workflow this workspace lists" is answerable from
-  // `workflowPathList` in the document already in hand — no other workflow
-  // document required. Before path keying, a run could not tell a misspelt
-  // block from a sibling workflow's perfectly good one, so it applied what
-  // matched, said nothing, and seeded the workflow's own value; only
-  // `workspace verify` ever caught the typo. See `seed-overrides.ts`'s module
-  // note.
-  //
-  // `workspaceDir` is the path base in both branches: for an in-memory
-  // workspace it is the directory that stands in for the workspace directory
-  // (`WorkspaceSource`), the same base its `workflowPathList` and
-  // `targetFolder:` resolve against — so a scratch run declaring no block still
-  // gets no layer and no problems, and an embedder that does declare one is
-  // checked rather than silently ignored.
+/**
+ * The workflow document with its seeds replaced — the only place that happens.
+ *
+ * Every later stage must read the merged document, not the authored one:
+ * resolution expands its seeds into the writes `seedRun` performs, and
+ * `validateSeedData` type-checks them. Merging any later would check a value
+ * this run is not going to write, or write one nothing checked.
+ *
+ * The layer order is the precedence, lowest first: the workspace's own block,
+ * then the caller's layers (`@rawbox/cli`'s `--seed`) — `CLI > workspace >
+ * workflow`.
+ *
+ * Failures are `SEED_OVERRIDE` rather than `WORKSPACE` because the failing
+ * layer may be the caller's, which has nothing to do with the workspace
+ * document.
+ */
+function mergeSeedOverrides(
+  { workspace, workspaceDir, workspaceLabel }: WorkspaceContext,
+  absoluteWorkflowPath: string,
+  authoredWorkflow: Workflow,
+  extraSeedOverrideLayerList: readonly SeedOverrideLayer[],
+): Result<Pick<RunDocuments, 'authoredWorkflow' | 'appliedSeedOverrideList'>, BootstrapFailure> {
+  // A `seedOverrides:` block is keyed by workflow path. Unchecked, a misspelt
+  // one would silently leave the workflow's own seed in place.
   const overridePathProblem = formatSeedOverridePathProblems({
     seedOverrides: workspace.seedOverrides,
     workflowPathList: workspace.workflowPathList,
@@ -615,356 +750,346 @@ async function executeWorkflowRun(
     source: workspaceLabel,
   });
   if (overridePathProblem !== undefined) {
-    return failBootstrap(
-      producer,
-      BOOTSTRAP_STAGE.SEED_OVERRIDE,
-      overridePathProblem,
-    );
+    return bootstrapFailure(BOOTSTRAP_STAGE.SEED_OVERRIDE, overridePathProblem);
   }
 
-  const seedOverrideLayerList: SeedOverrideLayer[] = [
-    seedOverrideLayerFor({
-      seedOverrides: workspace.seedOverrides,
-      workflowPath: absoluteWorkflowPath,
-      workspaceDir,
-      source: workspaceLabel,
-    }),
-  ]
-    .filter((layer): layer is SeedOverrideLayer => layer !== undefined)
-    .concat(extraSeedOverrideLayerList);
+  const workspaceLayer = seedOverrideLayerFor({
+    seedOverrides: workspace.seedOverrides,
+    workflowPath: absoluteWorkflowPath,
+    workspaceDir,
+    source: workspaceLabel,
+  });
+  const layerList = [
+    ...(workspaceLayer === undefined ? [] : [workspaceLayer]),
+    ...extraSeedOverrideLayerList,
+  ];
 
-  const overrideResult = applySeedOverrides({
+  return applySeedOverrides({
     workflow: authoredWorkflow,
     workflowSource: absoluteWorkflowPath,
-    layerList: seedOverrideLayerList,
-  });
-  if (overrideResult.isErr()) {
-    // `SEED_OVERRIDE`, not `WORKSPACE`: the failing layer may be the CLI's
-    // `--seed`, which has nothing to do with the workspace document at all —
-    // see `BOOTSTRAP_STAGE.SEED_OVERRIDE`'s own doc (`event-types.ts`).
-    return failBootstrap(
-      producer,
-      BOOTSTRAP_STAGE.SEED_OVERRIDE,
-      overrideResult.error,
-    );
-  }
-  authoredWorkflow = overrideResult.value;
+    layerList,
+  })
+    .map((mergedWorkflow) => ({
+      authoredWorkflow: mergedWorkflow,
+      appliedSeedOverrideList: summarizeAppliedSeedOverrides(layerList),
+    }))
+    .mapErr((message) => ({ stage: BOOTSTRAP_STAGE.SEED_OVERRIDE, message }));
+}
 
-  // Every key any layer applied, and which layer supplied it — safe to read
-  // straight off `seedOverrideLayerList` now that `applySeedOverrides` above
-  // returned `ok` for it (`summarizeAppliedSeedOverrides`'s own doc says why).
-  // Computed here, alongside the merge it describes, and reported once the run
-  // has an identity to attach it to (step 3, immediately below).
-  const appliedSeedOverrideList = summarizeAppliedSeedOverrides(seedOverrideLayerList);
+// ---------------------------------------------------------------------------
+// Resolve: plugins, lock, and the runtime model
+// ---------------------------------------------------------------------------
 
-  // 3. The run has an identity — open the stream.
-  //
-  // Stages 1 and 2 are what *establish* that identity, which is why they are the
-  // only ones whose failures precede `run.start`.
-  producer.start(workspace.name, authoredWorkflow.name);
+interface RunPlan {
+  readonly workflow: ResolvedWorkflow;
+  readonly contractRegistryCache: ContractRegistryCache;
+  readonly resolvedTargetFolder: string;
+}
 
-  // 3b. Echo every applied override into the stream, right away.
-  //
-  // The CLI layer is the least reviewable override there is: no file, no diff,
-  // nothing in `rawbox.lock`. This is what keeps a run's behaviour
-  // reconstructible from its own artifacts anyway — `producer.seedOverrideApplied`
-  // is a no-op when `appliedSeedOverrideList` is empty, so a run overriding
-  // nothing produces a stream identical to one from before `--seed` existed.
-  producer.seedOverrideApplied(appliedSeedOverrideList);
-
-  // 4. Load the declared plugins — cache and hash map in a single pass
-  //
-  // `loadPlugins` writes each entry of `registryHashByPlugin` from the very
-  // `addContractRegistry` call that inserted the registry, so the map and the
-  // cache are produced together and cannot disagree. That is what makes the
-  // resolver's "stale map" diagnostic unreachable from this path.
-  //
-  // Resolution bases, in order: the workspace's *target folder* — where
-  // `workspace setup` installed the declared plugins — then the workspace
-  // directory (a `node_modules` next to `workspace.yaml` or anywhere above it),
-  // then the process cwd. Node's own resolution, relative to this module,
-  // remains the last resort.
-  //
-  // The target folder leads because it is the only base that is authoritative:
-  // it is where setup put the packages this very workflow declared. A plugin
-  // installed *only* into a separate target folder is otherwise unresolvable
-  // from any cwd but that folder. The default target is
-  // `<workspaceDir>/.rawbox`, so a workspace that never declares `targetFolder:`
-  // still resolves and installs to the same place.
+/**
+ * Loads the declared plugins, checks them against `rawbox.lock`, and resolves
+ * the authoring document into the runtime model. Touches no storage.
+ */
+async function resolveRunPlan(
+  { workspace, workspaceDir, authoredWorkflow }: RunDocuments,
+  producer: RunEventProducer,
+): Promise<Result<RunPlan, BootstrapFailure>> {
+  // Resolution bases per `(plugin, specifier)`, in order: that dependency's
+  // own env — `<targetFolder>/envs/<hash>/` — then the workspace's target
+  // folder, then the workspace directory (a `node_modules` next to
+  // `workspace.yaml` or anywhere above it), then the process cwd. Node's own
+  // resolution, relative to this module, remains the last resort.
   const resolvedTargetFolder = resolveTargetFolder(workspaceDir, workspace);
-
+  const dependencies = collectWorkflowDependencies(authoredWorkflow);
   const contractRegistryCache = new ContractRegistryCache();
-  const pluginLoad = await PluginDiscoverer.loadPlugins(
-    Object.keys(authoredWorkflow.plugins),
-    contractRegistryCache,
-    {
-      resolveFrom: dedupePathList([
+  const pluginLoad = await loadPluginDependencies(dependencies, contractRegistryCache, {
+    resolveFromFor: (dep) =>
+      dedupePathList([
+        resolveDependencyEnvDir(resolvedTargetFolder, dep, workspaceDir),
         resolvedTargetFolder,
         workspaceDir,
         process.cwd(),
       ]),
-    },
-  );
+    envDirFor: (dep) => resolveDependencyEnvDir(resolvedTargetFolder, dep, workspaceDir),
+    bareSpecifierFallback: true,
+  });
 
-  // 5. Read the workspace lock, when present
-  const lockResult = await readWorkspaceLock(workspaceDir);
-  if (lockResult.isErr()) {
-    return failBootstrap(producer, BOOTSTRAP_STAGE.LOCK, lockResult.error);
+  for (const warning of pluginLoad.warnings) {
+    producer.warn(warning.message, { plugin: warning.plugin, specifier: warning.specifier });
   }
 
-  // 6. Resolve the authoring document into the runtime model
+  const lockCheck = (await readRawboxLock(workspaceDir)).andThen((lock) =>
+    verifyRawboxLock(lock, pluginLoad.registryHashByDependency, dependencies),
+  );
+  if (lockCheck.isErr()) {
+    return bootstrapFailure(BOOTSTRAP_STAGE.LOCK, lockCheck.error);
+  }
+
   const resolveResult = resolveWorkflow(
     authoredWorkflow,
     contractRegistryCache,
-    pluginLoad.registryHashByPlugin,
-    lockResult.value,
+    pluginLoad.registryHashByDependency,
   );
   if (resolveResult.isErr()) {
     // A resolution failure is very often a load failure one level down, so the
     // import errors are attached rather than left in a place nobody looks.
-    return failBootstrap(
-      producer,
+    return bootstrapFailure(
       BOOTSTRAP_STAGE.RESOLVE,
       `${resolveResult.error}${formatSkipped(pluginLoad.skipped)}`,
     );
   }
-  const workflow: ResolvedWorkflow = resolveResult.value;
+  const workflow = resolveResult.value;
 
-  // Every `step.*` event's identity comes from this table: `plugin`/`operation`
-  // exist only in the authoring document, the registry hash only in the resolved
-  // one, so the two are zipped once here rather than re-derived per event.
-  producer.setStepDescriptorList(
-    buildStepDescriptorList(authoredWorkflow, workflow),
-  );
-
-  // 7. Validate seed data before database initialization/seeding
   const seedValidation = validateSeedData(workflow, contractRegistryCache);
   if (seedValidation.isErr()) {
-    return failBootstrap(
-      producer,
+    return bootstrapFailure(
       BOOTSTRAP_STAGE.SEED_VALIDATION,
       `Seed Validation Failed: ${seedValidation.error.message}`,
     );
   }
 
-  // 7b. A strategy this build can express but cannot run
-  //
-  // `BoxStrategy` is the set of strategies a *document* may declare; the set a
-  // *run* can execute is whatever this binary wires a store for, and the two
-  // are allowed to diverge while a strategy's shape lands ahead of its store
-  // (`workflow/store-support.ts` has the full argument). The document is valid
-  // and `workflow verify` passes it — so the refusal belongs here, on the run
-  // path, and it belongs **before** the two lines below.
-  //
-  // Before, specifically, because the next two statements open an LMDB
-  // environment and then write every seed into it. Discovering the gap at the
-  // first `put` instead would leave a created environment and, for a document
-  // mixing wired and unwired strategies, a partially seeded store behind a run
-  // that was never going to work. This check reads the authored document and
-  // nothing else, so it can run while there is still nothing to leave behind.
+  // A document may declare a strategy this build has no store for
+  // (`workflow/store-support.ts`). Found at the first `put` instead, it would
+  // leave a created environment and a partially seeded store behind.
   const unwiredProblemList = collectUnwiredStrategyProblems(authoredWorkflow);
   if (unwiredProblemList.length > 0) {
-    return failBootstrap(
-      producer,
-      BOOTSTRAP_STAGE.STORE,
-      unwiredProblemList.join('\n'),
+    return bootstrapFailure(BOOTSTRAP_STAGE.STORE, unwiredProblemList.join('\n'));
+  }
+
+  return ok({ workflow, contractRegistryCache, resolvedTargetFolder });
+}
+
+// ---------------------------------------------------------------------------
+// Execute: seed or resume, then drive the machine
+// ---------------------------------------------------------------------------
+
+/** Everything the run needs once its store is open. */
+interface OpenRun {
+  readonly boxStore: OpenedWorkflowStore['boxStore'];
+  readonly checkpoint: CheckpointTarget;
+  readonly producer: RunEventProducer;
+  readonly workflow: ResolvedWorkflow;
+  readonly workspaceName: string;
+}
+
+/** Where the machine starts. */
+interface RunStart {
+  readonly initialStepIndex: number;
+  readonly initialIterationByStepIndex: Record<string, number>;
+  readonly initialPendingFifoInputs?: Readonly<Record<string, unknown>>;
+}
+
+async function executeWithStore(
+  openRun: OpenRun,
+  contractRegistryCache: ContractRegistryCache,
+  { resume, signal }: { resume: boolean; signal: AbortSignal | undefined },
+): Promise<Result<RunConclusion, string>> {
+  const startResult = resume ? await resumeRun(openRun) : await seedRun(openRun);
+  if (startResult.isErr()) {
+    return failBootstrap(openRun.producer, startResult.error);
+  }
+
+  // An abort that arrived while the run was getting ready is honoured here, at
+  // the boundary before any step: see {@link RunWorkflowOptions.signal}.
+  if (signal?.aborted) {
+    return concludeInterrupted(openRun.producer);
+  }
+
+  return driveMachine(openRun, startResult.value, contractRegistryCache, signal);
+}
+
+function checkpointLocationOf({
+  checkpoint,
+  producer,
+  workflow,
+  workspaceName,
+}: OpenRun): BoxLocation {
+  return checkpointLocationFor({
+    runId: producer.runId,
+    workflow: workflow.name,
+    workspace: workspaceName,
+    strategy: checkpoint.strategy,
+  });
+}
+
+/** Continues from the run's own checkpoint. Writes nothing. */
+async function resumeRun(openRun: OpenRun): Promise<Result<RunStart, BootstrapFailure>> {
+  const { boxStore, checkpoint: target, producer, workflow } = openRun;
+
+  const stored = await boxStore.get(checkpointLocationOf(openRun));
+  if (stored.isErr()) {
+    return bootstrapFailure(
+      BOOTSTRAP_STAGE.RESUME,
+      `Failed to load checkpoint for run "${producer.runId}": ${stored.error}`,
     );
   }
 
-  const openedStoreResult = await openWorkflowStore({
-    authoredWorkflow,
-    resolvedWorkflow: workflow,
-    workspace,
-    workspaceLabel,
-    workflowLabel: absoluteWorkflowPath,
-    resolvedTargetFolder,
-  });
-
-  if (openedStoreResult.isErr()) {
-    return failBootstrap(producer, BOOTSTRAP_STAGE.STORE, openedStoreResult.error);
+  const startResult = parseRunCheckpoint(stored.value)
+    .mapErr((problem) => `Invalid checkpoint for run "${producer.runId}": ${problem}`)
+    .andThen((checkpoint) =>
+      resumeStartOf(checkpoint, producer.runId, workflow, target.workflowHash),
+    );
+  if (startResult.isErr()) {
+    return bootstrapFailure(BOOTSTRAP_STAGE.RESUME, startResult.error);
   }
 
-  const { boxStore, close: closeStore } = openedStoreResult.value;
+  producer.restoreIterationCounts(startResult.value.initialIterationByStepIndex);
+  return ok(startResult.value);
+}
 
-  // Seed the database if seedData is present via a single atomic `transact()`.
-  const seedList = workflow.seedData;
-  if (seedList && seedList.length > 0) {
-    const seedStartedAtMs = Date.now();
-    const seedResult = await boxStore.transact({
-      puts: seedList.map((seed) => ({
+/** Where `checkpoint` says run `runId` continues, or why it cannot. */
+function resumeStartOf(
+  checkpoint: RunCheckpoint,
+  runId: string,
+  workflow: ResolvedWorkflow,
+  workflowHash: string,
+): Result<RunStart, string> {
+  if (checkpoint.runId !== runId) {
+    return err(
+      `The checkpoint stored for run "${runId}" belongs to run "${checkpoint.runId}".`,
+    );
+  }
+  if (checkpoint.workflowHash !== undefined && checkpoint.workflowHash !== workflowHash) {
+    return err(
+      `Run "${runId}" cannot be resumed: the steps have changed since it was checkpointed, ` +
+        `so its next step index no longer names the same step. Start a new run instead.`,
+    );
+  }
+  if (checkpoint.status === 'completed') {
+    return err(`Run "${runId}" has already completed and cannot be resumed.`);
+  }
+  if (checkpoint.nextStepIndex >= workflow.stepList.length) {
+    return err(
+      `Checkpoint for run "${runId}" references step index ${checkpoint.nextStepIndex}, which is out of bounds for workflow "${workflow.name}" (${workflow.stepList.length} steps).`,
+    );
+  }
+  return ok({
+    initialStepIndex: checkpoint.nextStepIndex,
+    initialIterationByStepIndex: { ...checkpoint.iterationByStepIndex },
+    ...(checkpoint.pendingFifoInputs !== undefined
+      ? { initialPendingFifoInputs: { ...checkpoint.pendingFifoInputs } }
+      : {}),
+  });
+}
+
+/**
+ * Starts a new run at step 0. The seeds and the initial checkpoint go in one
+ * `transact()`, so no crash can leave one without the other.
+ */
+async function seedRun(openRun: OpenRun): Promise<Result<RunStart, BootstrapFailure>> {
+  const { boxStore, checkpoint: target, producer, workflow, workspaceName } = openRun;
+
+  const existing = await boxStore.get(checkpointLocationOf(openRun));
+  if (existing.isOk()) {
+    return bootstrapFailure(
+      BOOTSTRAP_STAGE.SEED,
+      `Run "${producer.runId}" already exists in workflow "${workflow.name}"; ` +
+        `resume it, or start a new run with a different runId.`,
+    );
+  }
+  if (existing.error !== descriptorFor(target.strategy).emptyReadMessage) {
+    return bootstrapFailure(
+      BOOTSTRAP_STAGE.SEED,
+      `Failed to check existing checkpoint for run "${producer.runId}": ${existing.error}`,
+    );
+  }
+
+  const seedList = workflow.seedData ?? [];
+  const seedStartedAtMs = Date.now();
+  const seedResult = await boxStore.transact({
+    puts: [
+      ...seedList.map((seed) => ({
         content: seed.value,
         location: {
           key: seed.key,
           workflow: workflow.name,
-          workspace: workspace.name,
+          workspace: workspaceName,
           strategy: seed.strategy,
         },
       })),
-    });
+      buildCheckpointBox({
+        runId: producer.runId,
+        workflow: workflow.name,
+        workspace: workspaceName,
+        target,
+        position: { status: 'pending', nextStepIndex: 0 },
+        iterationByStepIndex: {},
+      }),
+    ],
+  });
+  if (seedResult.isErr()) {
+    return bootstrapFailure(
+      BOOTSTRAP_STAGE.SEED,
+      `Database Seeding Failed: ${seedResult.error}`,
+    );
+  }
 
-    if (seedResult.isErr()) {
-      await closeStore();
-      return failBootstrap(
-        producer,
-        BOOTSTRAP_STAGE.SEED,
-        `Database Seeding Failed: ${seedResult.error}`,
-      );
-    }
-
+  if (seedList.length > 0) {
     producer.storageSeed(seedList, Date.now() - seedStartedAtMs);
   }
+  return ok({ initialStepIndex: 0, initialIterationByStepIndex: {} });
+}
 
-
-  // 8. Setup XState machine input
-  //
-  // An abort that arrived during preflight is honoured here, at the boundary
-  // between "getting ready" and "executing": the preflight stages above were
-  // not cancelled mid-way (see {@link RunWorkflowOptions.signal}), but the
-  // machine — and therefore any step — never starts. The run concludes with
-  // an interrupted `run.end` reporting zero step executions.
-  if (signal?.aborted) {
-    await closeStore();
-    producer.end(OUTCOME.INTERRUPTED);
-    return ok({ outcome: OUTCOME.INTERRUPTED });
-  }
-
-  const machine = createWorkflowMachine(
+/** Runs the machine from `start` to a conclusion. The caller owns the store. */
+async function driveMachine(
+  { boxStore, checkpoint, producer, workflow, workspaceName }: OpenRun,
+  { initialStepIndex, initialIterationByStepIndex, initialPendingFifoInputs }: RunStart,
+  contractRegistryCache: ContractRegistryCache,
+  signal: AbortSignal | undefined,
+): Promise<Result<RunConclusion, string>> {
+  const run = new WorkflowRun(
     boxStore,
     contractRegistryCache,
-    preflightTimeoutMs,
+    {
+      checkpoint,
+      signal,
+      createStepHandlerContext: (stepSignal) => producer.createStepHandlerContext(stepSignal),
+      // Derives `step.start`/`step.end` from the run's phase changes.
+      onTransition: (snapshot) => producer.observe(snapshot),
+    },
+    {
+      params: { runId: producer.runId, workflow, workspace: workspaceName },
+      execution: {
+        todoStep: {
+          index: initialStepIndex,
+          ...(initialPendingFifoInputs !== undefined
+            ? { pendingFifoInputs: { ...initialPendingFifoInputs } }
+            : {}),
+        },
+        doneStep: null,
+        iterationByStepIndex: initialIterationByStepIndex,
+      },
+    },
   );
-  const input = {
-    params: {
-      runId: producer.runId,
-      workflow,
-      workspace: workspace.name,
-    },
-    execution: {
-      todoStep: { index: 0 },
-      doneStep: null,
-    },
-    boxStore,
-  };
 
-  const actor = createActor(machine, { input });
-
-  // 9. Derive `step.start`/`step.end` from the machine's transitions.
-  //
-  // Subscribed before the completion watcher below so the producer sees every
-  // snapshot, including the initial one `start()` emits.
-  actor.subscribe({
-    next(state) {
-      producer.observe(state);
-    },
-  });
-
-  // Workflow-authored `observability/log` lines join the same stream for the
-  // duration of the run, and only for that duration.
-  producer.installLogChannel();
-
-  // 10. Execute machine and return promise result
-  //
-  // The abort seam (OBSERVABILITY.md, "Event kinds"): the machine already has a
-  // `STOP` event whose transition — from anywhere inside `running` — lands in
-  // the final `stopping` state, stopping whatever actor is invoked without
-  // waiting for it. That is exactly the graceful-shutdown contract: no new
-  // step is selected, an in-flight handler's promise is abandoned (XState
-  // discards a stopped actor's result), and the machine reaches `done`
-  // synchronously, so the run concludes promptly. The producer is told first
-  // (`markInterrupted`) so the stop's own transition abandons the in-flight
-  // step instead of fabricating an error `step.end` for it. The grace timer
-  // is a pure backstop bounding the wait even if the machine somehow failed
-  // to conclude.
+  // The abort seam (OBSERVABILITY.md, "Event kinds"). `stop` selects no new
+  // step, abandons an in-flight handler's promise and concludes the run before
+  // it returns, so even a permanently blocked handler cannot hold the run. The
+  // producer is told first so the stop's own phase change abandons the step in
+  // flight instead of fabricating an error `step.end` for it.
   let interruptRequested = false;
-  let graceTimer: NodeJS.Timeout | undefined;
-  let onAbort: (() => void) | undefined;
+  const onAbort = (): void => {
+    interruptRequested = true;
+    producer.markInterrupted();
+    run.stop();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+
   try {
-    await new Promise<void>((resolve, reject) => {
-      actor.subscribe({
-        next(state) {
-          if (state.status === 'done') {
-            resolve();
-          }
-        },
-        error(e) {
-          reject(e);
-        },
-      });
-
-      if (signal) {
-        onAbort = (): void => {
-          if (interruptRequested) {
-            return;
-          }
-          interruptRequested = true;
-          producer.markInterrupted();
-          if (actor.getSnapshot().status === 'active') {
-            actor.send({ type: 'STOP' });
-          }
-          graceTimer = setTimeout(resolve, INTERRUPT_GRACE_MS);
-          graceTimer.unref();
-        };
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      actor.start();
-
-      // `addEventListener` on an already-aborted signal never fires, so an
-      // abort that slipped in between the step 8 check and the wiring above is
-      // picked up here by hand.
-      if (signal?.aborted) {
-        onAbort?.();
-      }
-    });
-
+    // Actors report failures as a `Result`, not a rejection, so a run that
+    // failed still resolves: the context error is the only sign of it.
+    const { error } = await run.start();
     if (interruptRequested) {
-      // Backstop path only: if the grace timer, not the machine's own `done`,
-      // resolved the wait, stop the actor so nothing of it outlives the run.
-      if (actor.getSnapshot().status === 'active') {
-        actor.stop();
-      }
-      // The final event, with the step counts of the executions that actually
-      // reported; no `severity`, no `error` — an operator stop is intent, not
-      // an alarm (OBSERVABILITY.md, "`severity`").
-      producer.end(OUTCOME.INTERRUPTED);
-      return ok({ outcome: OUTCOME.INTERRUPTED });
+      return concludeInterrupted(producer);
     }
-
-    // The preflight actor reports failures as a `Result`, not a rejection, so a
-    // machine that stopped on a bootstrap error still resolves the promise
-    // above. The context error is the only signal that the run did not succeed.
-    const runError = actor.getSnapshot().context.error;
-    if (runError) {
-      // `timeoutMs` rides the machine's error whenever a runner bound is what
-      // ended the run — a bounded step's, or preflight's. Passing it through
-      // puts `timed_out`/`timeout_ms` on the `run.end`, which for a **preflight**
-      // timeout is the only event that can carry it: no step ever started, so
-      // there is no `step.end` to mark. See `machine-types.ts`'s `error` doc for
-      // why the field travels beside the message rather than inside it.
-      producer.end(
-        OUTCOME.ERROR,
-        {
-          message: runError.message,
-          ...(runError.stack ? { stack: runError.stack } : {}),
-        },
-        runError.timeoutMs,
-      );
-      return err(`Workflow execution failed: ${runError.message}`);
+    if (error) {
+      return failExecution(producer, error);
     }
-
     producer.end(OUTCOME.OK);
     return ok({ outcome: OUTCOME.OK });
   } catch (e) {
-    producer.end(OUTCOME.ERROR, { message: getErrorMessage(e) });
-    return err(`Workflow execution failed: ${getErrorMessage(e)}`);
+    return failExecution(producer, { message: getErrorMessage(e) });
   } finally {
-    if (graceTimer !== undefined) {
-      clearTimeout(graceTimer);
-    }
-    if (signal !== undefined && onAbort !== undefined) {
-      signal.removeEventListener('abort', onAbort);
-    }
-    producer.uninstallLogChannel();
-    await closeStore();
+    signal?.removeEventListener('abort', onAbort);
   }
 }

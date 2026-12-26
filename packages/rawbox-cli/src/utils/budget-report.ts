@@ -1,7 +1,11 @@
 import pc from 'picocolors';
-import { LMDB_INPAGE_KEY_PLUS_VALUE_MAX } from '@rawbox/store';
+import { LMDB_INPAGE_KEY_PLUS_VALUE_MAX, budgetForStorage } from '@rawbox/store';
 import type { KeyBudget, StorageBudget, UnbudgetableKey } from '@rawbox/store';
-import { collectStorageBindingList } from '@rawbox/runner';
+import {
+  boxStorageFor,
+  collectBoundStorageKeys,
+  collectStorageBindingList,
+} from '@rawbox/runner';
 import type { Workflow } from '@rawbox/runner';
 
 // ---------------------------------------------------------------------------
@@ -205,7 +209,7 @@ export function formatStorageBudgetSummaryLines(
   >,
   scopeLabel: string,
 ): string[] {
-  const dbiWord = budget.workflowCount === 1 ? 'workflow' : 'workflows';
+  const dbiWord = budget.workflowCount === 1 ? "workflow's" : "workflows'";
 
   return [
     `${scopeLabel}: ${pc.bold('dataBytesMax')} ≤ ${budget.dataBytesMax} bytes ` +
@@ -215,7 +219,7 @@ export function formatStorageBudgetSummaryLines(
       `declared strategies.`,
     `${scopeLabel}: ${pc.bold('recommendedVolumeBytes')} = ${budget.recommendedVolumeBytes} bytes ` +
       `(${budget.pageCountMax} LMDB pages for those entries, plus the ` +
-      `environment and ${budget.workflowCount} ${dbiWord}' dbis, ` +
+      `environment and ${budget.workflowCount} ${dbiWord} dbis, ` +
       `× ${budget.residualFactor} residual, page-rounded) — this is a DIFFERENT ` +
       `number from dataBytesMax, and a different computation, not that one ` +
       `scaled; size the VOLUME or CONTAINER this workspace runs on with THIS ` +
@@ -301,7 +305,7 @@ export function formatWorkspaceUnbudgetableKeyLines(
 // ---------------------------------------------------------------------------
 
 /** One cross-workflow input, resolved to the key and its declared owner. */
-export interface CrossWorkflowRead {
+interface CrossWorkflowRead {
   readonly key: string;
   readonly owningWorkflow: string;
   /** The step's `label:`, when it has one — mirrors `StorageBinding.stepLabel`. */
@@ -321,23 +325,16 @@ export interface CrossWorkflowRead {
  * from two different declared owners is a document a reader should see in
  * full, however unlikely.
  *
- * `binding.owningWorkflow` is a **field read**. This used to be a targeted
- * re-lookup into `workflow.steps[n].inputs` for the `workflow:` value, because
- * a `StorageBinding` carried only the fact *that* a binding was
- * cross-workflow. Now that ownership can be declared on the key table the
- * traversal knows the owner either way — from the binding's own `workflow:`,
- * or from `storage.keys.<key>.workflow` — so the re-lookup is gone along with
- * the index-parsing it needed, and a shorthand `inputs: { ms: shared_state }`
- * on a foreign key is reported here as well, which the old lookup could not
- * have seen at all.
+ * `binding.owningWorkflow` covers both spellings of ownership: the binding's
+ * own `workflow:`, and `storage.keys.<key>.workflow`. A shorthand
+ * `inputs: { ms: shared_state }` on a foreign key is therefore reported too.
  *
- * Restricted to `inputs`, which is what "read" means and what the removed
- * lookup enforced by only ever searching that record. A *write* to a foreign
+ * Restricted to `inputs`, which is what "read" means. A *write* to a foreign
  * key is not a cross-workflow anything — it is rejected outright by
  * `validateStorageOwnership` (`@rawbox/runner`), long before a budget is
  * printed.
  */
-export function collectCrossWorkflowReads(
+function collectCrossWorkflowReads(
   workflow: Workflow,
 ): CrossWorkflowRead[] {
   const readList: CrossWorkflowRead[] = [];
@@ -375,7 +372,7 @@ export function collectCrossWorkflowReads(
  * so a caller that loops over the result adds no output at all rather than
  * an empty section.
  */
-export function formatCrossWorkflowReadLines(
+function formatCrossWorkflowReadLines(
   crossWorkflowReadList: readonly CrossWorkflowRead[],
   isKnownInWorkspace?: (owningWorkflow: string) => boolean,
 ): string[] {
@@ -394,4 +391,52 @@ export function formatCrossWorkflowReadLines(
       `are counted in that workflow's budget, not this one.`
     );
   });
+}
+
+// ---------------------------------------------------------------------------
+// One workflow's whole report
+// ---------------------------------------------------------------------------
+
+/**
+ * What a workflow can write, in bytes.
+ *
+ * Keys named only in a step binding are included: one resolves to
+ * `defaultStrategy` and is written at run time, so a total without it would
+ * under-state the workflow.
+ *
+ * `boxStorageFor`, **never** `workflow.storage` spread directly:
+ * `budgetForStorage` cannot read `storage.keys` (`key-table.ts` in
+ * `@rawbox/runner` says why), and the spread type-checks while charging
+ * nothing.
+ */
+export function budgetForWorkflow(workflow: Workflow): StorageBudget {
+  return budgetForStorage({
+    ...boxStorageFor(workflow.storage),
+    boundKeyList: collectBoundStorageKeys(workflow),
+  });
+}
+
+/**
+ * Every line of one workflow's budget report, in print order: each key, the
+ * keys no budget applies to, the notes on both, the cross-workflow reads the
+ * figures leave out, then the totals.
+ *
+ * `isKnownInWorkspace` is {@link formatCrossWorkflowReadLines}'s.
+ */
+export function formatWorkflowBudgetLines(
+  workflow: Workflow,
+  budget: StorageBudget,
+  isKnownInWorkspace?: (owningWorkflow: string) => boolean,
+): string[] {
+  const boundKeyNote = formatBoundKeyNoteLine(budget);
+  const unbudgetableNote = formatUnbudgetableKeyNoteLine(budget);
+
+  return [
+    ...budget.keyBudgetList.map(formatKeyBudgetLine),
+    ...budget.unbudgetableKeyList.map(formatUnbudgetableKeyLine),
+    ...(boundKeyNote ? [boundKeyNote] : []),
+    ...(unbudgetableNote ? [unbudgetableNote] : []),
+    ...formatCrossWorkflowReadLines(collectCrossWorkflowReads(workflow), isKnownInWorkspace),
+    ...formatStorageBudgetSummaryLines(budget, `Workflow "${workflow.name}"`),
+  ];
 }

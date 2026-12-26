@@ -4,19 +4,23 @@ import type {
   Contract,
   ContractRegistry,
 } from './contract-registry-types.js';
-import type { DefinitionLocation } from '../definition/definition-types.js';
 
 export class ContractRegistryCache {
+  protected readonly registryMap: Map<string, ContractRegistry<Contract>>;
+
   /**
    * Creates an instance of ContractRegistryCache.
-   * @param registryMap - A map to store loaded registries, keyed by their SHA-256 content-hash.
+   * @param registryMap - A map to seed loaded registries, keyed by their SHA-256 content-hash.
+   *   Cloned at construction so later mutations on the caller's map cannot affect cache state.
    */
   public constructor(
-    protected readonly registryMap: Map<
+    registryMap: Map<
       string,
       ContractRegistry<Contract>
     > = new Map<string, ContractRegistry<Contract>>(),
-  ) {}
+  ) {
+    this.registryMap = new Map(registryMap);
+  }
 
   /**
    * Computes a stable, deterministic SHA-256 hash for a registry based on its sorted contractRecord keys.
@@ -26,11 +30,13 @@ export class ContractRegistryCache {
   public static computeHash(
     contractRegistry: ContractRegistry<Contract>,
   ): string {
-    const sortedRecord: Record<string, Contract> = {};
-    const sortedKeys = Object.keys(contractRegistry.contractRecord).sort();
-    for (const key of sortedKeys) {
-      sortedRecord[key] = contractRegistry.contractRecord[key]!;
-    }
+    // Same order as `Object.keys(...).sort()`: both compare UTF-16 code units.
+    const sortedRecord: Record<string, Contract> = Object.fromEntries(
+      // Keys are unique, so two never compare equal.
+      Object.entries(contractRegistry.contractRecord).sort(([a], [b]) =>
+        a < b ? -1 : 1,
+      ),
+    );
     return crypto
       .createHash('sha256')
       .update(JSON.stringify(sortedRecord))
@@ -51,19 +57,6 @@ export class ContractRegistryCache {
   }
 
   /**
-   * Adds multiple ContractRegistry instances to the cache.
-   * @param contractRegistries - An array of ContractRegistry instances to add.
-   * @returns An array of computed SHA-256 hash keys in the same order.
-   */
-  public addContractRegistries(
-    contractRegistries: ContractRegistry<Contract>[],
-  ): string[] {
-    return contractRegistries.map((registry) =>
-      this.addContractRegistry(registry),
-    );
-  }
-
-  /**
    * Retrieves a ContractRegistry instance from the cache by its SHA-256 hash.
    * @param hash - The SHA-256 hash of the registry to retrieve.
    * @returns The ContractRegistry instance if found, otherwise undefined.
@@ -77,34 +70,5 @@ export class ContractRegistryCache {
     return this.registryMap.get(hash) as
       | ContractRegistry<TContract>
       | undefined;
-  }
-
-  /**
-   * Gets a copy of the internal registry map.
-   * @returns A Map where keys are SHA-256 registry hashes and values are ContractRegistry instances.
-   */
-  public getContractRegistryMap(): Map<
-    string,
-    ContractRegistry<Contract>
-  > {
-    return structuredClone(this.registryMap);
-  }
-
-  /**
-   * Returns a list of definition locations for all cached registry schemas.
-   */
-  public getDefinitionLocationList(): DefinitionLocation[] {
-    const result = Array.from(this.registryMap.values()).flatMap(
-      (contractRegistry) => {
-        const definitionPathList = Object.keys(contractRegistry.contractRecord);
-        const hash = ContractRegistryCache.computeHash(contractRegistry);
-        return definitionPathList.map((definitionPath) => ({
-          contractRegistryHash: hash,
-          definitionPath: definitionPath,
-        }));
-      },
-    );
-
-    return result;
   }
 }

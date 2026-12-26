@@ -4,40 +4,23 @@ import type {
   ObjectSchemaLike,
   SpecificContractRegistry,
 } from '../../core/contracts/contract-registry-types.js';
-import type { Handler } from '../../core/definition/definition-types.js';
+import {
+  DefinitionBuilderBase,
+  type ContractHandler,
+  type ContractPath,
+} from '../../core/definition/definition-builder.js';
 import { ControlFlowDefinition, OutputSchema } from './control-flow-definition.js';
 
 export class ControlFlowDefinitionBuilder<
   TContractRecord extends ContractRecord<
     ControlFlowContract<ObjectSchemaLike, ObjectSchemaLike>
   >,
-> {
-  public constructor(private readonly contractRecord: TContractRecord) {}
-
-  public createDefinition<K extends Extract<keyof TContractRecord, string>>(
+> extends DefinitionBuilderBase<TContractRecord> {
+  public readonly createDefinition = <K extends ContractPath<TContractRecord>>(
     definitionPath: K,
-    handler: Handler<
-      TContractRecord[K]['errorSchema'],
-      TContractRecord[K]['inputSchema'],
-      typeof OutputSchema
-    >,
-  ): ControlFlowDefinition<TContractRecord[K]> {
-    const ContractRecord = this.contractRecord;
-
-    const contract = ContractRecord[definitionPath];
-    if (!contract) {
-      throw new Error(
-        `Contract for definition path "${definitionPath}" not found`,
-      );
-    }
-    const controlFlowDefinition = new ControlFlowDefinition(contract, handler);
-
-    return controlFlowDefinition;
-  }
-
-  public getDefinitionCreator(): this['createDefinition'] {
-    return this.createDefinition.bind(this) as this['createDefinition'];
-  }
+    handler: ContractHandler<TContractRecord, K, typeof OutputSchema>,
+  ): ControlFlowDefinition<TContractRecord[K]> =>
+    new ControlFlowDefinition(this.resolveContract(definitionPath), handler);
 }
 
 export function getControlFlowDefinitionBuilder<
@@ -47,8 +30,7 @@ export function getControlFlowDefinitionBuilder<
 >(
   contractRegistry: SpecificContractRegistry<TContractRecord>,
 ): ControlFlowDefinitionBuilder<TContractRecord>['createDefinition'] {
-  const builder = new ControlFlowDefinitionBuilder(
+  return new ControlFlowDefinitionBuilder(
     contractRegistry.contractRecord,
-  );
-  return builder.getDefinitionCreator();
+  ).getDefinitionCreator();
 }

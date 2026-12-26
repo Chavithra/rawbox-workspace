@@ -102,6 +102,11 @@ const EVENT_LIST: readonly RunEvent[] = [
   { ...ENVELOPE, event: RUN_EVENT.RUN_START, format: RUN_EVENT_FORMAT },
   {
     ...ENVELOPE,
+    event: RUN_EVENT.RUN_PLAN,
+    steps: [{ index: 0, label: 'tick', input: { ms: 'example:sleep_ms' }, output: {}, error: {} }],
+  },
+  {
+    ...ENVELOPE,
     event: RUN_EVENT.SEED_OVERRIDE_APPLIED,
     overrides: [{ key: 'sleep_ms', source: '--seed' }],
   },
@@ -283,6 +288,12 @@ describe('createNdjsonFileSink — byte-for-byte identical to the appendFileSync
     const errorLog = casePath('pino', 'run.error.ndjson');
     const sink = createNdjsonFileSink(log, errorLog, { async: isAsync });
     for (const event of eventList) {
+      // `run.end` is written past an asynchronous write still in flight, which
+      // reorders the file (see `createNdjsonSink`). Nothing is in flight here, so
+      // the comparison does not depend on how busy the thread pool is.
+      if (event.event === RUN_EVENT.RUN_END) {
+        await sink.flush?.();
+      }
       sink.emit(event);
     }
     await sink.flush?.();
@@ -496,6 +507,54 @@ describe('createNdjsonFileSink — best effort, never fails the run', () => {
   });
 });
 
+describe('a write that fails after the descriptor was opened', () => {
+  /** A read-only descriptor: every write to it fails with EBADF. */
+  function readOnlyFd(): number {
+    const filePath = casePath('read-only');
+    fsSync.writeFileSync(filePath, '');
+    return fsSync.openSync(filePath, 'r');
+  }
+
+  it.each([
+    { mode: 'sync', async: false },
+    { mode: 'buffered', async: true },
+  ])('disables the stream with one diagnostic, in $mode mode', async ({ async }) => {
+    const fd = readOnlyFd();
+    try {
+      const sink = createNdjsonStdoutSink({ async }, fd);
+      const eventList = EVENT_LIST.filter((event) => event.event !== RUN_EVENT.RUN_END);
+      for (const event of [...eventList, ...eventList]) {
+        sink.emit(event);
+      }
+      await sink.flush?.();
+      await sink.close?.();
+
+      expect(errorList).toEqual([
+        `[rawbox] failed to write "<fd ${fd}>", further writes disabled: EBADF: bad file descriptor, write`,
+      ]);
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  });
+
+  it('reports a buffered write that only fails at the flush', async () => {
+    const fd = readOnlyFd();
+    try {
+      const sink = createNdjsonStdoutSink({ async: true }, fd);
+      sink.emit(EVENT_LIST[0]!);
+      expect(errorList).toEqual([]);
+
+      await sink.flush?.();
+
+      expect(errorList).toHaveLength(1);
+      expect(errorList[0]).toContain('further writes disabled: EBADF');
+      await sink.close?.();
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  });
+});
+
 describe('createNdjsonFileSink — sync by default, buffered on request', () => {
   it('writes every line before returning when nothing configures it', () => {
     const log = casePath('run.ndjson');
@@ -517,15 +576,16 @@ describe('createNdjsonFileSink — sync by default, buffered on request', () => 
   it('buffers with `async: true`, and `close()` is what lands it', async () => {
     const log = casePath('run.ndjson');
     const sink = createNdjsonFileSink(log, casePath('run.error.ndjson'), { async: true });
-    // Everything but the terminal event, which is flushed on its own terms.
-    for (const event of EVENT_LIST.slice(0, -1)) {
+    // Under the 4096-byte buffer, which would otherwise write on its own terms.
+    const buffered = EVENT_LIST.slice(0, 5);
+    for (const event of buffered) {
       sink.emit(event);
     }
     expect(readLines(log)).toEqual([]);
 
     await sink.flush?.();
     await sink.close?.();
-    expect(readLines(log)).toEqual(EVENT_LIST.slice(0, -1).map((event) => JSON.stringify(event)));
+    expect(readLines(log)).toEqual(buffered.map((event) => JSON.stringify(event)));
   });
 
   it('makes `run.end` durable the instant it is emitted, in buffered mode too', () => {
@@ -535,12 +595,15 @@ describe('createNdjsonFileSink — sync by default, buffered on request', () => 
     // per run, not per event.
     const log = casePath('run.ndjson');
     const sink = createNdjsonFileSink(log, casePath('run.error.ndjson'), { async: true });
-    for (const event of EVENT_LIST) {
+    // Under the 4096-byte buffer, so nothing was handed to an asynchronous write
+    // before `run.end`: the synchronous flush does not wait for one in flight.
+    const eventList = [...EVENT_LIST.slice(0, 5), EVENT_LIST.at(-1)!];
+    for (const event of eventList) {
       sink.emit(event);
     }
     // No flush and no close: the whole stream, `run.end` included, is on disk
     // because writing `run.end` flushed it.
-    expect(readLines(log)).toEqual(EVENT_LIST.map((event) => JSON.stringify(event)));
+    expect(readLines(log)).toEqual(eventList.map((event) => JSON.stringify(event)));
   });
 
   it('flushes the error log on `run.end` too', () => {
@@ -733,6 +796,7 @@ describe('createNdjsonFileSink — `logs.steps`, the step-detail policy', () => 
     expect(new Set(mustSurvive.map((event) => event.event))).toEqual(
       new Set([
         RUN_EVENT.RUN_START,
+        RUN_EVENT.RUN_PLAN,
         RUN_EVENT.RUN_END,
         RUN_EVENT.LOG,
         RUN_EVENT.LOG_ROTATE,
@@ -762,7 +826,7 @@ describe('createNdjsonFileSink — `logs.steps`, the step-detail policy', () => 
     async (steps) => {
       // The invariant the whole policy is bounded by: losing successful step
       // records is the trade an operator makes, losing the failing step's
-      // `input`/`output` is not. `isFailureEvent`'s route carries no transform
+      // `output`/`error` is not. `isFailureEvent`'s route carries no transform
       // under any value.
       const eventList = [...EVENT_LIST, FAILED_STEP_END, FAILED_RUN_END];
       const errorLog = casePath('run.error.ndjson');

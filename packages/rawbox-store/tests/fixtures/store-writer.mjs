@@ -30,6 +30,8 @@
  *   valueSizeMax  per-value limit for both keys
  *   payloadBytes  filler bytes per queued element
  *   batchCount    number of batches
+ *   durationMsMin keep writing batches until this much time has passed, however
+ *                 fast the disk is
  *   batchSize     enqueue+dequeue pairs per batch
  *   sleepMs       pause between batches, spreading the run over wall time
  *   drainRatio    fraction of each batch's enqueues that are dequeued again
@@ -59,6 +61,7 @@ const {
   valueSizeMax = 8192,
   payloadBytes = 512,
   batchCount = 100,
+  durationMsMin = 0,
   batchSize = 8,
   sleepMs = 2,
   drainRatio = 1,
@@ -118,7 +121,13 @@ let sequence = 0;
 
 const drainPerBatch = Math.max(0, Math.round(batchSize * drainRatio));
 
-for (let batch = 0; batch < batchCount; batch += 1) {
+const startedAt = Date.now();
+
+for (
+  let batch = 0;
+  batch < batchCount || Date.now() - startedAt < durationMsMin;
+  batch += 1
+) {
   for (let index = 0; index < batchSize; index += 1) {
     sequence += 1;
 

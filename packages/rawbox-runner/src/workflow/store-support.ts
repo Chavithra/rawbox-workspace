@@ -161,8 +161,11 @@ function collectStrategyDeclarationList(
  * must not — a silent fallback would put a workflow's data in a file when its
  * author asked for a server, and nothing downstream would say so.
  */
-function describeUnwiredStrategy(declaration: StrategyDeclaration): string {
-  const wired = WIRED_STRATEGY_NAME_LIST.join(', ');
+function describeUnwiredStrategy(
+  declaration: StrategyDeclaration,
+  wiredStrategyNameList: readonly BoxStrategy['name'][],
+): string {
+  const wired = wiredStrategyNameList.join(', ');
 
   return (
     `Strategy "${declaration.name}" is declared at ${declaration.path}, but this ` +
@@ -197,18 +200,26 @@ function describeUnwiredStrategy(declaration: StrategyDeclaration): string {
  * author converting a document should get the whole list in one pass.
  *
  * @param workflow - The authored workflow document, already schema-valid.
+ * @param wiredStrategyNameList - Strategies with a wired store in this build;
+ *   defaults to {@link WIRED_STRATEGY_NAME_LIST}.
  * @returns One diagnostic per declaration, in document order.
  */
-export function collectUnwiredStrategyProblems(workflow: Workflow): string[] {
+export function collectUnwiredStrategyProblems(
+  workflow: Workflow,
+  wiredStrategyNameList: readonly BoxStrategy['name'][] = WIRED_STRATEGY_NAME_LIST,
+): string[] {
+  const unwired = STRATEGY_NAME_LIST.filter(
+    (name) => !wiredStrategyNameList.includes(name),
+  );
   // Cheap and exact: when every strategy the union admits is wired, there is
   // nothing any document can declare that this function could report.
-  if (UNWIRED_STRATEGY_NAME_LIST.length === 0) {
+  if (unwired.length === 0) {
     return [];
   }
 
   return collectStrategyDeclarationList(workflow)
-    .filter((declaration) =>
-      UNWIRED_STRATEGY_NAME_LIST.includes(declaration.name),
-    )
-    .map(describeUnwiredStrategy);
+    .filter((declaration) => unwired.includes(declaration.name))
+    .map((declaration) =>
+      describeUnwiredStrategy(declaration, wiredStrategyNameList),
+    );
 }

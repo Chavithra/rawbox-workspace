@@ -8,9 +8,14 @@ import { runsListCommand } from '../src/commands/runs/list.js';
 import { runsShowCommand } from '../src/commands/runs/show.js';
 import { runsTailCommand } from '../src/commands/runs/tail.js';
 import { runsPruneCommand } from '../src/commands/runs/prune.js';
-import { registryFilePathFor, runsDirFor } from '../src/runs/registry-io.js';
-import { RUN_REGISTRY_FORMAT, RUN_STATUS, type RunRegistryEntry } from '../src/runs/types.js';
-import type { ProcessProbe } from '../src/runs/pid-probe.js';
+import {
+  registryFilePathFor,
+  runsDirFor,
+  RUN_REGISTRY_FORMAT,
+  RUN_STATUS,
+  type RunRegistryEntry,
+} from '@rawbox/runner/observe';
+import { probeProcess, type ProcessProbe } from '@rawbox/runner';
 
 // ---------------------------------------------------------------------------
 // Smoke coverage for the `runs` CLI command surface, over synthetic fixtures
@@ -23,13 +28,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.join(__dirname, 'temp-runs-cli-test');
 
 let logSpy: ReturnType<typeof vi.spyOn>;
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 beforeEach(async () => {
   await fs.rm(rootDir, { recursive: true, force: true });
   await fs.mkdir(rootDir, { recursive: true });
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-  exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  exitCode = undefined;
   vi.spyOn(p.log, 'error').mockImplementation((() => undefined) as never);
   vi.spyOn(p.log, 'info').mockImplementation((() => undefined) as never);
 });
@@ -89,9 +94,9 @@ describe('runs list', () => {
   it('lists a workspace\'s runs as text, with a status column', async () => {
     const fixture = await makeFixture('list-text', 'run-1', { status: RUN_STATUS.OK, steps_total: 2, steps_failed: 0, duration_ms: 123 }, []);
 
-    await runsListCommand({ workspace: fixture.workspacePath, output: 'text' });
+    exitCode = await runsListCommand({ workspace: fixture.workspacePath, output: 'text' });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const text = loggedText();
     expect(text).toContain('run-1');
     expect(text).toContain('wf');
@@ -102,7 +107,7 @@ describe('runs list', () => {
     const fixture = await makeFixture('list-json', 'run-2', { status: RUN_STATUS.RUNNING }, []);
 
     const deadProbe = (): ProcessProbe => ({ alive: false });
-    await runsListCommand({ workspace: fixture.workspacePath, output: 'json', probe: deadProbe });
+    exitCode = await runsListCommand({ workspace: fixture.workspacePath, output: 'json', probe: deadProbe });
 
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed).toHaveLength(1);
@@ -118,9 +123,9 @@ describe('runs list', () => {
     // `resolveStoreTarget`, the same helper `workspace status`/`store list` use.
     const fixture = await makeFixture('list-dir', 'run-dir-1', { status: RUN_STATUS.OK }, []);
 
-    await runsListCommand({ workspace: fixture.workspaceDir, output: 'json' });
+    exitCode = await runsListCommand({ workspace: fixture.workspaceDir, output: 'json' });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed).toHaveLength(1);
     expect(printed[0].run_id).toBe('run-dir-1');
@@ -130,16 +135,16 @@ describe('runs list', () => {
     const emptyDir = path.join(rootDir, 'no-workspace-here');
     await fs.mkdir(emptyDir, { recursive: true });
 
-    await runsListCommand({ workspace: emptyDir, output: 'text' });
+    exitCode = await runsListCommand({ workspace: emptyDir, output: 'text' });
 
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(exitCode).toBe(1);
   });
 
   it('scans project-wide from cwd when no workspace is given', async () => {
     await makeFixture('scan-a', 'run-a', {}, []);
     await makeFixture('scan-b', 'run-b', {}, []);
 
-    await runsListCommand({ output: 'json', cwd: rootDir });
+    exitCode = await runsListCommand({ output: 'json', cwd: rootDir });
 
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed.map((entry: RunRegistryEntry) => entry.run_id).sort()).toEqual(['run-a', 'run-b']);
@@ -159,9 +164,9 @@ describe('runs show', () => {
       ],
     );
 
-    await runsShowCommand('run-show-1', { output: 'json', cwd: rootDir });
+    exitCode = await runsShowCommand('run-show-1', { output: 'json', cwd: rootDir });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed.entry.run_id).toBe('run-show-1');
     expect(printed.entry.displayStatus).toBe('ok');
@@ -171,13 +176,13 @@ describe('runs show', () => {
   });
 
   it('fails clearly when no run with that id exists anywhere under cwd', async () => {
-    await runsShowCommand('run-does-not-exist', { cwd: rootDir });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    exitCode = await runsShowCommand('run-does-not-exist', { cwd: rootDir });
+    expect(exitCode).toBe(1);
   });
 
   it('summarises a new-format log (run.heartbeat/step.progress/severity) without erroring', async () => {
     // The log-summary reader is a generic line-by-line JSON parse
-    // (`../src/runs/log-summary.js`), not a schema check — a stream carrying
+    // (`@rawbox/runner`'s `observe/log-summary.ts`), not a schema check — a stream carrying
     // kinds and fields it predates must not throw, and every parseable line
     // still counts (OBSERVABILITY.md, "Versioning"'s additive rule).
     await makeFixture(
@@ -225,9 +230,9 @@ describe('runs show', () => {
       ],
     );
 
-    await expect(runsShowCommand('run-show-2', { output: 'json', cwd: rootDir })).resolves.toBeUndefined();
+    exitCode = await runsShowCommand('run-show-2', { output: 'json', cwd: rootDir });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed.summary.totalEvents).toBe(6);
     expect(printed.summary.eventCounts['run.heartbeat']).toBe(1);
@@ -242,7 +247,7 @@ describe('runs tail', () => {
     const writes: string[] = [];
     await makeFixture('tail-scenario', 'run-tail-1', {}, ['{"event":"run.start"}', '{"event":"run.end"}']);
 
-    await runsTailCommand('run-tail-1', { cwd: rootDir, write: (text) => writes.push(text) });
+    exitCode = await runsTailCommand('run-tail-1', { cwd: rootDir, write: (text) => writes.push(text) });
 
     const combined = writes.join('');
     expect(combined).toContain('"event":"run.start"');
@@ -280,7 +285,7 @@ describe('runs prune (CLI wrapper)', () => {
     const fixtureOld = await makeFixture('prune-cli', 'run-old', { started_at: new Date(Date.now() - 100_000).toISOString() }, []);
     await makeFixture('prune-cli', 'run-new', { started_at: new Date().toISOString() }, []);
 
-    await runsPruneCommand({ workspace: fixtureOld.workspacePath, keep: 1, output: 'json' });
+    exitCode = await runsPruneCommand({ workspace: fixtureOld.workspacePath, keep: 1, output: 'json' });
 
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed).toHaveLength(1);
@@ -297,6 +302,40 @@ describe('runs prune (CLI wrapper)', () => {
   // built-in default.
   // ---------------------------------------------------------------------------
 
+  it('prunes the workspace whose document a directory holds', async () => {
+    const fixture = await makeFixture('prune-dir', 'run-old', { started_at: new Date(Date.now() - 100_000).toISOString() }, []);
+    await makeFixture('prune-dir', 'run-new', { started_at: new Date().toISOString() }, []);
+
+    exitCode = await runsPruneCommand({ workspace: fixture.workspaceDir, keep: 1, output: 'json' });
+
+    expect(exitCode).toBe(0);
+    await expect(fs.stat(registryFilePathFor(fixture.targetFolder, 'run-old'))).rejects.toThrow('ENOENT');
+  });
+
+  it('refuses a bare name instead of pruning the only workspace it can find', async () => {
+    const fixture = await makeFixture('prune-bare-name', 'run-old', { started_at: new Date(Date.now() - 100_000).toISOString() }, []);
+    await makeFixture('prune-bare-name', 'run-new', { started_at: new Date().toISOString() }, []);
+
+    exitCode = await runsPruneCommand({ workspace: 'a-typo', keep: 1, cwd: fixture.workspaceDir });
+
+    expect(exitCode).toBe(1);
+    expect(p.log.error).toHaveBeenCalledWith(expect.stringContaining('"a-typo"'));
+    await expect(fs.stat(registryFilePathFor(fixture.targetFolder, 'run-old'))).resolves.toBeDefined();
+  });
+
+  it('prunes nothing when the named workspace document does not load', async () => {
+    // Default bounds are not the workspace's bounds: applying them could delete
+    // runs its own `logs.prune:` keeps.
+    const fixture = await makeFixture('prune-broken-doc', 'run-old', {}, []);
+    await fs.writeFile(fixture.workspacePath, 'kind: Workspace\nname: [unterminated\n', 'utf-8');
+
+    exitCode = await runsPruneCommand({ workspace: fixture.workspacePath, keep: 0, output: 'json' });
+
+    expect(exitCode).toBe(1);
+    expect(p.log.error).toHaveBeenCalledWith(expect.stringContaining(fixture.workspacePath));
+    await expect(fs.stat(registryFilePathFor(fixture.targetFolder, 'run-old'))).resolves.toBeDefined();
+  });
+
   it('picks up logs.prune from the workspace document when no --keep flag is given', async () => {
     const fixtureOld = await makeFixture('prune-logs-doc', 'run-old', { started_at: new Date(Date.now() - 100_000).toISOString() }, []);
     await makeFixture('prune-logs-doc', 'run-new', { started_at: new Date().toISOString() }, []);
@@ -307,7 +346,7 @@ describe('runs prune (CLI wrapper)', () => {
       'utf-8',
     );
 
-    await runsPruneCommand({ workspace: fixtureOld.workspacePath, output: 'json' });
+    exitCode = await runsPruneCommand({ workspace: fixtureOld.workspacePath, output: 'json' });
 
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed[0].result.prunedList.map((pruned: { runId: string }) => pruned.runId)).toEqual(['run-old']);
@@ -324,7 +363,7 @@ describe('runs prune (CLI wrapper)', () => {
       'utf-8',
     );
 
-    await runsPruneCommand({ workspace: fixtureOld.workspacePath, keep: 1, output: 'json' });
+    exitCode = await runsPruneCommand({ workspace: fixtureOld.workspacePath, keep: 1, output: 'json' });
 
     const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
     expect(printed[0].result.prunedList.map((pruned: { runId: string }) => pruned.runId)).toEqual(['run-old']);
@@ -345,7 +384,7 @@ describe('runs prune (CLI wrapper)', () => {
     const fixtureB = await makeFixture('prune-scan-b', 'run-b-old', { started_at: new Date(Date.now() - 100_000).toISOString() }, []);
     await makeFixture('prune-scan-b', 'run-b-new', { started_at: new Date().toISOString() }, []);
 
-    await runsPruneCommand({ cwd: rootDir, output: 'json' });
+    exitCode = await runsPruneCommand({ cwd: rootDir, output: 'json' });
 
     const printed: Array<{ targetFolder: string; result: { prunedList: Array<{ runId: string }> } }> =
       JSON.parse(logSpy.mock.calls[0]![0] as string);
@@ -355,5 +394,144 @@ describe('runs prune (CLI wrapper)', () => {
       'run-a-old',
     ]);
     expect(resultByTarget.get(fixtureB.targetFolder)?.prunedList).toEqual([]);
+  });
+});
+
+describe('runs prune — text output, scan edge cases and data-safety rules', () => {
+  const longAgo = (): string => new Date(Date.now() - 100_000).toISOString();
+
+  it('prints what was pruned, with sizes, and the survivors remaining', async () => {
+    const fixture = await makeFixture('prune-text', 'run-old', { started_at: longAgo() }, ['x'.repeat(2048)]);
+    await makeFixture('prune-text', 'run-new', { started_at: new Date().toISOString() }, []);
+
+    exitCode = await runsPruneCommand({ workspace: fixture.workspacePath, keep: 1 });
+
+    expect(exitCode).toBe(0);
+    expect(p.log.info).toHaveBeenCalledWith(
+      expect.stringMatching(new RegExp(`^${fixture.targetFolder}: pruned 1 run\\(s\\), freeing \\d+\\.\\dKB — 1 remaining\\.$`)),
+    );
+    expect(loggedText()).toMatch(/^ {2}- run-old \(\d+\.\dKB\)$/m);
+  });
+
+  it('says so when everything already fits', async () => {
+    const fixture = await makeFixture('prune-nothing', 'run-1', {}, []);
+
+    exitCode = await runsPruneCommand({ workspace: fixture.workspacePath, keep: 5 });
+
+    expect(exitCode).toBe(0);
+    expect(p.log.info).toHaveBeenCalledWith(`${fixture.targetFolder}: nothing to prune — 1 run(s) already within bounds.`);
+  });
+
+  it('reports no runs directories, as text or as an empty JSON list', async () => {
+    exitCode = await runsPruneCommand({ cwd: rootDir });
+    expect(exitCode).toBe(0);
+    expect(p.log.info).toHaveBeenCalledWith('No runs directories found.');
+
+    exitCode = await runsPruneCommand({ cwd: rootDir, output: 'json' });
+    expect(exitCode).toBe(0);
+    expect(logSpy).toHaveBeenLastCalledWith('[]');
+  });
+
+  it.each([
+    [{ keep: -1 }, '--keep expects an integer >= 0; got -1'],
+    [{ olderThanDays: Number.NaN }, '--older-than expects a number >= 0; got NaN'],
+    [{ maxBytes: 1.5 }, '--max-bytes expects an integer >= 0; got 1.5'],
+  ])('rejects %j before touching anything', async (flags, message) => {
+    const fixture = await makeFixture('prune-bad-flag', 'run-1', {}, []);
+
+    exitCode = await runsPruneCommand({ workspace: fixture.workspacePath, ...flags });
+
+    expect(exitCode).toBe(1);
+    expect(p.log.error).toHaveBeenCalledWith(expect.stringContaining(message));
+    await expect(fs.stat(registryFilePathFor(fixture.targetFolder, 'run-1'))).resolves.toBeDefined();
+  });
+
+  it('never prunes a live run, even with --keep 0', async () => {
+    const fixture = await makeFixture('prune-live', 'run-live', { status: RUN_STATUS.RUNNING, started_at: longAgo() }, []);
+    await makeFixture('prune-live', 'run-done', { started_at: longAgo() }, []);
+    // The command takes no probe: this run's pid must really be this process.
+    const self = probeProcess(process.pid);
+    await fs.writeFile(
+      registryFilePathFor(fixture.targetFolder, 'run-live'),
+      JSON.stringify({
+        ...JSON.parse(await fs.readFile(registryFilePathFor(fixture.targetFolder, 'run-live'), 'utf-8')),
+        pid: process.pid,
+        pid_started_at: self.alive ? (self.startedAtMs ?? 0) : 0,
+      }),
+      'utf-8',
+    );
+
+    exitCode = await runsPruneCommand({ workspace: fixture.workspacePath, keep: 0, output: 'json' });
+
+    const printed = JSON.parse(logSpy.mock.calls[0]![0] as string);
+    expect(printed[0].result.prunedList.map((pruned: { runId: string }) => pruned.runId)).toEqual(['run-done']);
+    await expect(fs.stat(registryFilePathFor(fixture.targetFolder, 'run-live'))).resolves.toBeDefined();
+  });
+
+  it('in the scan, leaves a workspace whose document does not load untouched, prunes the others and exits 1', async () => {
+    const broken = await makeFixture('prune-scan-broken', 'run-b-old', { started_at: longAgo() }, []);
+    await makeFixture('prune-scan-broken', 'run-b-new', { started_at: new Date().toISOString() }, []);
+    // Parses, is recognised as a workspace, but fails validation.
+    await fs.writeFile(broken.workspacePath, 'kind: Workspace\nname: prune-scan-broken\nworkflowPathList: 3\n', 'utf-8');
+    const fine = await makeFixture('prune-scan-fine', 'run-f-old', { started_at: longAgo() }, []);
+    await makeFixture('prune-scan-fine', 'run-f-new', { started_at: new Date().toISOString() }, []);
+
+    exitCode = await runsPruneCommand({ cwd: rootDir, keep: 1, output: 'json' });
+
+    expect(exitCode).toBe(1);
+    expect(p.log.error).toHaveBeenCalledWith(expect.stringContaining(broken.workspacePath));
+    await expect(fs.stat(registryFilePathFor(broken.targetFolder, 'run-b-old'))).resolves.toBeDefined();
+    await expect(fs.stat(registryFilePathFor(fine.targetFolder, 'run-f-old'))).rejects.toThrow('ENOENT');
+  });
+});
+
+describe('runs show — text output', () => {
+  it('prints the entry, the log summary, the last event and the last error', async () => {
+    const fixture = await makeFixture(
+      'show-text',
+      'run-text-1',
+      {
+        status: RUN_STATUS.ERROR,
+        ended_at: '2026-01-01T00:00:05.000Z',
+        duration_ms: 5000,
+        steps_total: 3,
+        steps_failed: 1,
+        error: { message: 'it broke' },
+      },
+      [
+        JSON.stringify({ event: 'run.start' }),
+        JSON.stringify({ event: 'run.end', outcome: 'error', steps_total: 3, steps_failed: 1 }),
+      ],
+    );
+
+    exitCode = await runsShowCommand('run-text-1', { cwd: rootDir });
+
+    expect(exitCode).toBe(0);
+    const text = loggedText();
+    expect(text).toContain('run           run-text-1');
+    expect(text).toContain('workspace     show-text');
+    expect(text).toContain('workflow      wf');
+    expect(text).toContain('ended         2026-01-01T00:00:05.000Z');
+    expect(text).toContain('duration      5s');
+    expect(text).toContain('steps         2/3 ok');
+    expect(text).toContain(`log           ${path.join(fixture.targetFolder, 'logs', 'run-text-1.ndjson')}`);
+    expect(text).toContain('error         it broke');
+    expect(text).toContain('log events    2 total\n');
+    expect(text).toMatch(/^ {2}run\.start {10}1$/m);
+    expect(text).toContain('last event    {"event":"run.end","outcome":"error","steps_total":3,"steps_failed":1}');
+    expect(text).toContain('last error    {"event":"run.end","outcome":"error","steps_total":3,"steps_failed":1}');
+  });
+
+  it('omits the optional lines for a bare entry and flags an unreadable log', async () => {
+    await makeFixture('show-bare', 'run-bare', { status: RUN_STATUS.RUNNING }, []);
+
+    exitCode = await runsShowCommand('run-bare', { cwd: rootDir, probe: () => ({ alive: false }) });
+
+    const text = loggedText();
+    expect(exitCode).toBe(0);
+    expect(text).not.toMatch(/^(ended|duration|steps|error) {2,}/m);
+    expect(text).toContain('status        crashed');
+    expect(text).toContain('log events    0 total (log not readable)');
+    expect(text).not.toContain('last event');
   });
 });

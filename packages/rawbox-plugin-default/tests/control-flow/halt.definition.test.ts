@@ -1,12 +1,21 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { setRunEventChannel } from '@rawbox/plugin/core';
-import type { HostRunEvent } from '@rawbox/plugin';
+import type { HandlerContext, HostRunEvent } from '@rawbox/plugin';
 import haltDefinition from '../../src/control-flow/halt.definition.js';
+import { inputIssues, wrongType } from '../support/input-issues.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
-  setRunEventChannel(undefined);
 });
+
+function createRecorderContext(emitted: HostRunEvent[]): HandlerContext {
+  return {
+    signal: new AbortController().signal,
+    emitRunEvent: (event) => {
+      emitted.push(event);
+      return true;
+    },
+  };
+}
 
 describe('halt.definition', () => {
   it('should terminate the workflow without logging when no reason is given', async () => {
@@ -45,8 +54,12 @@ describe('halt.definition', () => {
   it('should log an empty-string reason (it counts as provided)', async () => {
     const spy = vi.spyOn(console, 'info').mockImplementation(() => {});
     const handler = haltDefinition.validatedHandler;
-    await handler({ reason: '' });
+    const result = await handler({ reason: '' });
 
+    expect(result.isOk()).toBe(true);
+    if (result.isOk()) {
+      expect(result.value.isOk()).toBe(true);
+    }
     expect(spy).toHaveBeenCalledOnce();
   });
 
@@ -56,17 +69,19 @@ describe('halt.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ reason: 42 });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/reason', 'string')]);
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('should route the reason through the host run-event channel when one is installed, without touching console', async () => {
+  it('should route the reason through context.emitRunEvent when a host context is provided, without touching console', async () => {
     const consoleSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = haltDefinition.validatedHandler;
-    const result = await handler({ reason: 'deadline exceeded' });
+    const result = await handler(
+      { reason: 'deadline exceeded' },
+      createRecorderContext(emitted),
+    );
 
     expect(result.isOk()).toBe(true);
     if (result.isOk()) {
@@ -126,11 +141,17 @@ describe('halt.definition', () => {
 
   it('should log a failing halt at error level, so it is classified as an alarm', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = haltDefinition.validatedHandler;
-    await handler({ reason: 'the position is unhedged', fail: true });
+    const result = await handler(
+      { reason: 'the position is unhedged', fail: true },
+      createRecorderContext(emitted),
+    );
 
+    expect(result.isOk()).toBe(true);
+    if (result.isOk()) {
+      expect(result.value.isOk()).toBe(true);
+    }
     expect(emitted).toHaveLength(1);
     expect(emitted[0]).toMatchObject({
       event: 'log',
@@ -145,16 +166,44 @@ describe('halt.definition', () => {
     // @ts-expect-error intentionally testing invalid input
     const result = await handler({ fail: 'yes' });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/fail', 'boolean')]);
   });
 
-  it('should not emit through the channel when no reason is given', async () => {
+  it('should not emit through context.emitRunEvent when no reason is given', async () => {
     const emitted: HostRunEvent[] = [];
-    setRunEventChannel({ emit: (event) => emitted.push(event) });
 
     const handler = haltDefinition.validatedHandler;
-    await handler({});
+    const result = await handler({}, createRecorderContext(emitted));
 
+    expect(result.isOk()).toBe(true);
+    if (result.isOk()) {
+      expect(result.value.isOk()).toBe(true);
+    }
     expect(emitted).toHaveLength(0);
+  });
+
+  it('should mark the console fallback line with fail: true only for a failing halt', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const handler = haltDefinition.validatedHandler;
+
+    const failResult = await handler({ reason: 'broken', fail: true });
+    const haltResult = await handler({ reason: 'fine' });
+
+    expect(failResult.isOk()).toBe(true);
+    expect(haltResult.isOk()).toBe(true);
+    expect(errorSpy).toHaveBeenCalledOnce();
+    expect(infoSpy).toHaveBeenCalledOnce();
+    const failing = JSON.parse(errorSpy.mock.calls[0]![0] as string);
+    const halting = JSON.parse(infoSpy.mock.calls[0]![0] as string);
+    expect(failing).toMatchObject({ event: 'halt', reason: 'broken', fail: true });
+    expect(halting).toMatchObject({ event: 'halt', reason: 'fine' });
+    expect(halting).not.toHaveProperty('fail');
+  });
+
+  it('should carry no reason key out of a failing halt that has none', async () => {
+    const result = await haltDefinition.validatedHandler({ fail: true });
+
+    expect(Object.keys(result._unsafeUnwrap()._unsafeUnwrap())).toEqual(['label']);
   });
 });

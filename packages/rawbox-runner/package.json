@@ -7,8 +7,8 @@
     "@rawbox/store": "^0.1.0",
     "neverthrow": "^8.2.0",
     "pino": "^10.3.1",
+    "semver": "^7.8.5",
     "typebox": "^1.3.9",
-    "xstate": "^5.32.5",
     "yaml": "^2.9.0"
   },
   "description": "",
@@ -16,11 +16,19 @@
     "@opentelemetry/sdk-logs": "^0.221.0",
     "@opentelemetry/sdk-trace-base": "^2.10.0",
     "@types/node": "^26.1.2",
+    "@types/semver": "^7.8.0",
     "typescript": "^6.0.3",
     "vitest": "^4.1.10"
   },
   "exports": {
-    ".": "./dist/index.js"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./observe": {
+      "types": "./dist/observe/index.d.ts",
+      "default": "./dist/observe/index.js"
+    }
   },
   "files": [
     "dist"
@@ -37,5 +45,6 @@
     "test": "vitest run tests"
   },
   "type": "module",
+  "types": "./dist/index.d.ts",
   "version": "0.1.0"
 }

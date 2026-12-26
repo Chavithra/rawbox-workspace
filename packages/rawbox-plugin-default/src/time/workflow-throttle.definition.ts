@@ -1,19 +1,20 @@
 import { ok } from '@rawbox/plugin/neverthrow';
 import { createOperationDefinition } from '../contract-registry.js';
+import { abortableSleep } from './abortable-sleep.js';
 
 const workflowThrottleDefinition = createOperationDefinition(
   './time/workflow-throttle.definition.js',
-  async (input) => {
+  async (input, context) => {
     const { ms, lastTimestamp } = input;
     let sleepMs = Math.max(0, ms);
 
     if (typeof lastTimestamp === 'number') {
       const elapsed = Date.now() - lastTimestamp;
-      sleepMs = Math.max(0, ms - elapsed);
+      sleepMs = Math.min(ms, Math.max(0, ms - elapsed));
     }
 
-    if (sleepMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, sleepMs));
+    if (context.signal.aborted || sleepMs > 0) {
+      await abortableSleep(sleepMs, context.signal);
     }
 
     return ok({

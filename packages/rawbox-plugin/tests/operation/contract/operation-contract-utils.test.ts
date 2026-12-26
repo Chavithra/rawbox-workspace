@@ -27,6 +27,24 @@ describe('operation-contract-utils', () => {
       expect(operationContractGuard(undefined as unknown as object)).toBe(false);
     });
 
+    it.each([
+      ['a string', 'operation'],
+      ['a number', 7],
+      ['an empty object', {}],
+    ])('rejects %s without throwing', (_label, value) => {
+      expect(operationContractGuard(value as unknown as object)).toBe(false);
+    });
+
+    it('should return false if type is absent', () => {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { type, ...invalidContract } = validContract;
+      expect(operationContractGuard(invalidContract as unknown as object)).toBe(false);
+    });
+
+    it('accepts a contract carrying extra fields', () => {
+      expect(operationContractGuard({ ...validContract, timeoutMs: 10 })).toBe(true);
+    });
+
     it('should return false if type is not operation', () => {
       expect(
         operationContractGuard({ ...validContract, type: 'control-flow' }),
@@ -55,6 +73,22 @@ describe('operation-contract-utils', () => {
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { version, ...invalidContract } = validContract;
       expect(operationContractGuard(invalidContract as unknown as object)).toBe(false);
+    });
+
+    it('should return false if description is missing', () => {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { description, ...invalidContract } = validContract;
+      expect(operationContractGuard(invalidContract as unknown as object)).toBe(false);
+    });
+
+    it.each([
+      ['description is not a string', { ...validContract, description: 42 }],
+      ['version is not a string', { ...validContract, version: 110 }],
+      ['inputSchema is null', { ...validContract, inputSchema: null }],
+      ['outputSchema is not an object', { ...validContract, outputSchema: 'schema' }],
+      ['errorSchema is null', { ...validContract, errorSchema: null }],
+    ])('rejects a contract when %s', (_label, value) => {
+      expect(operationContractGuard(value)).toBe(false);
     });
   });
 

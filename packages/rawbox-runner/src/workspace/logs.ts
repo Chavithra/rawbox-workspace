@@ -3,6 +3,7 @@ import { Type, type Static } from 'typebox';
 import { StrictObject } from '@rawbox/store';
 
 import { keyPath } from '../workflow/key-table.js';
+import { isPlainObject } from '../utils/guards.js';
 // Type-only, and it has to stay that way: `events/ndjson-file-sink.ts` imports
 // this module's rotation constants at runtime, so a value import back the
 // other way would close a cycle whose module-evaluation order leaves that
@@ -12,6 +13,7 @@ import { keyPath } from '../workflow/key-table.js';
 // of the same three values — see the assertions below it.
 import type { StepDetail } from '../events/ndjson-file-sink.js';
 import type { Workspace } from './workspace-types.js';
+import { DETAIL } from '../workflow/validation-text.js';
 
 // ---------------------------------------------------------------------------
 // `logs:` — how a workspace's run-event files are written, rotated and pruned
@@ -26,20 +28,13 @@ import type { Workspace } from './workspace-types.js';
 // (root README, "How It Works"), and the environment's limits are the
 // workspace's to state.
 //
-// ## Why it is in the validated document rather than `rawbox.config.json`
+// ## Why it is in the validated document, and closed
 //
-// These bounds used to live in an untyped `rawbox.config.json`, whose reader
-// *silently dropped* anything of the wrong type: `"maxBytes": "50mb"` was not
-// an error, it was a `50 MB` default and no diagnostic anywhere. An author who
-// mistyped a retention bound therefore discovered it as a full disk weeks
-// later. That file is gone — `resolveLogsConfig`, below, is what every reader
-// now asks for these bounds instead.
-//
-// Every object here is consequently `StrictObject` — closed — for the same
-// reason every other authoring schema in the format is: a misspelt
-// `maxFiles`/`maxfiles` must be reported as an unknown property, not accepted
-// and ignored. Closing the schema is the *point* of moving the block here, not
-// a tidiness preference.
+// A bound that is silently dropped for having the wrong type (`maxBytes: "50mb"`)
+// is discovered as a full disk weeks later. Every object here is therefore
+// `StrictObject`, like every other authoring schema in the format: a misspelt
+// `maxFiles`/`maxfiles` is reported as an unknown property, not accepted and
+// ignored.
 //
 // ## What is specified here and what is not
 //
@@ -106,7 +101,8 @@ export const LogRotate = StrictObject({
    * The bound is checked between lines, so a segment closes at the first line
    * that carries it past `maxBytes` rather than being split mid-line: a
    * segment file is always whole NDJSON, and may end slightly above the bound
-   * by the length of that last event.
+   * by the length of that last event. The `log.rotate` and repeated `run.plan`
+   * that open a segment are not counted (`events/line-writer.ts`).
    */
   maxBytes: Type.Optional(Type.Integer({ minimum: LOG_ROTATE_MAX_BYTES_MIN })),
   /**
@@ -160,10 +156,9 @@ export type LogRotate = Static<typeof LogRotate>;
  * reasoning behind `20`, and {@link LogRotate} for the `maxBytes * maxFiles`
  * half of the same product. `logs.rotate` and `logs.prune` are two halves of
  * one disk budget; a reader tuning either should look at the other too.
- * `maxBytes` here remains fully supported, and is still the primary bound
- * *when set* — explicit or via this document — but it no longer has a
- * built-in fallback of its own: an unconfigured workspace is bounded by
- * `keep` alone.
+ * `maxBytes` is the primary bound *when set* — explicit or via this document —
+ * but has no built-in fallback: an unconfigured workspace is bounded by `keep`
+ * alone.
  */
 export const LogPrune = StrictObject({
   /**
@@ -245,10 +240,10 @@ export type LogPrune = Static<typeof LogPrune>;
  * - **`off`** — no `step.start`/`step.end` in the main log at all.
  *
  * **The error log is not affected by any of the three.** A failed `step.end`
- * keeps its full `input`/`output` in `<run-id>.error.ndjson` even under `off`
- * — losing successful step records is the trade this field offers, losing the
- * failing step's diagnostics is not, and a value that did that would be one
- * nobody could afford to set. The sink is where that invariant lives
+ * keeps its `output` and `error` in `<run-id>.error.ndjson` even under `off`
+ * — losing successful step records is the trade this field offers. The step's
+ * `input` is on `step.start`, which that log never receives, so only `full`
+ * keeps it on disk. The sink is where that invariant lives
  * (`events/ndjson-file-sink.ts`, its "`logs.steps`" section); this is where
  * the field is declared.
  *
@@ -292,8 +287,7 @@ type _SinkCoversSteps = Assert<LogSteps extends StepDetail ? true : false>;
  * it in should not be told the empty form is an error.
  *
  * Closed, like every other authoring schema here, so `logs: { rotation: … }`
- * is reported as the unknown property it is instead of being dropped on the
- * floor the way `rawbox.config.json` used to drop it.
+ * is reported as the unknown property it is instead of being ignored.
  */
 export const WorkspaceLogs = StrictObject({
   /**
@@ -328,9 +322,6 @@ export const WorkspaceLogs = StrictObject({
   prune: Type.Optional(LogPrune),
 });
 export type WorkspaceLogs = Static<typeof WorkspaceLogs>;
-
-/** Continuation indent for the extra lines of one diagnostic. */
-const DETAIL = '\n    ';
 
 /**
  * The rule stated once, so both directions of the diagnostic below read the
@@ -381,19 +372,16 @@ export function collectLogRotationProblems(parameters: {
 }): string[] {
   const { logs, source } = parameters;
 
-  if (typeof logs !== 'object' || logs === null || Array.isArray(logs)) {
+  if (!isPlainObject(logs)) {
     return [];
   }
 
-  const rotate = (logs as { rotate?: unknown }).rotate;
-  if (typeof rotate !== 'object' || rotate === null || Array.isArray(rotate)) {
+  const rotate = logs.rotate;
+  if (!isPlainObject(rotate)) {
     return [];
   }
 
-  const { maxBytes, maxFiles } = rotate as {
-    maxBytes?: unknown;
-    maxFiles?: unknown;
-  };
+  const { maxBytes, maxFiles } = rotate;
 
   const hasMaxBytes = maxBytes !== undefined;
   const hasMaxFiles = maxFiles !== undefined;
@@ -475,25 +463,20 @@ export const LOG_ROTATE_DEFAULT_MAX_FILES = 8;
  * `runs prune`'s built-in `keep` default, applied when neither an explicit
  * `--keep` flag nor a workspace's `logs.prune.keep` supplies one — so the
  * opportunistic pass at every `workflow run` start always has *some* ceiling
- * (`rawbox-cli`, `runs/prune.ts`'s `pruneRunsOpportunistically`), the way an
- * unconditional `maxBytes` default used to provide before rotation.
+ * (`rawbox-cli`, `runs/prune.ts`'s `pruneRunsOpportunistically`).
  *
- * **Why `keep` and not `maxBytes` now carries the unconditional default.**
- * Before segment rotation (`LogRotate`, above) existed, a run's log had no
- * ceiling of its own, so a byte total was the only bound that could ever
- * apply without configuration. Rotation changes that: a run is now
- * self-bounding at `rotate.maxBytes * rotate.maxFiles`
- * ({@link LOG_ROTATE_DEFAULT_MAX_BYTES} * {@link LOG_ROTATE_DEFAULT_MAX_FILES}
+ * **Why `keep` and not `maxBytes` carries the unconditional default.** Segment
+ * rotation ({@link LogRotate}) makes a run self-bounding at
+ * `rotate.maxBytes * rotate.maxFiles` ({@link LOG_ROTATE_DEFAULT_MAX_BYTES} * {@link LOG_ROTATE_DEFAULT_MAX_FILES}
  * = 1 GiB, at the defaults). Once one run has a ceiling, a *directory's*
  * ceiling is naturally a run *count* — `keep` runs, each at most one run's
  * worth of disk — rather than a byte total the pass has to re-derive by
  * walking every entry's segments. A default `maxBytes` on top would still be
  * defensible in principle, but no single byte total is right for every shape
- * of workload: the old unconditional 50 MB default was passed by one daemon
- * run in minutes, and the pass cannot fix that by deleting — the run causing
- * the overflow is the live one it must not touch. `keep` has no such failure
- * mode: it bounds a *count*, which every workload has in the same units,
- * live or finished.
+ * of workload: one daemon run can pass 50 MB in minutes, and the pass cannot fix
+ * that by deleting — the run causing the overflow is the live one it must not
+ * touch. `keep` has no such failure mode: it bounds a *count*, which every
+ * workload has in the same units, live or finished.
  *
  * **The number itself: `20`.**
  *
@@ -634,11 +617,16 @@ export function resolveLogsConfig(parameters: {
   workspace?: Workspace | undefined;
   override?: LogsOverride | undefined;
 }): ResolvedLogsConfig {
-  const { workspace, override } = parameters;
-  const logs = workspace?.logs;
+  // Highest precedence first.
+  const layerList: readonly (LogsOverride | undefined)[] = [
+    parameters.override,
+    parameters.workspace?.logs,
+  ];
+  const pick = <T>(select: (layer: LogsOverride) => T | undefined): T | undefined =>
+    firstDefined(layerList.map((layer) => layer && select(layer)));
 
   return {
-    async: override?.async ?? logs?.async ?? false,
+    async: pick((layer) => layer.async) ?? false,
     // `'full'` spelled as the literal, exactly as `async` spells `false`: the
     // built-in default of a closed three-value policy is not a number an
     // operator sizes anything against, so it needs no exported constant of its
@@ -646,17 +634,20 @@ export function resolveLogsConfig(parameters: {
     // What it does need is to stay `full` — see {@link LogSteps}; every other
     // value drops data a reader may be looking for, and a default that did
     // that would be one nobody asked for.
-    steps: override?.steps ?? logs?.steps ?? 'full',
+    steps: pick((layer) => layer.steps) ?? 'full',
     rotate: {
-      maxBytes:
-        override?.rotate?.maxBytes ?? logs?.rotate?.maxBytes ?? LOG_ROTATE_DEFAULT_MAX_BYTES,
-      maxFiles:
-        override?.rotate?.maxFiles ?? logs?.rotate?.maxFiles ?? LOG_ROTATE_DEFAULT_MAX_FILES,
+      maxBytes: pick((layer) => layer.rotate?.maxBytes) ?? LOG_ROTATE_DEFAULT_MAX_BYTES,
+      maxFiles: pick((layer) => layer.rotate?.maxFiles) ?? LOG_ROTATE_DEFAULT_MAX_FILES,
     },
     prune: {
-      keep: override?.prune?.keep ?? logs?.prune?.keep ?? DEFAULT_PRUNE_KEEP,
-      olderThanDays: override?.prune?.olderThanDays ?? logs?.prune?.olderThanDays,
-      maxBytes: override?.prune?.maxBytes ?? logs?.prune?.maxBytes,
+      keep: pick((layer) => layer.prune?.keep) ?? DEFAULT_PRUNE_KEEP,
+      olderThanDays: pick((layer) => layer.prune?.olderThanDays),
+      maxBytes: pick((layer) => layer.prune?.maxBytes),
     },
   };
+}
+
+/** The first value that is neither `undefined` nor `null`; `false` and `0` count as set. */
+function firstDefined<T>(valueList: readonly (T | undefined)[]): T | undefined {
+  return valueList.reduce<T | undefined>((first, value) => first ?? value, undefined);
 }

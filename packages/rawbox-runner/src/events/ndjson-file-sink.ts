@@ -25,156 +25,21 @@
  * under systemd or Docker hands its log stack the event stream directly. Same
  * writer, same bytes, no second format.
  *
- * ## The writer
- *
- * Lines go through `pino.destination()` — pino as a **destination, not a
- * logger**. Nothing here constructs a `pino()` logger or calls `logger.info()`:
- * the envelope (OBSERVABILITY.md, "Envelope") is normative and these events are
- * already fully-formed typed objects, so a logger would only inject `level`,
- * `time`, `pid`, `hostname` and a `msg` wrapper for this module to then
- * neutralise. What the destination is taken for is the writing:
- *
- * - **one open file descriptor per segment**, held for as long as that segment
- *   is the live one — one `write` syscall per event, where `appendFileSync`
- *   cost three (open, write, close). For the overwhelming majority of runs,
- *   which never reach `rotate.maxBytes`, that is one descriptor for the run;
- * - **partial-write and `EAGAIN`/`EBUSY` retry handling**, which a hand-rolled
- *   persistent-fd writer would have to get right and which is precisely what
- *   keeps a half-written line out of the file;
- * - **`sync: true | false` as one flag**, which is exactly the shape
- *   `logs.async` (`workspace/logs.ts`) needs.
- *
- * The descriptor is opened by this module with `openSync` rather than left to
- * SonicBoom's own path handling, for two reasons: an open failure is then a
- * synchronous throw this module can turn into its own diagnostic, and `fd` is
- * set the instant the destination exists, so `flushSync()` is valid
- * immediately — SonicBoom's asynchronous `open` would leave it throwing "sonic
- * boom is not ready yet" for the first turns of a run, which is exactly when a
- * fast-failing run needs its lines.
- *
- * It is opened **lazily, on the first line that file receives**, which is what
- * keeps the on-disk footprint identical to the `appendFileSync` era: a run with
- * no failures still leaves no `<run-id>.error.ndjson` behind, rather than an
- * empty one. That lazy open is also the seam rotation grew from — switching
- * segments mid-run is closing one descriptor and opening the next, and it is
- * what lets recovery (which segment does this writer append to?) cost nothing
- * for a file that never receives a line.
- *
- * ## Rotation
- *
- * One run's log is one or more **segments** — `<run-id>.ndjson`,
- * `<run-id>.1.ndjson`, … — and this module is what produces them. The scheme is
- * fixed by `workspace/logs.ts` ({@link LogRotate}) and spelled by
- * `workspace/log-segment-path.ts`, which `@rawbox/cli`'s readers import so that
- * writer and reader cannot drift; the rules that matter here are that **segment
- * 0 is the oldest**, that numbering runs forward so the highest-numbered
- * segment is the live one, and that a segment is **never renamed, truncated or
- * reopened** once superseded.
- *
- * Rotation is **on by default** ({@link LOG_ROTATE_DEFAULT_MAX_BYTES} *
- * {@link LOG_ROTATE_DEFAULT_MAX_FILES}), so a sink built with no options
- * rotates. Only a file target rotates: a descriptor target (`--output ndjson`,
- * fd 1) is a stream someone else owns, has no size to bound and no successor to
- * open.
- *
- * Three properties are load-bearing, and each costs something in the code
- * below:
- *
- * - **A segment ends at a line boundary.** The bound is checked *between*
- *   lines, against a byte count kept in process, so a segment may exceed
- *   `maxBytes` by the length of its last line and never splits one. A reader
- *   treats an unterminated line in a sealed segment as damage and drops it, so
- *   a mid-line split would silently lose an event.
- * - **The successor is created only once the predecessor is complete on disk.**
- *   That is what lets a reader conclude "segment N+1 exists, so segment N is
- *   final" — see `@rawbox/cli`'s `readNewSegmentBytes`. In synchronous mode it
- *   is free: every line is already written. In buffered mode it is the reason
- *   the seal is *asynchronous* (see {@link createLineWriter}).
- * - **The oldest segment is deleted, never the live one.** `maxFiles` counts
- *   the segments of one run that survive; `maxFiles: 1` therefore keeps the
- *   live segment alone.
- *
- * ### The `log.rotate` marker and its re-entrancy
- *
- * {@link NdjsonSinkOptions.onSegmentRotate}, when supplied, is called once per
- * roll of the **main** log — never the error log, see {@link
- * createNdjsonFileSink} — with enough to build `event-types.ts`'s
- * `log.rotate` event: which segment sealed, which is now live, which segment
- * (if any) was actually unlinked to honour `maxFiles`, and the bounds in
- * force. The caller (`producer.ts`'s `logRotate`) turns that into a real event
- * and emits it through the normal producer, which is what reaches every sink,
- * not only this file — see that method's doc for why routing through the
- * producer, rather than writing the marker's bytes directly and only into
- * this file, is the right call.
- *
- * The hook fires from inside {@link open}, synchronously, the instant the new
- * segment's descriptor exists and `enforceMaxFiles` has run — which is before
- * a single byte of real content has been written to it. If the caller's
- * `onSegmentRotate` ends up calling back into *this very sink* (which it
- * does: the producer fans the event out to every registered sink, and this
- * one is among them), that reentrant call finds `destination` already
- * assigned (set immediately before `enforceMaxFiles` runs, above) and
- * `liveBytes` still `0`, so it takes the fast path in {@link open}, skips the
- * `maxBytes` check (`liveBytes > 0` guards it, exactly as it does for an
- * oversized line), and writes the marker whole. Control then returns up
- * through the reentrant call and back to whichever `appendLine` triggered the
- * roll in the first place — the sync-mode caller's own retry, or the
- * buffered-mode seal's `drainPendingLines` — which writes the line that
- * necessitated (or was queued behind) the roll *after* the marker. That is
- * the entire mechanism that makes `log.rotate` the segment's first line: no
- * microtask, no deferral, and no unbounded recursion, because the marker's
- * own write can never itself trigger another roll (an empty segment never
- * rotates) and `pendingRotationSeal` is cleared *before* `onSegmentRotate` is
- * called, so a third nested `open()` call — should one somehow occur — finds
- * nothing pending and does nothing extra.
- *
- * `tests/ndjson-rotation.test.ts` pins this: a burst that crosses several
- * segment boundaries in one synchronous loop, and the same burst again in
- * buffered mode, both come back with the marker as segment N's first line,
- * every other line intact and in order, and no stack overflow.
+ * Each destination is a {@link LineWriter} (`line-writer.ts`), which owns how a
+ * line reaches the disk, how a file rotates into segments and how the
+ * `log.rotate` marker gets into them. This module owns which events a
+ * destination receives, and in what shape.
  */
 
-import fsSync from 'node:fs';
-import path from 'node:path';
-
-import pino from 'pino';
-
-import { getErrorMessage } from '../utils/error.js';
-import {
-  numberedSegmentIndexOf,
-  segmentPathFor,
-  splitSegmentName,
-} from '../workspace/log-segment-path.js';
+import { encodeJson } from '../utils/json.js';
 import {
   LOG_ROTATE_DEFAULT_MAX_BYTES,
   LOG_ROTATE_DEFAULT_MAX_FILES,
   type ResolvedLogRotate,
 } from '../workspace/logs.js';
 import { RUN_EVENT, OUTCOME, type RunEvent } from './event-types.js';
+import { LineWriter, type SegmentRotationInfo } from './line-writer.js';
 import type { RunEventSink } from './sink.js';
-
-/**
- * What `pino.destination()` hands back — a SonicBoom, used purely as a line
- * writer. Named through `ReturnType` rather than imported from `sonic-boom`,
- * which is pino's dependency and not this package's to reach into.
- */
-type NdjsonDestination = ReturnType<typeof pino.destination>;
-
-/**
- * `minLength` for an asynchronous destination: bytes buffered before a write is
- * issued.
- *
- * `sync: false` on its own does **not** buffer — SonicBoom issues one
- * `fs.write` per `write()` whenever `minLength` is `0`, so the syscall count
- * would be unchanged and only the blocking would go away. `logs.async`
- * promises a throughput trade (`workspace/logs.ts`), and this is the field that
- * actually makes it one. 4096 is one filesystem block, and must stay below
- * SonicBoom's 16 KiB `maxWrite` or the destination refuses to construct.
- */
-const ASYNC_MIN_LENGTH = 4096;
-
-/** `minLength` for a synchronous destination: never buffer, write every line. */
-const SYNC_MIN_LENGTH = 0;
 
 /**
  * True when an event belongs in the error log.
@@ -199,515 +64,6 @@ function isFailureEvent(event: RunEvent): boolean {
     return true;
   }
   return 'outcome' in event && event.outcome === OUTCOME.ERROR;
-}
-
-/**
- * What {@link NdjsonSinkOptions.onSegmentRotate} is called with, once per roll
- * of the main log — see this module's "The `log.rotate` marker" section.
- */
-export interface SegmentRotationInfo {
-  /** The segment that was just sealed. */
-  readonly sealedSegment: number;
-  /** The segment now live — about to receive the marker as its first line. */
-  readonly liveSegment: number;
-  /**
-   * The segment unlinked to honour `maxFiles`, when the unlink succeeded.
-   * `undefined` when the roll retired nothing, or when the one retirement
-   * attempted failed — that failure is already reported on `console.error`
-   * by the writer, so this field simply stays honest rather than claiming a
-   * removal that did not happen.
-   */
-  readonly deletedSegment: number | undefined;
-  readonly maxBytes: number;
-  readonly maxFiles: number;
-}
-
-/** Where one {@link LineWriter} sends its bytes. */
-type WriterTarget =
-  | {
-      readonly kind: 'file';
-      /** Segment 0's path — the name the run registry's `log_path` records. */
-      readonly filePath: string;
-      readonly rotate: ResolvedLogRotate;
-    }
-  | { readonly kind: 'descriptor'; readonly fd: number; readonly label: string };
-
-/**
- * Every segment index of `logPath` currently on disk, ascending — segment 0
- * included, as index `0`.
- *
- * Synchronous, and read exactly **once per file writer**, at the first line it
- * receives: the sink's `write` is synchronous, and the answer is only needed to
- * decide which segment to append to. The readers' equivalent
- * (`@rawbox/cli`'s `listLogSegments`) is asynchronous and polled, so it pays for
- * a two-`stat` fast path; one `readdir` per run does not need one.
- *
- * An unreadable directory answers `[]` — "no segments known" — which lands the
- * writer on segment 0, exactly where it wrote before rotation existed. Failing
- * the run over a directory listing would violate this module's whole contract.
- */
-function existingSegmentIndexList(logPath: string): number[] {
-  const { directory, base, stem, extension } = splitSegmentName(logPath);
-  let entryList: string[];
-  try {
-    entryList = fsSync.readdirSync(directory);
-  } catch {
-    return [];
-  }
-  const indexList: number[] = [];
-  for (const entry of entryList) {
-    if (entry === base) {
-      indexList.push(0);
-      continue;
-    }
-    const index = numberedSegmentIndexOf(entry, stem, extension);
-    if (index !== undefined) {
-      indexList.push(index);
-    }
-  }
-  return indexList.sort((a, b) => a - b);
-}
-
-/**
- * One destination's worth of writing, with every failure mode already absorbed.
- *
- * Every method is best-effort and none throws: a broken log destination has no
- * business failing a run.
- */
-interface LineWriter {
-  /** False once this destination has been disabled or closed. */
-  isUsable(): boolean;
-  /** Appends one complete line (trailing `\n` included). */
-  write(line: string): void;
-  /** Makes everything written so far durable, synchronously. */
-  flushSync(): void;
-  /** Drains a buffered destination, waiting for the write to land. */
-  flush(): Promise<void>;
-  /** Flushes and releases the descriptor. */
-  close(): Promise<void>;
-}
-
-/**
- * Builds a {@link LineWriter} over one target.
- *
- * ## How a segment's size is known
- *
- * `liveBytes` is a running count of what this writer has put in the live
- * segment, seeded from `fstat` at the one moment the descriptor is opened and
- * advanced by `Buffer.byteLength(line)` per line. There is no `stat` per line
- * and no reliance on SonicBoom having written anything yet: the bound is about
- * the bytes this writer has *committed* to that segment, buffered or not, which
- * is exactly what will end up in the file.
- *
- * ## How a segment is sealed, and why the two modes differ
- *
- * Sealing must leave the segment **complete on disk before its successor
- * exists** — the readers' "segment N+1 exists, therefore N is final" rule.
- *
- * In synchronous mode that is already true: every line went through
- * `fs.writeSync`, so the writer simply stops using the descriptor and opens the
- * next one.
- *
- * In buffered mode it is not, and the obvious seal is **wrong**. `flushSync()`
- * declines to touch a chunk that is already in flight (`sonic-boom`'s own
- * guard) and writes the *later* buffered chunks synchronously past it, so the
- * in-flight bytes land after them: the sealed segment ends up with its lines
- * out of order. That is not theoretical — a burst of lines keeps a write in
- * flight for the whole burst, which is precisely when a segment fills — and it
- * is the same window `createNdjsonSink` documents for `run.end`'s `flushSync`,
- * except that here it would corrupt a file that is never appended to again.
- *
- * So a buffered seal is **asynchronous**: `end()` drains whatever is buffered
- * to the segment's own descriptor, in SonicBoom's order, and closes it. Lines
- * emitted while that is in flight are held in `pendingLineList` and written to
- * the successor once the predecessor has closed — which is also the moment the
- * successor file is first created, so the readers' rule holds by construction.
- * `flush()` and `close()` wait for a seal in progress, and the producer awaits
- * both at the end of every run (`sink.ts`), so nothing is left pending. The one
- * gap this leaves is `run.end`'s synchronous flush landing *during* a seal:
- * the pending lines are not yet durable at that instant, and the ordered
- * `flush()` immediately after it is what makes them so. That is a narrower
- * version of the durability window `logs.async` already trades away.
- *
- * @param target - The file or descriptor to write to.
- * @param sync - `true` writes each line with `fs.writeSync` before returning;
- *   `false` buffers and writes asynchronously — `logs.async`'s trade.
- * @param onRotate - Called once per roll, from inside {@link open} — see this
- *   module's "The `log.rotate` marker" section. `undefined` for a target that
- *   should stay silent about its own rolls (the error log).
- */
-function createLineWriter(
-  target: WriterTarget,
-  sync: boolean,
-  onRotate?: (info: SegmentRotationInfo) => void,
-): LineWriter {
-  const label = target.kind === 'file' ? target.filePath : target.label;
-
-  /**
-   * Rotation state, present only for a file target — a descriptor is someone
-   * else's stream, with no size to bound and no successor to open.
-   */
-  const rotation =
-    target.kind === 'file'
-      ? {
-          filePath: target.filePath,
-          maxBytes: target.rotate.maxBytes,
-          maxFiles: target.rotate.maxFiles,
-        }
-      : undefined;
-
-  // A file's directory is created once, up front, rather than lazily at the
-  // first write, so a run whose log directory does not exist yet — the common
-  // case, since `.rawbox/logs/` is machine-owned — still records the bootstrap
-  // errors it emits before anything else has had a reason to create it.
-  let usable = target.kind === 'file' ? ensureDirectory(target.filePath) : true;
-  let destination: NdjsonDestination | undefined;
-
-  /** False until the first open has read the segments already on disk. */
-  let segmentsDiscovered = false;
-  /** Segment indices believed to exist, ascending; the live one is last. */
-  let segmentIndexList: number[] = [];
-  /** The segment being appended to. Only ever increases. */
-  let liveSegment = 0;
-  /** Bytes this writer has committed to the live segment — see this function's doc. */
-  let liveBytes = 0;
-  /** Set only while a buffered seal is in flight; resolves once it has completed. */
-  let sealPromise: Promise<void> | undefined;
-  /** Lines that arrived during a seal, in order, awaiting the next segment. */
-  let pendingLineList: string[] = [];
-  /** Deletion is best-effort, and one broken directory must not shout per roll. */
-  let unlinkFailureReported = false;
-  /**
-   * The segment {@link advanceSegment} just sealed, awaiting the next {@link
-   * open} to know whether `maxFiles` retired anything — `undefined` when no
-   * roll is in flight (including always, for a writer with no `onRotate`).
-   * Cleared *before* {@link onRotate} is called, which is what stops the
-   * reentrant `open()` that call triggers from finding anything pending.
-   */
-  let pendingRotationSeal: number | undefined;
-
-  const disable = (error: unknown): void => {
-    if (!usable) {
-      return;
-    }
-    usable = false;
-    destination = undefined;
-    console.error(
-      `[rawbox] failed to write "${label}", further writes disabled: ${getErrorMessage(error)}`,
-    );
-  };
-
-  /**
-   * Deletes the oldest segments until `maxFiles` remain.
-   *
-   * Called from {@link open}, i.e. once the *successor* is on disk, so the run
-   * never has zero segments; and it stops at the live segment, so `maxFiles: 1`
-   * retires everything except the file being written rather than that file. A
-   * failed unlink drops the index anyway — retrying it on every subsequent roll
-   * would report the same broken directory for the rest of the run.
-   *
-   * @returns Every segment index actually unlinked, ascending — normally at
-   *   most one, since `maxFiles` is fixed for a writer's whole life and
-   *   {@link segmentIndexList} grows by exactly one per {@link advanceSegment}
-   *   call. Returned rather than left implicit so {@link open} can tell
-   *   {@link onRotate} which segment (if any) `log.rotate`'s `deleted_segment`
-   *   should name — a failed unlink is *not* in this list, so that field
-   *   never claims a removal that did not happen.
-   */
-  const enforceMaxFiles = (): number[] => {
-    if (rotation === undefined) {
-      return [];
-    }
-    const deletedList: number[] = [];
-    while (segmentIndexList.length > rotation.maxFiles) {
-      const oldest = segmentIndexList[0];
-      if (oldest === undefined || oldest === liveSegment) {
-        return deletedList;
-      }
-      segmentIndexList.shift();
-      try {
-        fsSync.unlinkSync(segmentPathFor(rotation.filePath, oldest));
-        deletedList.push(oldest);
-      } catch (error) {
-        if (!unlinkFailureReported) {
-          unlinkFailureReported = true;
-          console.error(
-            `[rawbox] failed to retire an old log segment of "${rotation.filePath}", ` +
-              `keeping it: ${getErrorMessage(error)}`,
-          );
-        }
-      }
-    }
-    return deletedList;
-  };
-
-  /** The destination for the live segment, opened on demand, or `undefined` once disabled. */
-  const open = (): NdjsonDestination | undefined => {
-    if (!usable) {
-      return undefined;
-    }
-    if (destination !== undefined) {
-      return destination;
-    }
-    try {
-      let fd: number;
-      if (target.kind === 'file') {
-        // Recovery, done once: a log directory may already hold segments of
-        // this path (a crashed run, or a test that laid them down), and this
-        // writer appends to the **highest** one rather than to segment 0 —
-        // nothing is ever renamed, truncated or overwritten, and segment 0
-        // stays the name the registry recorded. Whether that segment is
-        // already over `maxBytes` needs no special case: `liveBytes` below is
-        // its real size, so the ordinary between-lines check rotates on the
-        // first line rather than on the second. A run that emits nothing still
-        // leaves no new file behind, because this whole path is lazy.
-        if (!segmentsDiscovered) {
-          segmentsDiscovered = true;
-          const indexList = existingSegmentIndexList(target.filePath);
-          liveSegment = indexList[indexList.length - 1] ?? 0;
-          segmentIndexList = indexList.length > 0 ? indexList : [0];
-        }
-        fd = fsSync.openSync(segmentPathFor(target.filePath, liveSegment), 'a');
-        liveBytes = fsSync.fstatSync(fd).size;
-      } else {
-        fd = target.fd;
-      }
-      const opened = pino.destination({
-        dest: fd,
-        sync,
-        minLength: sync ? SYNC_MIN_LENGTH : ASYNC_MIN_LENGTH,
-      });
-      // SonicBoom reports write failures as an `error` event, not a throw, and
-      // an EventEmitter with no `error` listener throws the error at the
-      // process instead — so this listener is what makes "a broken log
-      // disables that file" true rather than "a broken log kills the run".
-      // (`pino.destination` installs one of its own ahead of this that
-      // swallows EPIPE by neutering the stream, which is what lets
-      // `--output ndjson | head -2` end without a diagnostic.)
-      opened.on('error', disable);
-      destination = opened;
-      // After the file exists, never before — see {@link enforceMaxFiles}.
-      const deletedList = enforceMaxFiles();
-      // Fires exactly once per roll, synchronously — see this module's "The
-      // `log.rotate` marker" section for the reentrancy this relies on.
-      // Cleared *before* the call so a reentrant `open()` the call triggers
-      // (the marker's own write) finds nothing pending.
-      if (onRotate !== undefined && pendingRotationSeal !== undefined) {
-        const sealedSegment = pendingRotationSeal;
-        pendingRotationSeal = undefined;
-        // `rotation` is defined here: `pendingRotationSeal` is only ever set
-        // by `advanceSegment`, which only a `rotation !== undefined` target
-        // ever calls into a seal to reach (see `appendLine`'s guard).
-        if (rotation !== undefined) {
-          onRotate({
-            sealedSegment,
-            liveSegment,
-            deletedSegment: deletedList[0],
-            maxBytes: rotation.maxBytes,
-            maxFiles: rotation.maxFiles,
-          });
-        }
-      }
-      return opened;
-    } catch (error) {
-      disable(error);
-      return undefined;
-    }
-  };
-
-  /** Moves the live pointer to the next segment. Its file is created by the next {@link open}. */
-  const advanceSegment = (): void => {
-    const sealedSegment = liveSegment;
-    liveSegment += 1;
-    liveBytes = 0;
-    segmentIndexList.push(liveSegment);
-    if (onRotate !== undefined) {
-      pendingRotationSeal = sealedSegment;
-    }
-  };
-
-  /**
-   * Seals the live segment: every byte written to it lands in it, its
-   * descriptor is released, and the writer moves on to the next segment.
-   *
-   * Synchronous for a synchronous destination, deferred for a buffered one —
-   * see this function's doc for why the buffered case cannot be done with
-   * `flushSync()`.
-   */
-  const sealLiveSegment = (): void => {
-    const stream = destination;
-    destination = undefined;
-    if (stream === undefined) {
-      advanceSegment();
-      return;
-    }
-    if (sync) {
-      try {
-        stream.flushSync();
-      } catch (error) {
-        disable(error);
-      }
-      try {
-        stream.end();
-      } catch {
-        // Best-effort: the bytes are already on disk, this only releases the fd.
-      }
-      advanceSegment();
-      return;
-    }
-    const closed = new Promise<void>((resolve) => {
-      // `close` fires after SonicBoom has drained its buffer to this
-      // descriptor, fsynced it and closed it — the point at which the segment
-      // is genuinely final. `error` resolves too: `disable` (attached at open)
-      // has already reported it, and a seal that can never finish must not
-      // hang the run's shutdown.
-      stream.once('close', () => resolve());
-      stream.once('error', () => resolve());
-      try {
-        stream.end();
-      } catch (error) {
-        disable(error);
-        resolve();
-      }
-    });
-    sealPromise = closed.then(() => {
-      sealPromise = undefined;
-      advanceSegment();
-      drainPendingLines();
-    });
-  };
-
-  /** Writes everything held during a seal into the segment that opened after it. */
-  const drainPendingLines = (): void => {
-    if (pendingLineList.length === 0) {
-      return;
-    }
-    // Taken by value first: one of these lines may fill the new segment too,
-    // and the re-entrant `appendLine` must find an empty list to push the
-    // remainder onto, in order.
-    const lineList = pendingLineList;
-    pendingLineList = [];
-    for (const line of lineList) {
-      appendLine(line);
-    }
-  };
-
-  const appendLine = (line: string): void => {
-    if (sealPromise !== undefined) {
-      pendingLineList.push(line);
-      return;
-    }
-    const lineBytes = Buffer.byteLength(line);
-    let stream = open();
-    if (stream === undefined) {
-      return;
-    }
-    if (
-      rotation !== undefined &&
-      liveBytes > 0 &&
-      liveBytes + lineBytes > rotation.maxBytes
-    ) {
-      sealLiveSegment();
-      if (sealPromise !== undefined) {
-        pendingLineList.push(line);
-        return;
-      }
-      stream = open();
-      if (stream === undefined) {
-        return;
-      }
-    }
-    // Unconditional, and that is the policy for an oversized line: a segment
-    // with nothing in it never rotates (`liveBytes > 0` above), so a single
-    // line longer than `maxBytes` is written **whole** into a segment of its
-    // own instead of being split across two or dropped. Splitting would leave
-    // both halves unparseable; dropping would lose the one event — a giant
-    // step `output` — most likely to explain what the run did.
-    try {
-      stream.write(line);
-      liveBytes += lineBytes;
-    } catch (error) {
-      disable(error);
-    }
-  };
-
-  /** Waits out a seal in progress, including one its own drain starts. */
-  const settleSeal = async (): Promise<void> => {
-    while (sealPromise !== undefined) {
-      await sealPromise;
-    }
-  };
-
-  return {
-    isUsable: () => usable,
-
-    write(line: string): void {
-      appendLine(line);
-    },
-
-    flushSync(): void {
-      if (destination === undefined) {
-        return;
-      }
-      try {
-        destination.flushSync();
-      } catch (error) {
-        disable(error);
-      }
-    },
-
-    async flush(): Promise<void> {
-      await settleSeal();
-      const stream = destination;
-      if (stream === undefined) {
-        return;
-      }
-      // Returns immediately for a synchronous destination (`minLength: 0`),
-      // where every line is already on disk; waits for `drain` for a buffered
-      // one. Ordered, unlike `flushSync`, because it lets an in-flight write
-      // finish rather than writing past it.
-      await new Promise<void>((resolve) => {
-        try {
-          stream.flush((error) => {
-            if (error) {
-              disable(error);
-            }
-            resolve();
-          });
-        } catch (error) {
-          disable(error);
-          resolve();
-        }
-      });
-    },
-
-    async close(): Promise<void> {
-      // Before anything else: a seal in progress still owns lines this run
-      // emitted, and its drain is what puts them in the next segment.
-      await settleSeal();
-      const stream = destination;
-      usable = false;
-      destination = undefined;
-      if (stream === undefined) {
-        return;
-      }
-      try {
-        stream.flushSync();
-      } catch {
-        // Already reported by whatever failed first, and there is nothing left
-        // to disable — this writer is closing.
-      }
-      // A descriptor this module did not open is not this module's to close:
-      // fd 1 stays open for whatever the process prints after the run.
-      if (target.kind === 'file') {
-        try {
-          stream.end();
-        } catch {
-          // Best-effort: the bytes are already durable above.
-        }
-      }
-    },
-  };
 }
 
 /**
@@ -763,19 +119,17 @@ const ACCEPT_ALL = (): boolean => true;
 //
 // - **The error log is never affected.** Its route carries no transform and
 //   keeps `isFailureEvent` unchanged under every value, so a failed
-//   `step.end` still has its full `input`/`output` in `<run-id>.error.ndjson`
-//   even under `off`. Losing the *successful* step records is the trade an
-//   operator makes; losing the diagnostics for the step that actually failed
-//   is not, and a policy that did that is a policy nobody could afford to
-//   turn on.
+//   `step.end` still has its `output` and `error` in `<run-id>.error.ndjson`
+//   even under `off`. Its `input` is on `step.start`, which is not a failure
+//   and never reaches that log: only `full` keeps it on disk.
 // - **Only `step.start` and `step.end`.** `step.progress`, `log`,
 //   `run.start`, `run.end`, `storage.seed`, `seed.override.applied`,
 //   `run.heartbeat` and `bootstrap.error` are untouched by every value. This
 //   bounds the size of step payloads; it is not a way to thin the stream.
 // - **`log.rotate` is never filtered.** That follows from the point above,
 //   but it is worth stating on its own: it must be the first line of every
-//   new segment, in every sink (OBSERVABILITY.md, "Event kinds"; this
-//   module's "The `log.rotate` marker" section), and a reader that finds a
+//   new segment, in every sink (OBSERVABILITY.md, "Event kinds";
+//   `line-writer.ts`, "The `log.rotate` marker"), and a reader that finds a
 //   segment beginning with anything else concludes the file is damaged.
 // ---------------------------------------------------------------------------
 
@@ -888,8 +242,7 @@ function mainRouteStepPolicy(steps: StepDetail): Pick<WriterRoute, 'accepts' | '
       // {@link WriterRoute.transform} for why its identity matters.
       return { accepts: ACCEPT_ALL, transform: withoutStepPayload };
     // `full`, and anything a JavaScript caller passes that is none of the
-    // three. The default being the old behaviour is deliberate: an
-    // unrecognised value must not quietly delete a run's step records. The
+    // three. Defaulting to everything is deliberate: an unrecognised value must not quietly delete a run's step records. The
     // schema (`workspace/logs.ts`) is what refuses a bad value in a document;
     // this is what refuses to *act* on one that reached the sink anyway.
     default:
@@ -945,13 +298,40 @@ function groupRoutesByTransform(routeList: readonly WriterRoute[]): readonly Rou
  * one. Dropping the line stays the answer.
  */
 function encodeLine(event: RunEvent): string | undefined {
-  try {
-    return `${JSON.stringify(event)}\n`;
-  } catch (error) {
-    console.error(
-      `[rawbox] dropped an unencodable "${event.event}" event: ${getErrorMessage(error)}`,
-    );
+  const encoded = encodeJson(event);
+  if (encoded.isErr()) {
+    console.error(`[rawbox] dropped an unencodable "${event.event}" event: ${encoded.error}`);
     return undefined;
+  }
+  return `${encoded.value}\n`;
+}
+
+/**
+ * Writes `event` to every route of `group` that wants it, encoding it once
+ * between them.
+ *
+ * The encode is **lazy — after `accepts`** — and that is the entire point of
+ * {@link STEP_DETAIL.OFF}: a 120 KB `output` that no route is going to write
+ * must not be stringified in order to be thrown away. An unencodable event
+ * nobody wanted is consequently not reported on `console.error`.
+ *
+ * An event this group cannot encode is dropped for this group alone: a circular
+ * structure inside `input` sinks the full line while another group's `summary`
+ * line encodes perfectly.
+ */
+function writeToGroup({ transform, routeList }: RouteGroup, event: RunEvent): void {
+  const wantingList = routeList.filter(
+    (route) => route.writer.isUsable() && route.accepts(event),
+  );
+  if (wantingList.length === 0) {
+    return;
+  }
+  const line = encodeLine(transform === undefined ? event : transform(event));
+  if (line === undefined) {
+    return;
+  }
+  for (const { writer } of wantingList) {
+    writer.write(line);
   }
 }
 
@@ -965,44 +345,8 @@ function createNdjsonSink(routeList: readonly WriterRoute[]): RunEventSink {
 
   return {
     emit(event: RunEvent): void {
-      if (!routeList.some((route) => route.writer.isUsable())) {
-        return;
-      }
-
-      // One encode per group, not per route and not per file. With no
-      // `logs.steps` policy in force there is exactly one group, so this is
-      // the single `JSON.stringify` and the single fan-out loop it always
-      // was, plus one `line === undefined` test per route.
-      //
-      // The encode is **lazy — after `accepts`** — where it used to be the
-      // first thing `emit` did, and that is the entire point of
-      // {@link STEP_DETAIL.OFF}: a 120 KB `output` that no route is going to
-      // write must not be stringified in order to be thrown away. The one
-      // visible consequence is that an unencodable event nobody wanted is no
-      // longer reported on `console.error`, which is right — nothing was
-      // dropped, because nothing was going to be written.
       for (const group of groupList) {
-        let line: string | undefined;
-        for (const route of group.routeList) {
-          if (!route.writer.isUsable() || !route.accepts(event)) {
-            continue;
-          }
-          if (line === undefined) {
-            line = encodeLine(
-              group.transform === undefined ? event : group.transform(event),
-            );
-            if (line === undefined) {
-              // This group's shape is unencodable; another group's may not
-              // be. A circular structure inside `input` sinks the full line
-              // while the `summary` line encodes perfectly, and the route
-              // that *can* write must not be silenced by the route that
-              // cannot. With one group — the default — this is the same
-              // "drop the event" it always was.
-              break;
-            }
-          }
-          route.writer.write(line);
-        }
+        writeToGroup(group, event);
       }
 
       // `run.end` is the one event whose absence changes how a run is read: a
@@ -1030,9 +374,7 @@ function createNdjsonSink(routeList: readonly WriterRoute[]): RunEventSink {
     },
 
     // Implemented in both modes, not only the buffered one. Sync mode has
-    // nothing buffered to drain — but it now holds an open file descriptor,
-    // which the `appendFileSync` era did not, and a descriptor is a thing to
-    // release. The producer awaits these once, in this order, after the run's
+    // nothing buffered to drain, but it holds an open file descriptor. The producer awaits these once, in this order, after the run's
     // last event (`sink.ts`).
     async flush(): Promise<void> {
       for (const route of routeList) {
@@ -1088,8 +430,8 @@ export interface NdjsonSinkOptions {
   /**
    * Called once per roll of the **main** log — never the error log's own,
    * independent rolls — so the caller can turn it into a `log.rotate` event
-   * and emit it through the producer. See this module's "The `log.rotate`
-   * marker" section, and `producer.ts`'s `logRotate`.
+   * and emit it through the producer. See `line-writer.ts`, "The
+   * `log.rotate` marker", and `producer.ts`'s `logRotate`.
    *
    * Ignored by {@link createNdjsonStdoutSink}, for the reason {@link rotate}
    * is: a descriptor never rolls.
@@ -1133,7 +475,7 @@ const DEFAULT_ROTATE: ResolvedLogRotate = {
  * so the cost is not the bottleneck it would be in a request logger.
  * `options.async` trades that for throughput, for a caller who has measured it.
  *
- * Both files **rotate into segments** (see this module's header): `logFilePath`
+ * Both files **rotate into segments** (see `line-writer.ts`): `logFilePath`
  * and `errorLogFilePath` name segment 0 of their respective sequences and keep
  * that name for the life of the run, which is what lets the run registry record
  * them once. Each file rotates on its own bytes.
@@ -1165,10 +507,9 @@ export function createNdjsonFileSink(
   // roll because the other file has not had one.
   return createNdjsonSink([
     {
-      writer: createLineWriter(
+      writer: new LineWriter(
         { kind: 'file', filePath: logFilePath, rotate },
-        sync,
-        options?.onSegmentRotate,
+        { sync, onRotate: options?.onSegmentRotate },
       ),
       // The one route `logs.steps` governs — see {@link NdjsonSinkOptions.steps}
       // and this module's "`logs.steps`" section. Under the default `full`
@@ -1177,10 +518,10 @@ export function createNdjsonFileSink(
       ...mainRouteStepPolicy(options?.steps ?? STEP_DETAIL.FULL),
     },
     {
-      writer: createLineWriter({ kind: 'file', filePath: errorLogFilePath, rotate }, sync),
+      writer: new LineWriter({ kind: 'file', filePath: errorLogFilePath, rotate }, { sync }),
       // Untouched by `logs.steps`, under every one of its values, and with no
-      // transform: a failed `step.end` keeps its full `input`/`output` here
-      // even when the main log has stopped carrying either. Losing successful
+      // transform: a failed `step.end` keeps its `output` and `error` here
+      // even when the main log has stopped carrying it. Losing successful
       // step records is the trade; losing the failing step's diagnostics is
       // not. Nothing about this route may be made to depend on `options.steps`.
       accepts: isFailureEvent,
@@ -1216,10 +557,7 @@ export function createNdjsonStdoutSink(
   const sync = !(options?.async ?? false);
   return createNdjsonSink([
     {
-      writer: createLineWriter(
-        { kind: 'descriptor', fd, label: `<fd ${fd}>` },
-        sync,
-      ),
+      writer: new LineWriter({ kind: 'descriptor', fd, label: `<fd ${fd}>` }, { sync }),
       // The same policy the main *file* route gets, from the same function:
       // this sink's whole contract is that it is the main log's lines on a
       // descriptor, so a `logs.steps` value the file honours and this one
@@ -1227,25 +565,4 @@ export function createNdjsonStdoutSink(
       ...mainRouteStepPolicy(options?.steps ?? STEP_DETAIL.FULL),
     },
   ]);
-}
-
-/**
- * Creates a file's parent directory, reporting whether the file is writable at
- * all.
- *
- * Done once at construction rather than lazily per write so that a run whose log
- * directory does not exist yet — the common case, since `.rawbox/logs/` is
- * machine-owned — still records the bootstrap errors it emits before anything
- * else has had a reason to create it.
- */
-function ensureDirectory(filePath: string): boolean {
-  try {
-    fsSync.mkdirSync(path.dirname(filePath), { recursive: true });
-    return true;
-  } catch (error) {
-    console.error(
-      `[rawbox] cannot create the log directory for "${filePath}", logging there is disabled: ${getErrorMessage(error)}`,
-    );
-    return false;
-  }
 }

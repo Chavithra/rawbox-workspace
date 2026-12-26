@@ -52,7 +52,7 @@ const SKILL_COPY_LIST = [
 ] as const;
 
 let messageList: string[];
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function captureLog(): any {
@@ -63,9 +63,7 @@ function captureLog(): any {
 
 beforeEach(() => {
   messageList = [];
-  exitSpy = vi
-    .spyOn(process, 'exit')
-    .mockImplementation((() => undefined) as never);
+  exitCode = undefined;
   vi.spyOn(p.log, 'error').mockImplementation(captureLog());
   vi.spyOn(p.log, 'warn').mockImplementation(captureLog());
   vi.spyOn(p.log, 'info').mockImplementation(captureLog());
@@ -99,6 +97,49 @@ beforeAll(async () => {
 afterAll(async () => {
   process.chdir(originalCwd);
   await fs.rm(tempDir, { recursive: true, force: true });
+});
+
+describe('bundled SKILL.md copies', () => {
+  const ALL_SKILL_LIST = [
+    'rawbox-workspace-creation',
+    'rawbox-plugin-creation',
+    'rawbox-operation-creation',
+    'rawbox-workflow-creation',
+    'rawbox-observability',
+  ] as const;
+
+  it.each(ALL_SKILL_LIST)(
+    'keeps .agents/skills/%s and cli template byte-identical',
+    async (skill) => {
+      const [repoCopy, templateCopy] = await Promise.all([
+        fs.readFile(path.join(repoRoot, '.agents', 'skills', skill, 'SKILL.md'), 'utf-8'),
+        fs.readFile(
+          path.join(repoRoot, 'packages', 'rawbox-cli', 'src', 'templates', 'skills', skill, 'SKILL.md'),
+          'utf-8',
+        ),
+      ]);
+      expect(repoCopy).toBe(templateCopy);
+    },
+  );
+
+  it('does not retain removed rawbox-project-creation skill in either tree', async () => {
+    await expect(
+      fs.access(path.join(repoRoot, '.agents', 'skills', 'rawbox-project-creation')),
+    ).rejects.toThrow();
+    await expect(
+      fs.access(
+        path.join(
+          repoRoot,
+          'packages',
+          'rawbox-cli',
+          'src',
+          'templates',
+          'skills',
+          'rawbox-project-creation',
+        ),
+      ),
+    ).rejects.toThrow();
+  });
 });
 
 describe('rawbox-workflow-creation SKILL.md', () => {
@@ -149,10 +190,10 @@ describe('rawbox-workflow-creation SKILL.md', () => {
 
       it('documents a workspace that verifies', async () => {
         process.chdir(caseDir);
-        await verifyWorkspace('./workspace.yaml');
+        exitCode = await verifyWorkspace('./workspace.yaml');
         process.chdir(originalCwd);
 
-        expect(exitSpy, reported()).not.toHaveBeenCalled();
+        expect(exitCode, reported()).toBe(0);
       });
 
       it('documents a workflow that verifies against the real registry', async () => {
@@ -161,10 +202,10 @@ describe('rawbox-workflow-creation SKILL.md', () => {
         // loads, and validates every seeded constant against the input schema of
         // the field that reads it. A renamed or removed operation fails here.
         process.chdir(caseDir);
-        await verifyWorkflow(workflowFile);
+        exitCode = await verifyWorkflow(workflowFile);
         process.chdir(originalCwd);
 
-        expect(exitSpy, reported()).not.toHaveBeenCalled();
+        expect(exitCode, reported()).toBe(0);
       });
 
       it('teaches the shapes a model is least likely to guess', async () => {

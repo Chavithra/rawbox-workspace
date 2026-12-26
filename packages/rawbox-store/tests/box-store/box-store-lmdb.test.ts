@@ -11,11 +11,14 @@ import { budgetForStorage } from '../../src/strategy/budget.js';
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { ABORT } from 'lmdb';
 import { ok, err } from 'neverthrow';
 
 const workspace = 'test-workspace';
 const workflow = 'test-workflow';
 
+// What BoxStoreLmdb does beyond the BoxStore contract, which
+// `box-store-contract.test.ts` covers for every store.
 describe('BoxStoreLmdb', () => {
   let dbDirUrl: URL;
   let store: BoxStoreLmdb;
@@ -43,191 +46,7 @@ describe('BoxStoreLmdb', () => {
     }
   });
 
-  describe('lmdb-kv strategy', () => {
-    it('should put and get a value successfully', async () => {
-      const box: Box<unknown> = {
-        content: { foo: 'bar', count: 42 },
-        location: { workspace, workflow, key: 'key1', strategy: { name: 'lmdb-kv', valueSizeMax: 1024 } },
-      };
-
-      const putResult = await store.put(box);
-      expect(putResult.isOk()).toBe(true);
-
-      const getResult = await store.get(box.location);
-      expect(getResult.isOk()).toBe(true);
-      expect(getResult._unsafeUnwrap()).toEqual({ foo: 'bar', count: 42 });
-    });
-
-    it('should overwrite a value successfully', async () => {
-      const box1: Box<unknown> = {
-        content: 'initial-value',
-        location: { workspace, workflow, key: 'key2', strategy: { name: 'lmdb-kv', valueSizeMax: 1024 } },
-      };
-      const box2: Box<unknown> = {
-        content: 'updated-value',
-        location: { workspace, workflow, key: 'key2', strategy: { name: 'lmdb-kv', valueSizeMax: 1024 } },
-      };
-
-      await store.put(box1);
-      const putResult = await store.put(box2);
-      expect(putResult.isOk()).toBe(true);
-
-      const getResult = await store.get(box1.location);
-      expect(getResult.isOk()).toBe(true);
-      expect(getResult._unsafeUnwrap()).toBe('updated-value');
-    });
-
-    it('should return error if value not found', async () => {
-      const boxLocation: BoxLocation = {
-        workspace,
-        workflow,
-        key: 'not-found-key',
-        strategy: { name: 'lmdb-kv', valueSizeMax: 1024 },
-      };
-
-      const getResult = await store.get(boxLocation);
-      expect(getResult.isErr()).toBe(true);
-      expect(getResult._unsafeUnwrapErr()).toBe('Value not found');
-    });
-
-    it('should reject a put that exceeds valueSizeMax, naming the key and both sizes', async () => {
-      const valueSizeMax = 16;
-      const key = 'ticker';
-      const box: Box<unknown> = {
-        content: 'x'.repeat(64),
-        location: { workspace, workflow, key, strategy: { name: 'lmdb-kv', valueSizeMax } },
-      };
-
-      const putResult = await store.put(box);
-      expect(putResult.isErr()).toBe(true);
-
-      const errorMessage = putResult._unsafeUnwrapErr();
-      expect(errorMessage).toContain(`Value for key '${key}' exceeds valueSizeMax`);
-      expect(errorMessage).toMatch(/\d+ bytes encoded/);
-      expect(errorMessage).toContain(`limit ${valueSizeMax}`);
-
-      // The rejected put must not have been stored.
-      const getResult = await store.get(box.location);
-      expect(getResult.isErr()).toBe(true);
-      expect(getResult._unsafeUnwrapErr()).toBe('Value not found');
-    });
-
-    it('get should still return a value that exceeds the current valueSizeMax, since the cap is write-side only', async () => {
-      const key = 'kv-key-shrunk-limit';
-      const content = 'y'.repeat(64);
-
-      const putBox: Box<unknown> = {
-        content,
-        location: { workspace, workflow, key, strategy: { name: 'lmdb-kv', valueSizeMax: 1024 } },
-      };
-      const putResult = await store.put(putBox);
-      expect(putResult.isOk()).toBe(true);
-
-      // The value was written under a generous valueSizeMax. Reading it back
-      // through a location whose declared valueSizeMax has since shrunk
-      // below the stored value's size must still succeed.
-      const shrunkLocation: BoxLocation = {
-        workspace,
-        workflow,
-        key,
-        strategy: { name: 'lmdb-kv', valueSizeMax: 8 },
-      };
-
-      const getResult = await store.get(shrunkLocation);
-      expect(getResult.isOk()).toBe(true);
-      expect(getResult._unsafeUnwrap()).toBe(content);
-    });
-  });
-
   describe('lmdb-fifo strategy', () => {
-    it('should put and get items in FIFO order', async () => {
-      const strategy = {
-        name: 'lmdb-fifo' as const,
-        queueSizeMax: 4,
-        valueSizeMax: 1024,
-      };
-      const key = 'fifo-key-1';
-
-      const box1: Box<string> = {
-        content: 'item1',
-        location: { workspace, workflow, key, strategy },
-      };
-      const box2: Box<string> = {
-        content: 'item2',
-        location: { workspace, workflow, key, strategy },
-      };
-
-      const putResult1 = await store.put(box1);
-      expect(putResult1.isOk()).toBe(true);
-      const putResult2 = await store.put(box2);
-      expect(putResult2.isOk()).toBe(true);
-
-      const boxLocation: BoxLocation = {
-        workspace,
-        workflow,
-        key,
-        strategy,
-      };
-
-      const getResult1 = await store.get(boxLocation);
-      expect(getResult1.isOk()).toBe(true);
-      expect(getResult1._unsafeUnwrap()).toBe('item1');
-
-      const getResult2 = await store.get(boxLocation);
-      expect(getResult2.isOk()).toBe(true);
-      expect(getResult2._unsafeUnwrap()).toBe('item2');
-
-      const getResult3 = await store.get(boxLocation);
-      expect(getResult3.isErr()).toBe(true);
-      expect(getResult3._unsafeUnwrapErr()).toBe('Queue empty');
-    });
-
-    it('should return error when queue is empty', async () => {
-      const strategy = {
-        name: 'lmdb-fifo' as const,
-        queueSizeMax: 4,
-        valueSizeMax: 1024,
-      };
-      const key = 'fifo-key-2';
-      const boxLocation: BoxLocation = {
-        workspace,
-        workflow,
-        key,
-        strategy,
-      };
-
-      const getResult = await store.get(boxLocation);
-      expect(getResult.isErr()).toBe(true);
-      expect(getResult._unsafeUnwrapErr()).toBe('Queue empty');
-    });
-
-    it('should return error when queue is full', async () => {
-      const strategy = {
-        name: 'lmdb-fifo' as const,
-        queueSizeMax: 4,
-        valueSizeMax: 1024,
-      };
-      const key = 'fifo-key-3';
-
-      const putItem = async (val: string) => {
-        return store.put({
-          content: val,
-          location: { workspace, workflow, key, strategy },
-        });
-      };
-
-      // queueSizeMax = 4 allows at most 3 items because 1 slot is kept empty
-      expect((await putItem('a')).isOk()).toBe(true);
-      expect((await putItem('b')).isOk()).toBe(true);
-      expect((await putItem('c')).isOk()).toBe(true);
-
-      const fullPutResult = await putItem('d');
-      expect(fullPutResult.isErr()).toBe(true);
-      expect(fullPutResult._unsafeUnwrapErr()).toBe(
-        "Queue is full 'lmdb-fifo'",
-      );
-    });
-
     it('should free a dequeued slot\'s data key so a drained queue does not hold stale bytes', async () => {
       const strategy = {
         name: 'lmdb-fifo' as const,
@@ -260,67 +79,59 @@ describe('BoxStoreLmdb', () => {
       expect(dbi.get(dataDbiKey)).toBeUndefined();
     });
 
-    it('should wrap correctly with a non-power-of-2 queueSizeMax across fill/drain/refill', async () => {
+    it('should dequeue using synchronous putSync/removeSync', () => {
       const strategy = {
         name: 'lmdb-fifo' as const,
-        queueSizeMax: 100,
+        queueSizeMax: 4,
         valueSizeMax: 1024,
       };
-      const key = 'fifo-key-wrap-100';
+      const key = 'fifo-key-sync-methods';
+      const boxLocation: BoxLocation = { workspace, workflow, key, strategy };
 
-      const boxLocation: BoxLocation = {
-        workspace,
-        workflow,
-        key,
-        strategy,
+      expect(store.putSync({ content: 'sync-item', location: boxLocation }).isOk()).toBe(true);
+
+      const dbi = store.dbiCache.getOrCreateDbi(workflow)._unsafeUnwrap();
+      const putSyncSpy = vi.spyOn(dbi, 'putSync');
+      const removeSyncSpy = vi.spyOn(dbi, 'removeSync');
+
+      try {
+        expect(store.getSync(boxLocation)._unsafeUnwrap()).toBe('sync-item');
+        expect(putSyncSpy).toHaveBeenCalledWith(`fifo:${key}:tail`, 1);
+        expect(removeSyncSpy).toHaveBeenCalledWith(`fifo:${key}:data:0`);
+      } finally {
+        putSyncSpy.mockRestore();
+        removeSyncSpy.mockRestore();
+      }
+    });
+
+    it('should return ABORT to transactionSync when a FIFO operation returns Err', () => {
+      const strategy = {
+        name: 'lmdb-fifo' as const,
+        queueSizeMax: 4,
+        valueSizeMax: 1024,
       };
+      const key = 'fifo-key-abort-on-err';
+      const boxLocation: BoxLocation = { workspace, workflow, key, strategy };
 
-      const putItem = async (val: string) => {
-        return store.put({
-          content: val,
-          location: { workspace, workflow, key, strategy },
-        });
-      };
+      const origTransactionSync = store.dbiCache.env.transactionSync.bind(store.dbiCache.env);
+      const returnValues: unknown[] = [];
+      const txnSpy = vi
+        .spyOn(store.dbiCache.env, 'transactionSync')
+        .mockImplementation((fn) =>
+          origTransactionSync(() => {
+            const ret = fn();
+            returnValues.push(ret);
+            return ret;
+          }),
+        );
 
-      // queueSizeMax = 100 allows at most 99 items because 1 slot is kept empty.
-      const round1 = Array.from({ length: 99 }, (_, i) => `round1-item${i}`);
-      for (const item of round1) {
-        expect((await putItem(item)).isOk()).toBe(true);
+      try {
+        const emptyGet = store.getSync(boxLocation);
+        expect(emptyGet._unsafeUnwrapErr()).toBe('Queue empty');
+        expect(returnValues).toEqual([ABORT]);
+      } finally {
+        txnSpy.mockRestore();
       }
-
-      // Queue should now be full.
-      const fullResult = await putItem('round1-overflow');
-      expect(fullResult.isErr()).toBe(true);
-      expect(fullResult._unsafeUnwrapErr()).toBe("Queue is full 'lmdb-fifo'");
-
-      // Drain all 99 items, verifying strict FIFO order.
-      for (const expected of round1) {
-        const getResult = await store.get(boxLocation);
-        expect(getResult.isOk()).toBe(true);
-        expect(getResult._unsafeUnwrap()).toBe(expected);
-      }
-
-      // Queue should now be empty.
-      const emptyResult = await store.get(boxLocation);
-      expect(emptyResult.isErr()).toBe(true);
-      expect(emptyResult._unsafeUnwrapErr()).toBe('Queue empty');
-
-      // Refill 99 more items: head/tail indices have now crossed the wrap
-      // boundary (queueSizeMax) at least once. Verify strict FIFO order holds.
-      const round2 = Array.from({ length: 99 }, (_, i) => `round2-item${i}`);
-      for (const item of round2) {
-        expect((await putItem(item)).isOk()).toBe(true);
-      }
-
-      for (const expected of round2) {
-        const getResult = await store.get(boxLocation);
-        expect(getResult.isOk()).toBe(true);
-        expect(getResult._unsafeUnwrap()).toBe(expected);
-      }
-
-      const finalEmptyResult = await store.get(boxLocation);
-      expect(finalEmptyResult.isErr()).toBe(true);
-      expect(finalEmptyResult._unsafeUnwrapErr()).toBe('Queue empty');
     });
 
     it('should reject a put that exceeds valueSizeMax, leaving head/tail unchanged', async () => {
@@ -379,7 +190,9 @@ describe('BoxStoreLmdb', () => {
           location: boxLocation,
         });
 
-        expect(putResult.isErr()).toBe(true);
+        expect(putResult._unsafeUnwrapErr()).toContain(
+          `Value for key '${key}' exceeds valueSizeMax`,
+        );
         expect(transactionSyncSpy).not.toHaveBeenCalled();
       } finally {
         transactionSyncSpy.mockRestore();
@@ -561,41 +374,6 @@ describe('BoxStoreLmdb', () => {
           writable: true,
         });
       }
-    });
-  });
-
-  describe('unsupported strategy', () => {
-    it('should return error for unsupported strategy', async () => {
-      const box: Box<unknown> = {
-        content: 'test',
-        location: {
-          workspace,
-          workflow,
-          key: 'kv-key-invalid',
-          strategy: {
-            name: 'invalid-strategy' as unknown as 'lmdb-kv',
-            valueSizeMax: 1024,
-          },
-        },
-      };
-
-      const putResult = await store.put(box);
-      expect(putResult.isErr()).toBe(true);
-      expect(putResult._unsafeUnwrapErr()).toContain(
-        "Unsupported strategy: 'invalid-strategy'",
-      );
-
-      const getResult = await store.get(box.location);
-      expect(getResult.isErr()).toBe(true);
-      expect(getResult._unsafeUnwrapErr()).toContain(
-        "Unsupported strategy: 'invalid-strategy'",
-      );
-
-      // The guarantee, not just the refusal. `BoxStrategy` is extensible to
-      // strategies this class does not route, so the one reading a caller must
-      // never be left with is that the write quietly landed in LMDB under some
-      // default. It did not, and the message says so.
-      expect(putResult._unsafeUnwrapErr()).toContain('nothing fell back to LMDB');
     });
   });
 
@@ -930,6 +708,200 @@ describe('BoxStoreLmdb', () => {
 
       // The twelve that opened are untouched by the refusal.
       expect(crowded.getSync(locationFor('workflow-11', kv))._unsafeUnwrap()).toBe(11);
+    });
+
+    it('returns Err from get/getSync and put/putSync when dbi.get or dbi.putSync throws', async () => {
+      const strategy = { name: 'lmdb-kv' as const, valueSizeMax: 1024 };
+      const key = 'kv-throw-spy-key';
+      const boxLocation: BoxLocation = { workspace, workflow, key, strategy };
+      const box: Box<unknown> = { content: 'value', location: boxLocation };
+
+      const dbi = store.dbiCache.getOrCreateDbi(workflow)._unsafeUnwrap();
+
+      const getSpy = vi.spyOn(dbi, 'get').mockImplementation(() => {
+        throw new Error('disk read fault');
+      });
+      try {
+        const getSyncResult = store.getSync(boxLocation);
+        expect(getSyncResult.isErr()).toBe(true);
+        expect(getSyncResult._unsafeUnwrapErr()).toBe(
+          `Read failed for key '${key}': disk read fault`,
+        );
+
+        const getAsyncResult = await store.get(boxLocation);
+        expect(getAsyncResult.isErr()).toBe(true);
+        expect(getAsyncResult._unsafeUnwrapErr()).toBe(
+          `Read failed for key '${key}': disk read fault`,
+        );
+      } finally {
+        getSpy.mockRestore();
+      }
+
+      const putSpy = vi.spyOn(dbi, 'putSync').mockImplementation(() => {
+        throw new Error('disk write fault');
+      });
+      try {
+        const putSyncResult = store.putSync(box);
+        expect(putSyncResult.isErr()).toBe(true);
+        expect(putSyncResult._unsafeUnwrapErr()).toBe(
+          `Write failed for key '${key}': disk write fault`,
+        );
+
+        const putAsyncResult = await store.put(box);
+        expect(putAsyncResult.isErr()).toBe(true);
+        expect(putAsyncResult._unsafeUnwrapErr()).toBe(
+          `Write failed for key '${key}': disk write fault`,
+        );
+      } finally {
+        putSpy.mockRestore();
+      }
+    });
+
+    it('returns Err from put/putSync when env.transactionSync throws, and from get/getSync and put/putSync after closing the LMDB env', async () => {
+      const closedWorkspace = 'closed-env-workspace';
+      const closedStore = BoxStoreLmdb.create(closedWorkspace, dbDirUrl)._unsafeUnwrap();
+      createdStoreList.push(closedStore);
+
+      const strategy = { name: 'lmdb-kv' as const, valueSizeMax: 1024 };
+      const boxLocation: BoxLocation = {
+        workspace: closedWorkspace,
+        workflow,
+        key: 'kv-closed-key',
+        strategy,
+      };
+      const box: Box<unknown> = { content: 'seed', location: boxLocation };
+
+      expect(closedStore.putSync(box).isOk()).toBe(true);
+
+      const txnSpy = vi
+        .spyOn(closedStore.dbiCache.env, 'transactionSync')
+        .mockImplementation(() => {
+          throw new Error('txn fault');
+        });
+      try {
+        const putSyncTxnErr = closedStore.putSync(box);
+        expect(putSyncTxnErr.isErr()).toBe(true);
+        expect(putSyncTxnErr._unsafeUnwrapErr()).toBe(
+          'Transaction failed for put: txn fault',
+        );
+
+        const putAsyncTxnErr = await closedStore.put(box);
+        expect(putAsyncTxnErr.isErr()).toBe(true);
+        expect(putAsyncTxnErr._unsafeUnwrapErr()).toBe(
+          'Transaction failed for put: txn fault',
+        );
+      } finally {
+        txnSpy.mockRestore();
+      }
+
+      await closedStore.dbiCache.env.close();
+
+      const getSyncClosed = closedStore.getSync(boxLocation);
+      expect(getSyncClosed.isErr()).toBe(true);
+
+      const getAsyncClosed = await closedStore.get(boxLocation);
+      expect(getAsyncClosed.isErr()).toBe(true);
+
+      const putSyncClosed = closedStore.putSync(box);
+      expect(putSyncClosed.isErr()).toBe(true);
+
+      const putAsyncClosed = await closedStore.put(box);
+      expect(putAsyncClosed.isErr()).toBe(true);
+    });
+
+    it('returns Err for an invalid strategy on BoxStoreLmdbKv and rolls back transact cleanly when a nested put fails', async () => {
+      const invalidLocation = {
+        workspace,
+        workflow,
+        key: 'kv-invalid-strategy',
+        strategy: { name: 'lmdb-fifo' as const, queueSizeMax: 4, valueSizeMax: 1024 },
+      };
+
+      expect(store.boxStoreLmdbKv.getSync(invalidLocation)._unsafeUnwrapErr()).toBe(
+        "Invalid strategyName 'lmdb-fifo'",
+      );
+      expect(
+        store.boxStoreLmdbKv.putSync({ content: 'x', location: invalidLocation })._unsafeUnwrapErr(),
+      ).toBe("Invalid strategyName 'lmdb-fifo'");
+
+      const strategy = { name: 'lmdb-kv' as const, valueSizeMax: 1024 };
+      const firstBox: Box<unknown> = {
+        content: 'committed-if-not-aborted',
+        location: { workspace, workflow, key: 'kv-transact-first', strategy },
+      };
+      const failingBox: Box<unknown> = {
+        content: 'fails',
+        location: { workspace, workflow, key: 'kv-transact-second', strategy },
+      };
+
+      const dbi = store.dbiCache.getOrCreateDbi(workflow)._unsafeUnwrap();
+      const origPutSync = dbi.putSync.bind(dbi);
+      const putSpy = vi.spyOn(dbi, 'putSync').mockImplementation((k, v) => {
+        if (k === 'kv-transact-second') {
+          throw new Error('injected second write failure');
+        }
+        return origPutSync(k, v);
+      });
+
+      try {
+        const txResult = await store.transact({
+          puts: [firstBox, failingBox],
+        });
+        expect(txResult.isErr()).toBe(true);
+        expect(txResult._unsafeUnwrapErr()).toBe(
+          "Write failed for key 'kv-transact-second': injected second write failure",
+        );
+      } finally {
+        putSpy.mockRestore();
+      }
+
+      // First put must have rolled back because transact aborted the outer transaction.
+      expect(store.getSync(firstBox.location).isErr()).toBe(true);
+    });
+
+    it('returns Err on workspace mismatch in getSync, putSync, get, put, and transact', async () => {
+      const strategy = { name: 'lmdb-kv' as const, valueSizeMax: 1024 };
+      const mismatchMessage = `Workspace mismatch: store is for '${workspace}', box location specifies 'other-ws'`;
+      const mismatchedLocation: BoxLocation = {
+        workspace: 'other-ws',
+        workflow: 'mismatch-workflow',
+        key: 'mismatch-key',
+        strategy,
+      };
+      const mismatchedBox: Box<unknown> = { content: 'bad', location: mismatchedLocation };
+      const validBox: Box<unknown> = {
+        content: 'should-not-commit',
+        location: { workspace, workflow, key: 'mismatch-rollback-key', strategy },
+      };
+
+      expect(store.getSync(mismatchedLocation)._unsafeUnwrapErr()).toBe(mismatchMessage);
+      expect((await store.get(mismatchedLocation))._unsafeUnwrapErr()).toBe(mismatchMessage);
+      expect(store.putSync(mismatchedBox)._unsafeUnwrapErr()).toBe(mismatchMessage);
+      expect((await store.put(mismatchedBox))._unsafeUnwrapErr()).toBe(mismatchMessage);
+
+      const openDbiSpy = vi.spyOn(store.dbiCache, 'getOrCreateDbi');
+      try {
+        expect(
+          (await store.transact({ puts: [validBox, mismatchedBox] }))._unsafeUnwrapErr(),
+        ).toBe(mismatchMessage);
+        expect(
+          (await store.transact({ gets: { bad: mismatchedLocation } }))._unsafeUnwrapErr(),
+        ).toBe(mismatchMessage);
+        expect(openDbiSpy).not.toHaveBeenCalled();
+      } finally {
+        openDbiSpy.mockRestore();
+      }
+      expect(store.getSync(validBox.location).isErr()).toBe(true);
+
+      expect(
+        (
+          await store.transact({
+            puts: [validBox],
+            afterGets: () => [mismatchedBox],
+          })
+        )._unsafeUnwrapErr(),
+      ).toBe(mismatchMessage);
+      expect(store.getSync(validBox.location).isErr()).toBe(true);
     });
   });
 });

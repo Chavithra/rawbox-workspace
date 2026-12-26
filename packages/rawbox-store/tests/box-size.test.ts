@@ -179,7 +179,7 @@ describe('box-size', () => {
 
       const measured = measureValueSize(cyclic, dbi);
 
-      expect(measured.isErr()).toBe(true);
+      expect(measured._unsafeUnwrapErr()).toMatch(/^Failed to measure value size: /);
     });
 
     it('returns Err for a BigInt too large for a msgpack 64-bit integer', () => {
@@ -195,9 +195,9 @@ describe('box-size', () => {
     });
 
     it('returns Ok for a BigInt that does fit — msgpackr encodes those natively', () => {
-      const measured = measureValueSize({ counter: 2n ** 63n - 1n }, dbi);
-
-      expect(measured.isOk()).toBe(true);
+      // One type byte, then the 64-bit integer.
+      expect(measureValueSize(2n ** 63n - 1n, dbi)._unsafeUnwrap()).toBe(9);
+      expect(measureValueSize({ counter: 2n ** 63n - 1n }, dbi).isOk()).toBe(true);
     });
 
     it('returns Err for a Symbol', () => {
@@ -211,8 +211,12 @@ describe('box-size', () => {
       const cyclic: Record<string, unknown> = {};
       cyclic['self'] = cyclic;
 
-      expect(measureValueSize(cyclic).isErr()).toBe(true);
-      expect(measureValueSize(cyclic, withoutEncoder(dbi)).isErr()).toBe(true);
+      expect(measureValueSize(cyclic)._unsafeUnwrapErr()).toMatch(
+        /^Failed to measure value size: /,
+      );
+      expect(measureValueSize(cyclic, withoutEncoder(dbi))._unsafeUnwrapErr()).toMatch(
+        /^Failed to measure value size: /,
+      );
     });
 
     it('leaves the encoder usable after a failure', () => {
@@ -377,7 +381,9 @@ describe('box-size', () => {
         novel[`field_b_${index}`] = `value-${index}`;
         novel[`field_c_${index}`] = [index, index + 1];
 
-        expect(measureValueSize(novel, dbi).isOk()).toBe(true);
+        expect(measureValueSize(novel, dbi)._unsafeUnwrap()).toBe(
+          measureValueSize(novel)._unsafeUnwrap(),
+        );
       }
 
       const sizeAfter = (await fs.stat(dataFilePath)).size;

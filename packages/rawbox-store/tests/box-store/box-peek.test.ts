@@ -443,7 +443,9 @@ describe('depthSync capacity semantics', () => {
     // name check against `lmdb-fifo`, so the message names the offending
     // strategy — `lmdb-kv` — rather than the one strategy that happens to
     // have a depth today.
-    expect(result._unsafeUnwrapErr()).toContain("lmdb-kv");
+    expect(result._unsafeUnwrapErr()).toBe(
+      "Depth is not a property of strategy 'lmdb-kv'; key 'kv_stable' has no depth to report",
+    );
   });
 });
 
@@ -456,11 +458,23 @@ describe('peek error paths', () => {
       strategy: { name: 'nonesuch-queue', valueSizeMax: 10 } as unknown as BoxStrategy,
     };
 
-    expect(store.peekSync(location)._unsafeUnwrapErr()).toContain('nonesuch-queue');
-    expect(store.peekAllSync(location)._unsafeUnwrapErr()).toContain(
-      'nonesuch-queue',
+    const message = "Invalid strategyName 'nonesuch-queue'";
+    expect(store.peekSync(location)._unsafeUnwrapErr()).toBe(message);
+    expect(store.peekAllSync(location)._unsafeUnwrapErr()).toBe(message);
+    expect(store.depthSync(location)._unsafeUnwrapErr()).toBe(message);
+  });
+
+  it('names a strategy of another backend the same way, but not for its depth', () => {
+    const location = {
+      ...kvLocation('kv_stable'),
+      strategy: { name: 'pg-fifo', backend: 'b', queueSizeMax: 4, valueSizeMax: 10 } as const,
+    };
+
+    expect(store.peekSync(location)._unsafeUnwrapErr()).toBe("Invalid strategyName 'pg-fifo'");
+    expect(store.peekAllSync(location)._unsafeUnwrapErr()).toBe("Invalid strategyName 'pg-fifo'");
+    expect(store.depthSync(location)._unsafeUnwrapErr()).toBe(
+      "Strategy 'pg-fifo' declares depth but 'depthStatic' has no ring model for it yet",
     );
-    expect(store.depthSync(location)._unsafeUnwrapErr()).toContain('nonesuch-queue');
   });
 
   it('refuses cursors that fall outside a shrunken ring', () => {
@@ -478,8 +492,10 @@ describe('peek error paths', () => {
       store.peekAllSync(shrunk),
       store.depthSync(shrunk),
     ]) {
-      expect(result.isErr()).toBe(true);
-      expect(result._unsafeUnwrapErr()).toContain('queueSizeMax');
+      expect(result._unsafeUnwrapErr()).toBe(
+        "FIFO 'fifo_shrunk' has cursors outside its ring (head 6, tail 0, queueSizeMax 3): " +
+          'queueSizeMax may have been reduced since these entries were written',
+      );
     }
   });
 
@@ -499,8 +515,7 @@ describe('peek error paths', () => {
     }
 
     // Reaching around the FIFO API to write a string over the head cursor:
-    // `(dbi.get(k) as number) || 0` on the consumer path would silently read
-    // this as 0 and declare the queue empty.
+    // reading it as 0 would silently declare the queue empty.
     const dbi = store.dbiCache.getOrCreateDbi(WORKFLOW)._unsafeUnwrap();
     dbi.putSync(fifoHeadKey(KEY), 'not-a-number');
 
@@ -537,6 +552,29 @@ describe('peek error paths', () => {
     const result = store.peekSync(location);
     expect(result.isErr()).toBe(true);
     expect(result._unsafeUnwrapErr()).toContain('missing the entry at its tail');
+  });
+
+  it('get and put refuse the corruption peek refuses, and never step past a hole', () => {
+    const CORRUPT = 'fifo_consumer_corrupt';
+    const corruptLocation = fifoLocation(CORRUPT, 8);
+    expect(store.putSync(boxOf(corruptLocation, 0)).isOk()).toBe(true);
+    const dbi = store.dbiCache.getOrCreateDbi(WORKFLOW)._unsafeUnwrap();
+    dbi.putSync(fifoHeadKey(CORRUPT), 'not-a-number');
+
+    expect(store.getSync(corruptLocation)._unsafeUnwrapErr()).toContain('corrupt head cursor');
+    expect(store.putSync(boxOf(corruptLocation, 1))._unsafeUnwrapErr()).toContain(
+      'corrupt head cursor',
+    );
+
+    const HOLE = 'fifo_consumer_hole';
+    const holeLocation = fifoLocation(HOLE, 8);
+    dbi.putSync(fifoTailKey(HOLE), 0);
+    dbi.putSync(fifoHeadKey(HOLE), 1);
+
+    expect(store.getSync(holeLocation)._unsafeUnwrapErr()).toContain(
+      'missing the entry at its tail',
+    );
+    expect(dbi.get(fifoTailKey(HOLE))).toBe(0);
   });
 });
 
@@ -586,6 +624,94 @@ describe('the peek functions cannot write', () => {
     });
 
     expect([...touched]).toEqual(['get']);
+  });
+});
+
+describe('inspectStatic on databases a workflow would not produce', () => {
+  /** A database holding exactly `entryList`, in that order. */
+  function fakeDbi(entryList: readonly { key: unknown; value: unknown }[]) {
+    return {
+      get: () => undefined,
+      getRange: () => entryList,
+    } as unknown as Parameters<typeof inspectStatic>[0];
+  }
+
+  it('skips runner-internal keys and keys that are not strings', () => {
+    const result = inspectStatic(
+      fakeDbi([
+        { key: 'rawbox:checkpoint:run-1', value: { step: 3 } },
+        { key: 42, value: 'numeric key' },
+        { key: 'cell', value: 1 },
+      ]),
+    );
+
+    expect(result._unsafeUnwrap()).toEqual([
+      { key: 'cell', strategy: 'lmdb-kv', entryCount: 1, valueSizeBytes: 1, valueSizeMaxBytes: 1 },
+    ]);
+  });
+
+  it('names the queue element it could not measure', () => {
+    const result = inspectStatic(
+      fakeDbi([
+        { key: fifoDataKey('q', 0), value: 'fine' },
+        { key: fifoDataKey('q', 1), value: Symbol('cannot be msgpacked') },
+      ]),
+    );
+
+    expect(result._unsafeUnwrapErr()).toMatch(
+      /^Failed to measure element 1 of FIFO 'q': Failed to measure value size: /,
+    );
+  });
+
+  it('keeps listing a queue whose cursors are corrupt, reading them as 0', () => {
+    const result = inspectStatic(
+      fakeDbi([
+        { key: fifoDataKey('q', 7), value: 'x' },
+        { key: fifoDataKey('q', 2), value: 'longer' },
+        { key: fifoHeadKey('q'), value: 'not-a-number' },
+        { key: fifoTailKey('q'), value: -1 },
+      ]),
+    );
+
+    const sizeList = ['x', 'longer'].map((value) => measureValueSize(value)._unsafeUnwrap());
+    expect(result._unsafeUnwrap()).toEqual([
+      {
+        key: 'q',
+        strategy: 'lmdb-fifo',
+        entryCount: 4,
+        valueSizeBytes: sizeList.reduce((total, size) => total + size, 0),
+        valueSizeMaxBytes: Math.max(...sizeList),
+        fifo: { head: 0, tail: 0, depth: 2, ringIndexMax: 7 },
+        queueDepth: 2,
+      },
+    ]);
+  });
+
+  it('orders by key, and by strategy where one key has both', () => {
+    const result = inspectStatic(
+      fakeDbi([
+        { key: 'b', value: 1 },
+        { key: 'a', value: 1 },
+        { key: fifoHeadKey('b'), value: 0 },
+        { key: fifoHeadKey('a'), value: 0 },
+      ]),
+    );
+
+    expect(
+      result._unsafeUnwrap().map(({ key, strategy }) => `${key}/${strategy}`),
+    ).toEqual(['a/lmdb-fifo', 'a/lmdb-kv', 'b/lmdb-fifo', 'b/lmdb-kv']);
+  });
+
+  it('answers a scan that throws with an Err', () => {
+    const dbi = {
+      getRange: () => {
+        throw new Error('MDB_CORRUPTED');
+      },
+    } as unknown as Parameters<typeof inspectStatic>[0];
+
+    expect(inspectStatic(dbi)._unsafeUnwrapErr()).toBe(
+      'Failed to scan the workflow database: MDB_CORRUPTED',
+    );
   });
 });
 
@@ -716,7 +842,7 @@ describe('inspectSync — enumeration and classification', () => {
   });
 
   it('infers each strategy from the layout', () => {
-    const keyList = inspection.map((e) => `${e.key}/${e.strategy}`).sort();
+    const keyList = inspection.map((e) => `${e.key}/${e.strategy}`);
 
     expect(keyList).toEqual(
       [
@@ -728,7 +854,7 @@ describe('inspectSync — enumeration and classification', () => {
         'fifo:not_real:data:007/lmdb-kv',
         'tick_queue/lmdb-fifo',
         'wrapped_queue/lmdb-fifo',
-      ].sort(),
+      ],
     );
   });
 
@@ -796,8 +922,14 @@ describe('inspectSync — enumeration and classification', () => {
   });
 
   it('reports both records when one key exists under both strategies', () => {
-    expect(inspectionFor(inspection, 'both_ways', 'lmdb-kv')).toBeDefined();
-    expect(inspectionFor(inspection, 'both_ways', 'lmdb-fifo')).toBeDefined();
+    expect(inspectionFor(inspection, 'both_ways', 'lmdb-kv')).toMatchObject({
+      entryCount: 1,
+      valueSizeBytes: measureValueSize('as-a-cell')._unsafeUnwrap(),
+    });
+    expect(inspectionFor(inspection, 'both_ways', 'lmdb-fifo')).toMatchObject({
+      queueDepth: 1,
+      valueSizeBytes: measureValueSize('as-a-queue')._unsafeUnwrap(),
+    });
   });
 
   it('surfaces a key the FIFO writer could not have produced', () => {
@@ -807,7 +939,10 @@ describe('inspectSync — enumeration and classification', () => {
       'lmdb-kv',
     );
 
-    expect(impostor).toBeDefined();
+    expect(impostor).toMatchObject({
+      entryCount: 1,
+      valueSizeBytes: measureValueSize('impostor')._unsafeUnwrap(),
+    });
     expect(inspectionFor(inspection, 'not_real', 'lmdb-fifo')).toBeUndefined();
   });
 

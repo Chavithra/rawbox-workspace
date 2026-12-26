@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,7 +32,6 @@ workflowPathList:
 kind: Workflow
 formatVersion: "1.0"
 name: test-workflow
-plugins: {}
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -47,18 +46,8 @@ steps: []
   });
 
   it('should successfully verify YAML workspace', async () => {
-    // verifyWorkspace doesn't throw or exit process on success.
-    // Let's spy on process.exit to make sure it's not called with failure code.
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
-      throw new Error('process.exit called');
-    });
-
-    try {
-      await verifyWorkspace(workspacePath);
-      expect(exitSpy).not.toHaveBeenCalled();
-    } finally {
-      exitSpy.mockRestore();
-    }
+    const exitCode = await verifyWorkspace(workspacePath);
+    expect(exitCode).toBe(0);
   });
 
   // `workflow verify` parses the YAML as a workflow document, resolves it, and
@@ -67,38 +56,22 @@ steps: []
   // `verify.test.ts`; this case only asserts that a YAML-encoded workflow
   // travels the whole path.
   it('should successfully verify YAML workflow', async () => {
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
-      throw new Error('process.exit called');
-    });
-
-    try {
-      await verifyWorkflow(workflowPath, { workspace: workspacePath });
-      expect(exitSpy).not.toHaveBeenCalled();
-    } finally {
-      exitSpy.mockRestore();
-    }
+    const exitCode = await verifyWorkflow(workflowPath, { workspace: workspacePath });
+    expect(exitCode).toBe(0);
   });
 
   // The same document, verified with **no** `--workspace` flag: discovery must
   // find `workspace.yaml` by reading `kind: Workspace`.
   it('should auto-discover the YAML workspace when no --workspace is given', async () => {
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
-      throw new Error('process.exit called');
-    });
-
-    try {
-      await verifyWorkflow(workflowPath);
-      expect(exitSpy).not.toHaveBeenCalled();
-    } finally {
-      exitSpy.mockRestore();
-    }
+    const exitCode = await verifyWorkflow(workflowPath);
+    expect(exitCode).toBe(0);
   });
 
   // Self-contained fixtures: this test needs a workspace whose plugin is a
   // real installable package, which the shared `beforeAll` fixture is not, so
   // it builds its own workspace + workflow rather than reusing it.
-  // The install pipeline reads the `plugins:` map and splices it into the
-  // generated package.json's `dependencies` for a plain `npm install`.
+  // The install pipeline collects `(plugin, specifier)` pairs from workflow
+  // steps and splices each pair into its env's package.json for `npm install`.
   it('should successfully setup workspace with YAML configurations', async () => {
     const localWorkspaceDir = path.join(tempDir, 'local-workspace');
     const localWorkflowsDir = path.join(localWorkspaceDir, 'workflows');
@@ -130,21 +103,24 @@ workflowPathList:
 kind: Workflow
 formatVersion: "1.0"
 name: test-workflow
-plugins:
-  local-test-plugin: "file:${relativePluginSpecPath}"
 storage:
   defaultStrategy:
     name: lmdb-kv
     valueSizeMax: 1900
-steps: []
+steps:
+  - label: local-step
+    plugin: local-test-plugin
+    specifier: "file:${relativePluginSpecPath}"
+    operation: ping/run
 `;
     await fs.writeFile(path.join(localWorkflowsDir, 'test-workflow.yml'), localWorkflowYaml.trim(), 'utf-8');
 
     const localWorkspacePath = path.join(localWorkspaceDir, 'workspace.yaml');
     const setupResult = await setupWorkspace(localWorkspacePath, localSetupTargetDir);
     expect(setupResult.isOk()).toBe(true);
+    const envDir = setupResult._unsafeUnwrap().envs[0]!.envDir;
 
-    const pkgJsonPath = path.join(localSetupTargetDir, 'package.json');
+    const pkgJsonPath = path.join(envDir, 'package.json');
     const pkgJsonExists = await fs.access(pkgJsonPath)
       .then(() => true)
       .catch(() => false);
@@ -155,7 +131,7 @@ steps: []
     // one, resolved against the workspace directory.
     expect(pkg.dependencies['local-test-plugin']).toBe(`file:${localPluginDir}`);
 
-    const installedRealPath = await fs.realpath(path.join(localSetupTargetDir, 'node_modules', 'local-test-plugin'));
+    const installedRealPath = await fs.realpath(path.join(envDir, 'node_modules', 'local-test-plugin'));
     expect(installedRealPath).toBe(await fs.realpath(localPluginDir));
   });
 });

@@ -1,15 +1,15 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { runWorkflowInstance } from '../../../src/tool/run-workflow.js';
+import { DEFAULT_PREFLIGHT_TIMEOUT_MS } from '../../../src/machine/preflight.js';
 import {
   MemoryRunEventSink,
   OUTCOME,
   RUN_EVENT,
   RunEventValidator,
-  type RunEventSink,
 } from '../../../src/events/index.js';
 
 // ---------------------------------------------------------------------------
@@ -29,7 +29,7 @@ import {
 //     and which definition path the pass was on — the loop is sequential, so
 //     that is the module that hung, and it is the whole diagnostic value;
 //   - the failure surfaces exactly the way a preload *failure* already does (an
-//     error `run.end`, no `bootstrap.error` — preflight-inside-the-machine has
+//     error `run.end`, no `bootstrap.error` — preflight after `run.start` has
 //     never emitted one), plus `timed_out`/`timeout_ms` as the marker that
 //     distinguishes "hung at import" from "failed to import";
 //   - a fast, healthy load under the default bound is untouched and emits
@@ -67,6 +67,10 @@ const HANGING_PLUGIN = 'rawbox-plugin-preflight-hang';
 
 /** The definition module replaced with a permanent top-level `await`. */
 const HANGING_DEFINITION = './time/sleep.definition.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 beforeAll(async () => {
   await fs.mkdir(sandboxDir, { recursive: true });
@@ -113,7 +117,9 @@ async function installHangingPlugin(workspaceDir: string): Promise<void> {
     path.join(pluginDir, 'dist', 'time', 'sleep.definition.js'),
     [
       '// Blocks forever at module evaluation: the exact shape of plugin defect the',
-      '// preflight bound exists for. Nothing below this line ever runs.',
+      '// preflight bound exists for. The marker file says evaluation got here.',
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(new URL('./loading', import.meta.url), '');",
       'await new Promise(() => {});',
       'export default {};',
       '',
@@ -174,9 +180,6 @@ function twoStepWorkflow(workflowName: string, plugin: string): string {
     'formatVersion: "1.0"',
     `name: ${workflowName}`,
     '',
-    'plugins:',
-    `  "${plugin}": "*"`,
-    '',
     'storage:',
     '  defaultStrategy:',
     '    name: lmdb-kv',
@@ -190,6 +193,7 @@ function twoStepWorkflow(workflowName: string, plugin: string): string {
     'steps:',
     '  - label: echo-step',
     `    plugin: "${plugin}"`,
+    '    specifier: "*"',
     '    operation: value-ops/echo',
     '    inputs:',
     '      value: greeting',
@@ -198,6 +202,7 @@ function twoStepWorkflow(workflowName: string, plugin: string): string {
     '',
     '  - label: slow-step',
     `    plugin: "${plugin}"`,
+    '    specifier: "*"',
     '    operation: time/sleep',
     '    inputs:',
     '      ms: sleep_ms',
@@ -207,15 +212,10 @@ function twoStepWorkflow(workflowName: string, plugin: string): string {
   ].join('\n');
 }
 
-/** Polls until `check` returns true, or fails after `timeoutMs`. */
-async function waitFor(check: () => boolean, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > deadline) {
-      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+/** Waits until the preload is stuck inside the hanging module. */
+async function hungModuleReached(workspaceDir: string): Promise<void> {
+  const marker = path.join(workspaceDir, 'node_modules', HANGING_PLUGIN, 'dist', 'time', 'loading');
+  await vi.waitFor(() => fs.access(marker), { timeout: 15_000 });
 }
 
 /** Every collected event must still satisfy the format's own validator. */
@@ -286,7 +286,7 @@ describe('preflight bound — the bound expires', () => {
     expect(sink.ofKind(RUN_EVENT.STEP_END)).toHaveLength(0);
     // And nothing beats for a run with no step in flight, however long the hang.
     expect(sink.ofKind(RUN_EVENT.RUN_HEARTBEAT)).toHaveLength(0);
-    // Preflight *inside the machine* has never emitted `bootstrap.error` — a
+    // Preflight after `run.start` has never emitted `bootstrap.error` — a
     // preload failure surfaces as an error `run.end` — and a timeout surfaces
     // the same way rather than inventing a second path.
     expect(sink.ofKind(RUN_EVENT.BOOTSTRAP_ERROR)).toHaveLength(0);
@@ -308,6 +308,10 @@ describe('preflight bound — the bound expires', () => {
     // `outcome` stays `"error"`, so the filtered error log — written by a
     // structural `outcome === "error"` test — still receives it.
     expect(await errorLogKinds(errorLogPath)).toEqual([RUN_EVENT.RUN_END]);
+
+    // Preflight failed, so nothing was written: no store was even created, and
+    // no seed sits in one waiting to be mistaken for a run's state.
+    await expect(fs.stat(path.join(directory, '.rawbox', 'data'))).rejects.toThrow(/ENOENT/);
   }, 40_000);
 });
 
@@ -352,6 +356,7 @@ describe('preflight bound — disabled with 0', () => {
         twoStepWorkflow('preflight-disabled', HANGING_PLUGIN),
       );
     await installHangingPlugin(directory);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
 
     const sink = new MemoryRunEventSink();
     const controller = new AbortController();
@@ -369,10 +374,10 @@ describe('preflight bound — disabled with 0', () => {
       },
     );
 
-    await waitFor(() => sink.eventList.some((event) => event.event === RUN_EVENT.RUN_START));
-    // Far longer than the bound the *previous* test proved fires at 700 ms, and
-    // longer than any default could plausibly be misread as: still nothing.
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await hungModuleReached(directory);
+    // Past the default, which is what a `0` read as "not configured" would take.
+    await vi.advanceTimersByTimeAsync(2 * DEFAULT_PREFLIGHT_TIMEOUT_MS);
+    expect(sink.ofKind(RUN_EVENT.RUN_START)).toHaveLength(1);
     expect(sink.ofKind(RUN_EVENT.RUN_END)).toHaveLength(0);
 
     // Nothing else would ever end this run.
@@ -402,36 +407,19 @@ describe('preflight bound — an interrupt arriving first', () => {
 
     const sink = new MemoryRunEventSink();
     const controller = new AbortController();
-    // A bound comfortably longer than the abort will take to arrive: both
-    // mechanisms abandon the hung preload, and the one that fires first must be
-    // the one that describes the run. Kept to a few seconds rather than the
-    // default's 30 because the abandoned timer stays armed and refed for the
-    // remainder of the bound — the documented cost of an interrupt landing on
-    // an armed deadline (`RunWorkflowOptions.signal`).
-    const boundMs = 3000;
-
-    const abortOnStart: RunEventSink = {
-      emit(event): void {
-        if (event.event === RUN_EVENT.RUN_START) {
-          // After the machine is under way, so the abort lands during preflight
-          // rather than at the pre-machine check.
-          setTimeout(() => controller.abort(), 250);
-        }
-      },
-    };
+    // Both mechanisms abandon the hung preload; the one that fires first must be
+    // the one that describes the run.
+    const boundMs = 20_000;
 
     const startedAtMs = Date.now();
-    const result = await runWorkflowInstance(
-      workspacePath,
-      workflowPath,
-      logPath,
-      errorLogPath,
-      {
-        sinkList: [sink, abortOnStart],
-        preflightTimeoutMs: boundMs,
-        signal: controller.signal,
-      },
-    );
+    const runPromise = runWorkflowInstance(workspacePath, workflowPath, logPath, errorLogPath, {
+      sinkList: [sink],
+      preflightTimeoutMs: boundMs,
+      signal: controller.signal,
+    });
+    await hungModuleReached(directory);
+    controller.abort();
+    const result = await runPromise;
 
     expect(result.isOk(), `run failed: ${result.isErr() ? result.error : ''}`).toBe(true);
     expect(result._unsafeUnwrap()).toEqual({ outcome: OUTCOME.INTERRUPTED });

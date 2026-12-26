@@ -13,12 +13,12 @@ This document details the step-by-step procedure to build, test, and publish a n
 
 ## 1. Overview of Rawbox Plugins
 
-A Rawbox plugin is a modular, content-addressable package that exposes **Operation** or **Control-Flow** definitions. In compliance with the [Plugin Discovery Architecture](https://github.com/chavithra/rawbox-workspace/blob/main/developer-guide.md#6-plugin-discovery-architecture), each plugin must satisfy:
-1. **Naming**: Named with the prefix `rawbox-plugin-*` (e.g., `rawbox-plugin-custom`), optionally inside any scope (e.g., `@acme/rawbox-plugin-custom`). The scope may be your own — the prefix is what discovery matches.
-2. **Keywords**: Must contain the keyword `"rawbox-plugin"` in the `package.json` `keywords` array. This is the explicit opt-in signal, and it also makes the plugin findable via `npm search keywords:rawbox-plugin`.
+A Rawbox plugin is a modular, content-addressable package that exposes **Operation** or **Control-Flow** definitions. In compliance with the [Plugin Discovery Architecture](https://github.com/chavithra/rawbox-workspace/blob/main/developer-guide.md#6-plugin-discovery-architecture), a plugin must satisfy (3), and should follow (1) and (2):
+1. **Naming**: Named with the prefix `rawbox-plugin-*` (e.g., `rawbox-plugin-custom`), optionally inside any scope (e.g., `@acme/rawbox-plugin-custom`). The scope may be your own.
+2. **Keywords**: Contains the keyword `"rawbox-plugin"` in the `package.json` `keywords` array, which makes the plugin findable via `npm search keywords:rawbox-plugin`.
 3. **Registry Export**: Must expose its contract registry via the standard subpath export `./contract-registry`, with the registry as the module's `default` export.
 
-All three are enforced at discovery time. A dependency matching the name convention but failing (2) or (3) is skipped, and the reason is reported rather than silently swallowed.
+Only (3) is checked when a workflow loads the plugin. A plugin is loaded because a step names it with `plugin:` and `specifier:`, never by scanning dependencies.
 
 ---
 
@@ -41,7 +41,7 @@ Before executing the CLI commands within the workspace monorepo, compile the CLI
 ## 3. Step-by-Step Scaffolding Procedure
 
 ### Step 1: Run the Scaffold Command
-To scaffold the plugin non-interactively, execute the `create` command from the root of your project or monorepo, specifying the `--name` (or `-n`) and `--install` (or `--no-install`) options:
+To scaffold a plugin non-interactively, execute the `create` command with `--name` (or `-n`) and `--install` (or `--no-install`):
 
 ```bash
 npx rawbox-cli plugin create --name rawbox-plugin-custom --install
@@ -55,11 +55,13 @@ npx rawbox-cli plugin create
 
 ### Step 2: Parameters and Configurations
 The `plugin create` command supports the following parameters:
-- **`--name` / `-n`** (string): The name of your plugin. It must follow the naming convention `rawbox-plugin-*` (e.g., `rawbox-plugin-custom`).
+- **`--name` / `-n`** (string): The name of your plugin. It must follow the naming convention `rawbox-plugin-*` (e.g., `rawbox-plugin-custom`) or `@scope/rawbox-plugin-*`.
 - **`--install` / `--no-install`** (boolean): Automatically run dependency installation (`npm install`) after scaffolding the files.
 
 > [!NOTE]
-> As implemented in [plugin/create.ts](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/commands/plugin/create.ts), the plugin directory is created directly in the path of command execution (pwd) under the name provided (e.g., `./rawbox-plugin-custom`).
+> As implemented in [plugin/create.ts](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/commands/plugin/create.ts), `plugin create` is workspace-aware:
+> - When run in a workspace root (a directory containing a `kind: Workspace` document) or its `plugins/` directory, it scaffolds into `./plugins/<name>/`, lazily creates `plugins/package.json` as an npm workspace (`"workspaces": ["rawbox-plugin-*", "@*/rawbox-plugin-*"]`), syncs `<workspace>/.npmrc` to `plugins/.npmrc` (if present), and runs `npm install` at `plugins/`.
+> - Otherwise, it scaffolds directly into `./<name>/` in the current working directory.
 
 ---
 
@@ -83,7 +85,7 @@ rawbox-plugin-custom/
 
 #### A. [package.json](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/templates/plugin/package.json.ejs)
 Defines metadata, exports, and dependencies:
-- **`keywords`**: Contains `"rawbox-plugin"`, required for the Runner to discover the package.
+- **`keywords`**: Contains `"rawbox-plugin"`, so the package is findable on npm.
 - **`exports`**: Exposes the typescript compiled file via `"./contract-registry": "./dist/contract-registry.js"`.
 - **`dependencies`**: **none.** A scaffolded plugin declares no runtime dependency at all.
   Add one only if your operations wrap a third-party library of their own.
@@ -187,7 +189,7 @@ export default contractRegistry;
 
 `setupPluginRegistry` is the single entry point: it merges the two records into one contract
 registry and hands back the matching definition builders, so nothing has to be wired by
-hand. The **default export is the registry itself** — that is the shape discovery requires
+hand. The **default export is the registry itself** — that is the shape the Runner requires
 of `./contract-registry` (see "Step 2: Parameters and Configurations"), and a module that only names it does not get loaded.
 
 #### D. [hello-world.definition.ts](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/templates/plugin/src/operations/hello-world.definition.ts.ejs)
@@ -225,15 +227,15 @@ npm run build
 ```
 This runs `tsc` and outputs build files to the `dist/` directory.
 
-### Local Linking
-To test your plugin locally in a Rawbox project workspace before publishing:
-1. Inside the plugin directory, link it globally:
-   ```bash
-   npm link
+### Local Development in a Workspace
+To use your local plugin in a Rawbox workspace before publishing:
+1. Build your local plugins from the workspace root (`npm --prefix plugins run build`, or `cd plugins && npm run build`; `plugins/package.json` acts as an npm workspace across all `plugins/rawbox-plugin-*` and `plugins/@*/rawbox-plugin-*` packages).
+2. Declare the plugin on a workflow step via `plugin:` and a `file:` `specifier:` pointing at the plugin directory (relative paths resolve against the **workspace directory**, e.g. `specifier: "file:./plugins/rawbox-plugin-custom"` for a workspace-local plugin):
+   ```yaml
+   - label: hello-world
+     plugin: rawbox-plugin-custom
+     specifier: "file:./plugins/rawbox-plugin-custom"
+     operation: operations/hello-world
    ```
-2. Inside your Rawbox project workspace, link the plugin package:
-   ```bash
-   npm link rawbox-plugin-custom
-   ```
-3. Add the plugin dependency to your workspace's `package.json` manually or run `npm install --save-dev ./path-to-plugin`.
-4. Ensure the plugin's `package.json` declares the `"rawbox-plugin"` keyword and exposes the `./contract-registry` subpath under `exports`, so the Runner discovers it correctly.
+3. Run `npx rawbox-cli workspace setup ./workspace.yaml` (or `npx rawbox-cli run ...`), which symlinks the local plugin into `.rawbox/envs/<hash>/` so future rebuilds take effect immediately. If the workspace defines a `.npmrc` (for `--registry`), `plugin create` and `workspace setup` keep `plugins/.npmrc` and env `.npmrc` synced automatically from `<workspace>/.npmrc`.
+4. Ensure the plugin's `package.json` exposes the `./contract-registry` subpath under `exports`, so the Runner can load it.

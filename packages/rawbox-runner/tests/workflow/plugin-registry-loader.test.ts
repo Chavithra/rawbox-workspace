@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { ContractRegistryCache } from '@rawbox/plugin/core';
@@ -8,11 +9,11 @@ import {
   contractRegistrySpecifier,
   loadPluginContractRegistry,
 } from '../../src/workflow/plugin-registry-loader.js';
-import { PluginDiscoverer } from '../../src/workflow/plugin-discoverer.js';
+import { loadPluginDependencies } from '../../src/workflow/plugin-dependencies.js';
 import { resolvePluginLockEntries } from '../../src/workflow/lock.js';
 
 // ---------------------------------------------------------------------------
-// The shared core behind `PluginDiscoverer.loadPlugins`,
+// The shared core behind `loadPluginDependencies`,
 // `resolvePluginLockEntries` and `workflow verify`'s `loadPluginRegistries`.
 //
 // The interesting part of this file is the *asymmetry* the three callers keep:
@@ -230,6 +231,23 @@ describe('loadPluginContractRegistry', () => {
     expect(result._unsafeUnwrapErr().kind).toBe('not-a-registry');
   });
 
+  it('rejects a contractRecord that is an array as not-a-registry', async () => {
+    const arrayRecord = path.join(sandbox, 'array-record');
+    await fs.mkdir(arrayRecord, { recursive: true });
+    await installPlugin(
+      arrayRecord,
+      'rawbox-plugin-array-record',
+      'export default { contractRecord: [] };\n',
+    );
+
+    const result = await loadPluginContractRegistry('rawbox-plugin-array-record', {
+      resolveFrom: [arrayRecord],
+    });
+
+    expect(result.isErr()).toBe(true);
+    expect(result._unsafeUnwrapErr().kind).toBe('not-a-registry');
+  });
+
   it('reports a contractRecord that cannot be hashed as an Err naming the cause, never a throw', async () => {
     const unhashable = path.join(sandbox, 'unhashable');
     await fs.mkdir(unhashable, { recursive: true });
@@ -258,7 +276,7 @@ describe('loadPluginContractRegistry', () => {
 // ---------------------------------------------------------------------------
 // The bare-specifier fallback belongs to exactly one caller
 //
-// `PluginDiscoverer.loadPlugin` falls back to importing the bare specifier from
+// A run's `loadPluginDependencies` falls back to importing the bare specifier from
 // the runner's own module graph. That is why a workflow can name
 // `@rawbox/rawbox-plugin-default` and have it load inside this monorepo, where
 // the plugin is a linked sibling package rather than something installed under
@@ -296,34 +314,57 @@ describe('bare-specifier fallback', () => {
     )._unsafeUnwrap();
 
     expect(loaded.registryHash).toMatch(/^[a-f0-9]{64}$/);
-    // No `registryPath`: Node, not this loader, decided where it came from.
-    expect(loaded.registryPath).toBeUndefined();
+    // Node found it, so the path is the one the registry declares for itself.
+    expect(loaded.registryPath).toBe(
+      createRequire(import.meta.url).resolve(`${RUNNER_VISIBLE_PLUGIN}/contract-registry`),
+    );
     expect(cache.getContractRegistry(loaded.registryHash)).toBeDefined();
   });
 
-  it('still applies to PluginDiscoverer.loadPlugins, which owns it', async () => {
+  it('refuses a registry whose location is unknown instead of caching it', async () => {
+    // Only the fallback depends on what the registry declares: a base directory
+    // gives the loader the path itself.
+    const name = 'rawbox-plugin-without-a-path';
+    vi.doMock(`${name}/contract-registry`, () => ({
+      default: { contractRecord: {}, contractRegistryPath: 'not/absolute.js' },
+      contractRegistry: undefined,
+    }));
     const cache = new ContractRegistryCache();
-    const result = await PluginDiscoverer.loadPlugins(
-      [RUNNER_VISIBLE_PLUGIN],
-      cache,
-      { resolveFrom: [emptyBaseA, emptyBaseB] },
-    );
+    const addSpy = vi.spyOn(cache, 'addContractRegistry');
+
+    const failure = (
+      await loadPluginContractRegistry(name, {
+        resolveFrom: [],
+        registryCache: cache,
+        bareSpecifierFallback: true,
+      })
+    )._unsafeUnwrapErr();
+
+    expect(failure).toMatchObject({
+      kind: 'not-a-registry',
+      cause: expect.stringContaining('contractRegistryPath is not an absolute path'),
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+  });
+
+  it('applies to loadPluginDependencies when the run asks for it', async () => {
+    const dependency = { plugin: RUNNER_VISIBLE_PLUGIN, specifier: '*' };
+    const result = await loadPluginDependencies([dependency], new ContractRegistryCache(), {
+      resolveFromFor: () => [emptyBaseA, emptyBaseB],
+      bareSpecifierFallback: true,
+    });
 
     expect(result.skipped).toEqual([]);
-    expect(result.loaded).toEqual([RUNNER_VISIBLE_PLUGIN]);
-    expect(result.registryHashByPlugin[RUNNER_VISIBLE_PLUGIN]).toMatch(
-      /^[a-f0-9]{64}$/,
-    );
+    expect(result.loaded).toEqual([dependency]);
   });
 
   it('does not leak into resolvePluginLockEntries', async () => {
     // Same package, same empty base the runner just succeeded from. Locking must
     // fail rather than record a version and hash that describe the runner's own
     // installation of the plugin instead of the workspace's.
-    const result = await resolvePluginLockEntries(
-      [RUNNER_VISIBLE_PLUGIN],
-      emptyBaseA,
-    );
+    const result = await resolvePluginLockEntries([
+      { plugin: RUNNER_VISIBLE_PLUGIN, specifier: '*', resolveFrom: emptyBaseA },
+    ]);
 
     expect(result.isErr()).toBe(true);
     const message = result._unsafeUnwrapErr();
@@ -343,5 +384,252 @@ describe('bare-specifier fallback', () => {
     });
 
     expect(result.isErr()).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M12: Specifier verification outside the dependency's own env
+// ---------------------------------------------------------------------------
+
+describe('declaredSpecifier verification outside own env', () => {
+  it('rejects a semver mismatch outside envDir without importing or caching the module', async () => {
+    const mismatchBase = path.join(sandbox, 'mismatch-no-import');
+    await fs.mkdir(mismatchBase, { recursive: true });
+    const registryPath = await installPlugin(
+      mismatchBase,
+      'rawbox-plugin-mismatch-no-import',
+      'throw new Error("must not execute a mismatched version");\n',
+    );
+    const cache = new ContractRegistryCache();
+    const addSpy = vi.spyOn(cache, 'addContractRegistry');
+
+    const failure = (
+      await loadPluginContractRegistry('rawbox-plugin-mismatch-no-import', {
+        resolveFrom: [mismatchBase],
+        declaredSpecifier: '^2.0.0',
+        envDir: path.join(sandbox, 'unrelated-empty-env'),
+        registryCache: cache,
+      })
+    )._unsafeUnwrapErr();
+
+    expect(failure).toEqual({
+      kind: 'specifier-mismatch',
+      packageName: 'rawbox-plugin-mismatch-no-import',
+      specifier: 'rawbox-plugin-mismatch-no-import/contract-registry',
+      declaredSpecifier: '^2.0.0',
+      installedVersion: '3.1.4',
+      registryPath,
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects a semver mismatch via bareSpecifierFallback without caching', async () => {
+    const cache = new ContractRegistryCache();
+    const addSpy = vi.spyOn(cache, 'addContractRegistry');
+
+    const failure = (
+      await loadPluginContractRegistry(RUNNER_VISIBLE_PLUGIN, {
+        resolveFrom: [emptyBaseA],
+        declaredSpecifier: '^99.0.0',
+        envDir: path.join(sandbox, 'fallback-empty-env'),
+        registryCache: cache,
+        bareSpecifierFallback: true,
+      })
+    )._unsafeUnwrapErr();
+
+    expect(failure).toEqual({
+      kind: 'specifier-mismatch',
+      packageName: RUNNER_VISIBLE_PLUGIN,
+      specifier: `${RUNNER_VISIBLE_PLUGIN}/contract-registry`,
+      declaredSpecifier: '^99.0.0',
+      installedVersion: '0.1.0',
+      registryPath: createRequire(import.meta.url).resolve(`${RUNNER_VISIBLE_PLUGIN}/contract-registry`),
+    });
+    expect(addSpy).not.toHaveBeenCalled();
+  });
+
+  it('accepts a matching semver range via bareSpecifierFallback with no warning', async () => {
+    const loaded = (
+      await loadPluginContractRegistry(RUNNER_VISIBLE_PLUGIN, {
+        resolveFrom: [emptyBaseA],
+        declaredSpecifier: '^0.1.0',
+        bareSpecifierFallback: true,
+      })
+    )._unsafeUnwrap();
+
+    expect(loaded.specifierWarning).toBeUndefined();
+  });
+
+  it('skips verification (no error, no warning) when resolved inside envDir', async () => {
+    const envDir = path.join(sandbox, 'own-env-trusted');
+    await fs.mkdir(envDir, { recursive: true });
+    await installPlugin(envDir, 'rawbox-plugin-own-env', registrySource('own'));
+
+    const loaded = (
+      await loadPluginContractRegistry('rawbox-plugin-own-env', {
+        resolveFrom: [envDir],
+        declaredSpecifier: '^2.0.0',
+        envDir,
+      })
+    )._unsafeUnwrap();
+
+    expect(loaded.specifierWarning).toBeUndefined();
+  });
+
+  it('skips verification for a symlinked file: package inside envDir', async () => {
+    const srcDir = path.join(sandbox, 'linked-src');
+    await fs.mkdir(srcDir, { recursive: true });
+    await fs.writeFile(
+      path.join(srcDir, 'package.json'),
+      JSON.stringify({
+        name: 'rawbox-plugin-linked-env',
+        version: '1.0.0',
+        type: 'module',
+        exports: { './contract-registry': './contract-registry.js' },
+      }),
+    );
+    await fs.writeFile(path.join(srcDir, 'contract-registry.js'), registrySource('linked'));
+
+    const envDir = path.join(sandbox, 'linked-env');
+    await fs.mkdir(path.join(envDir, 'node_modules'), { recursive: true });
+    await fs.symlink(srcDir, path.join(envDir, 'node_modules', 'rawbox-plugin-linked-env'));
+
+    const loaded = (
+      await loadPluginContractRegistry('rawbox-plugin-linked-env', {
+        resolveFrom: [envDir],
+        declaredSpecifier: 'file:./linked-src',
+        envDir,
+      })
+    )._unsafeUnwrap();
+
+    expect(loaded.specifierWarning).toBeUndefined();
+  });
+
+  it('rejects when envDir is empty and Node walks upward to a mismatched parent node_modules', async () => {
+    const parent = path.join(sandbox, 'walkup-mismatch');
+    const envDir = path.join(parent, 'envs', 'deadbeefdeadbeef');
+    await fs.mkdir(envDir, { recursive: true });
+    const registryPath = await installPlugin(parent, 'rawbox-plugin-walkup', registrySource('hoisted'));
+
+    const failure = (
+      await loadPluginContractRegistry('rawbox-plugin-walkup', {
+        resolveFrom: [envDir, parent],
+        declaredSpecifier: '^2.0.0',
+        envDir,
+      })
+    )._unsafeUnwrapErr();
+
+    expect(failure).toMatchObject({
+      kind: 'specifier-mismatch',
+      installedVersion: '3.1.4',
+      declaredSpecifier: '^2.0.0',
+      registryPath,
+    });
+  });
+
+  it.each([
+    'file:./plugins/local',
+    'git+https://github.com/org/repo.git',
+    'latest',
+  ])('warns for uncomparable specifier %j resolved outside envDir', async (declaredSpecifier) => {
+    const loaded = (
+      await loadPluginContractRegistry(FIXTURE_PLUGIN, {
+        resolveFrom: [installedBase],
+        declaredSpecifier,
+        envDir: path.join(sandbox, 'uncomparable-empty-env'),
+      })
+    )._unsafeUnwrap();
+
+    expect(loaded.specifierWarning).toContain(FIXTURE_PLUGIN);
+    expect(loaded.specifierWarning).toContain(declaredSpecifier);
+    expect(loaded.specifierWarning).toContain('3.1.4');
+    expect(loaded.specifierWarning).toContain('workspace setup');
+  });
+
+  it('warns for an uncomparable specifier resolved via bareSpecifierFallback', async () => {
+    const loaded = (
+      await loadPluginContractRegistry(RUNNER_VISIBLE_PLUGIN, {
+        resolveFrom: [emptyBaseA],
+        declaredSpecifier: 'latest',
+        bareSpecifierFallback: true,
+      })
+    )._unsafeUnwrap();
+
+    expect(loaded.specifierWarning).toContain(RUNNER_VISIBLE_PLUGIN);
+    expect(loaded.specifierWarning).toContain('latest');
+    expect(loaded.specifierWarning).toContain('0.1.0');
+  });
+
+  it('rejects a mismatched bareSpecifierFallback plugin resolved on disk without executing its top-level code', async () => {
+    const fallbackBase = path.join(sandbox, 'fallback-mismatch-no-exec');
+    await fs.mkdir(fallbackBase, { recursive: true });
+    const name = 'rawbox-plugin-fallback-mismatch-no-exec';
+    const specifier = `${name}/contract-registry`;
+    const registryPath = await installPlugin(
+      fallbackBase,
+      name,
+      'throw new Error("must not execute a mismatched fallback module");\n',
+    );
+    let executed = false;
+
+    vi.resetModules();
+    vi.doMock('node:module', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('node:module')>();
+      return {
+        ...actual,
+        createRequire: (anchor: string | URL) => {
+          const req = actual.createRequire(anchor);
+          const anchorText = String(anchor);
+          if (anchorText.endsWith('__rawbox_registry_resolution__.cjs')) {
+            return req;
+          }
+          const resolve = ((id: string, options?: unknown) =>
+            id === specifier
+              ? registryPath
+              : req.resolve(id, options as Parameters<typeof req.resolve>[1])) as typeof req.resolve;
+          return Object.assign(req, { resolve });
+        },
+      };
+    });
+    vi.doMock(specifier, () => {
+      executed = true;
+      return {
+        default: { contractRecord: {}, contractRegistryPath: registryPath },
+        contractRegistry: undefined,
+      };
+    });
+
+    try {
+      const { loadPluginContractRegistry: loadIsolated } = await import(
+        '../../src/workflow/plugin-registry-loader.js'
+      );
+      const cache = new ContractRegistryCache();
+      const addSpy = vi.spyOn(cache, 'addContractRegistry');
+
+      const failure = (
+        await loadIsolated(name, {
+          resolveFrom: [emptyBaseA],
+          declaredSpecifier: '^2.0.0',
+          envDir: path.join(sandbox, 'fallback-mismatch-empty-env'),
+          registryCache: cache,
+          bareSpecifierFallback: true,
+        })
+      )._unsafeUnwrapErr();
+
+      expect(failure).toEqual({
+        kind: 'specifier-mismatch',
+        packageName: name,
+        specifier,
+        declaredSpecifier: '^2.0.0',
+        installedVersion: '3.1.4',
+        registryPath,
+      });
+      expect(executed).toBe(false);
+      expect(addSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('node:module');
+      vi.doUnmock(specifier);
+      vi.resetModules();
+    }
   });
 });

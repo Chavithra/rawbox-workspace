@@ -5,10 +5,11 @@
  * values" is the prediction; this file is the measurement.
  *
  * Not swept by `npm test`: vitest's default `include` glob matches
- * `*.test.ts` / `*.spec.ts`, not `*.bench.ts`, so this file is invisible to
- * `vitest run tests` and does not affect the test count. Run it explicitly:
+ * `*.test.ts` / `*.spec.ts`, not `*.bench.ts`, and a file named on the command
+ * line must match it too. Run it with a config that includes it:
  *
- *   npx vitest run tests/box-size.bench.ts
+ *   echo "export default { test: { include: ['tests/*.bench.ts'] } };" > /tmp/bench.mjs
+ *   npx vitest run --root . --config /tmp/bench.mjs
  *
  * ## Methodology
  *
@@ -53,6 +54,7 @@ import { randomBytes } from 'node:crypto';
 import { type Database, type RootDatabase } from 'lmdb';
 
 import { BoxStoreLmdb } from '../src/box-store/box-store-lmdb.js';
+import { fifoDataKey, fifoHeadKey, readFifoCursors } from '../src/box-store/box-peek.js';
 import { type Box, type BoxStrategy } from '../src/box.js';
 import { measureValueSize, readMaxKeySize } from '../src/box-size.js';
 import { budgetForKey } from '../src/strategy/budget.js';
@@ -227,18 +229,13 @@ function fifoPutRaw(
   content: unknown,
   queueSizeMax: number,
 ): void {
-  const headDbiKey = `fifo:${key}:head`;
-  const tailDbiKey = `fifo:${key}:tail`;
-
   env.transactionSync(() => {
-    const head = (dbi.get(headDbiKey) as number) || 0;
-    const tail = (dbi.get(tailDbiKey) as number) || 0;
+    const { head, tail } = readFifoCursors(dbi, key, queueSizeMax)._unsafeUnwrap();
     const nextHead = (head + 1) % queueSizeMax;
 
     if (nextHead !== tail) {
-      const headDataDbiKey = `fifo:${key}:data:${head}`;
-      dbi.putSync(headDataDbiKey, content);
-      dbi.putSync(headDbiKey, nextHead);
+      dbi.putSync(fifoDataKey(key, head), content);
+      dbi.putSync(fifoHeadKey(key), nextHead);
     } else {
       throw new Error('Queue is full');
     }

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { ok, err, type Result } from 'neverthrow';
 
 import { type BoxLocation } from '../box.js';
+import { errorMessage } from '../error-message.js';
 import { type BoxObserver } from './box-observer.js';
 import {
   LMDB_DBI_OPTIONS_DEFAULT,
@@ -22,6 +23,7 @@ import {
   type BoxInspection,
   type BoxQueueDepth,
 } from './box-peek.js';
+import { checkObservedWorkspace, closedObserverMessage } from './store-guards.js';
 
 // ---------------------------------------------------------------------------
 // The observer, and the one hazard it exists to avoid
@@ -143,10 +145,8 @@ export class BoxObserverLmdb implements BoxObserver {
         path: envFolderPath,
       });
     } catch (e: unknown) {
-      const error = e instanceof Error ? e.message : String(e);
-
       return err(
-        `Failed to open workspace '${workspace}' read-only at ${envFolderPath}: ${error}`,
+        `Failed to open workspace '${workspace}' read-only at ${envFolderPath}: ${errorMessage(e)}`,
       );
     }
 
@@ -289,16 +289,14 @@ export class BoxObserverLmdb implements BoxObserver {
     operation: () => Result<TValue, string>,
   ): Result<TValue, string> {
     if (this.closed) {
-      return err(`Observer for workspace '${this.workspace}' is closed`);
+      return err(closedObserverMessage(this.workspace));
     }
 
     try {
       return operation();
     } catch (e: unknown) {
-      const error = e instanceof Error ? e.message : String(e);
-
       return err(
-        `Read-only observation of workspace '${this.workspace}' failed: ${error}`,
+        `Read-only observation of workspace '${this.workspace}' failed: ${errorMessage(e)}`,
       );
     } finally {
       try {
@@ -321,15 +319,9 @@ export class BoxObserverLmdb implements BoxObserver {
     boxLocation: BoxLocation,
     operation: (dbi: Database<unknown, string>) => Result<TValue, string>,
   ): Result<TValue, string> {
-    if (boxLocation.workspace !== this.workspace) {
-      return err(
-        `Location addresses workspace '${boxLocation.workspace}' but this observer is open on '${this.workspace}'`,
-      );
-    }
-
-    const dbiResult = this.getDbi(boxLocation.workflow);
-
-    return dbiResult.isErr() ? err(dbiResult.error) : operation(dbiResult.value);
+    return checkObservedWorkspace(boxLocation, this.workspace)
+      .andThen(() => this.getDbi(boxLocation.workflow))
+      .andThen(operation);
   }
 
   /**
@@ -357,10 +349,8 @@ export class BoxObserverLmdb implements BoxObserver {
         name: workflow,
       });
     } catch (e: unknown) {
-      const error = e instanceof Error ? e.message : String(e);
-
       return err(
-        `Failed to open workflow database '${workflow}' in workspace '${this.workspace}': ${error}`,
+        `Failed to open workflow database '${workflow}' in workspace '${this.workspace}': ${errorMessage(e)}`,
       );
     }
 

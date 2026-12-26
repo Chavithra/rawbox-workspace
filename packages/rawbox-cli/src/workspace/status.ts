@@ -8,10 +8,10 @@
  * Pure assembly over existing surfaces — nothing here re-derives what
  * `runs`/`store` already know:
  *
- * - Liveness: `../runs/classify.js`'s `classifyDisplayStatus`, the same
- *   pid+start-time check `runs list` uses.
- * - The latest run's tail: `../runs/log-summary.js`'s `summarizeRunLog`, the
- *   same NDJSON reader `runs show` uses.
+ * - Which run is the latest, and its liveness: `@rawbox/runner/observe`'s
+ *   `listWorkflowRuns`, with the same pid+start-time check `runs list` uses.
+ * - The latest run's tail: `@rawbox/runner`'s `observe/log-summary.ts`, the same NDJSON reader
+ *   `runs show` uses.
  * - Storage: `BoxObserverLmdb`, the same read-only observer `store list`
  *   uses — never `BoxStoreLmdb`, for the same reason documented there.
  *
@@ -23,32 +23,31 @@
 
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { BoxObserverLmdb } from '@rawbox/store/box-observer-lmdb';
-import type { BoxInspection, BoxObserver } from '@rawbox/store';
+import type { BoxInspection } from '@rawbox/store';
 import {
   parseConfig,
   resolveWorkspaceWorkflowPath,
   validateWorkflowType,
-  type Workflow,
 } from '@rawbox/runner';
 
 import { getErrorMessage } from '../utils/error.js';
-import { classifyDisplayStatus } from '../runs/classify.js';
-import { formatAge } from '../runs/format.js';
-import { summarizeRunLog } from '../runs/log-summary.js';
-import type { ProbeFn } from '../runs/pid-probe.js';
-import { probeProcess } from '../runs/pid-probe.js';
-import { listRegistryEntries } from '../runs/registry-io.js';
-import type { DisplayStatus, RunRegistryEntry } from '../runs/types.js';
-import type { StoreTarget } from '../store/target.js';
 import {
-  hasDeclaredBackends,
-  openWorkspaceObserverSet,
-  queueDepthOf,
-} from '../store/observers.js';
+  listRegistryEntries,
+  listWorkflowRuns,
+  createLatestRunSummarizer,
+  type SummarizeLatestRun,
+  type DisplayStatus,
+  type RecordedRun,
+  type RunRegistryEntry,
+} from '@rawbox/runner/observe';
+import { formatAge } from '../runs/format.js';
+import type { ProbeFn } from '@rawbox/runner';
+import { probeProcess } from '@rawbox/runner';
+import type { StoreTarget } from '../store/target.js';
+import { openWorkspaceObserverSet, queueDepthOf } from '../store/observers.js';
 
 /** One `latestRun`'s liveness, age and log-tail summary. */
-export interface WorkspaceLatestRun {
+interface WorkspaceLatestRun {
   readonly runId: string;
   readonly startedAt: string;
   readonly age: string;
@@ -68,7 +67,7 @@ export interface WorkspaceLatestRun {
 }
 
 /** One `workflowPathList` entry's status row. */
-export interface WorkspaceWorkflowStatus {
+interface WorkspaceWorkflowStatus {
   readonly workflowPath: string;
   /** The workflow's declared `name:`, or a filename fallback when the document did not load. */
   readonly workflowName: string;
@@ -81,7 +80,7 @@ export interface WorkspaceWorkflowStatus {
 }
 
 /** One storage panel row — a single key in a single workflow's database. */
-export interface WorkspaceStorageKey {
+interface WorkspaceStorageKey {
   readonly key: string;
   readonly strategy: BoxInspection['strategy'];
   readonly valueSizeBytes: number;
@@ -89,7 +88,7 @@ export interface WorkspaceStorageKey {
 }
 
 /** One workflow database's storage rows. */
-export interface WorkspaceStorageWorkflow {
+interface WorkspaceStorageWorkflow {
   readonly workflow: string;
   readonly keyList: readonly WorkspaceStorageKey[];
 }
@@ -106,8 +105,10 @@ export interface WorkspaceStatusSnapshot {
   readonly storageWarningList?: readonly string[];
 }
 
-export interface BuildStatusOptions {
+interface BuildStatusOptions {
   probe?: ProbeFn;
+  /** Pass the same one to every snapshot of a `--watch`, so each reads only new lines. */
+  summarize?: SummarizeLatestRun;
 }
 
 /** Best-effort workflow name resolution — never throws, degrades per-workflow. */
@@ -129,27 +130,10 @@ async function resolveWorkflowName(
     if (typeResult.isErr()) {
       return { name: fallback, resolved: false, loadError: typeResult.error.message };
     }
-    return { name: (document as Workflow).name, resolved: true };
+    return { name: typeResult.value.name, resolved: true };
   } catch (error) {
     return { name: fallback, resolved: false, loadError: getErrorMessage(error) };
   }
-}
-
-/** The latest (by `started_at`) registry entry for a given workflow name, if any. */
-function latestEntryFor(
-  entryList: readonly RunRegistryEntry[],
-  workflowName: string,
-): RunRegistryEntry | undefined {
-  let latest: RunRegistryEntry | undefined;
-  for (const entry of entryList) {
-    if (entry.workflow !== workflowName) {
-      continue;
-    }
-    if (latest === undefined || Date.parse(entry.started_at) > Date.parse(latest.started_at)) {
-      latest = entry;
-    }
-  }
-  return latest;
 }
 
 /**
@@ -179,10 +163,10 @@ function heartbeatDetailOf(
 }
 
 async function buildLatestRun(
-  entry: RunRegistryEntry,
-  probe: ProbeFn,
+  { entry, status }: RecordedRun,
+  summarize: SummarizeLatestRun,
 ): Promise<WorkspaceLatestRun> {
-  const summary = await summarizeRunLog(entry.log_path, entry.error_log_path);
+  const summary = await summarize(entry);
   const lastEvent =
     summary.lastEvent !== undefined &&
     typeof summary.lastEvent['event'] === 'string' &&
@@ -195,7 +179,7 @@ async function buildLatestRun(
     runId: entry.run_id,
     startedAt: entry.started_at,
     age: formatAge(entry.started_at),
-    displayStatus: classifyDisplayStatus(entry, probe),
+    displayStatus: status,
     pid: entry.pid,
     ...(lastEvent !== undefined ? { lastEvent } : {}),
     ...(heartbeat !== undefined ? { heartbeat } : {}),
@@ -227,36 +211,6 @@ async function buildStoragePanel(
   | { storage: WorkspaceStorageWorkflow[]; warningList?: readonly string[] }
   | { storageUnavailable: string; warningList?: readonly string[] }
 > {
-  if (!hasDeclaredBackends(target)) {
-    const openResult = BoxObserverLmdb.openSync(target.workspaceName, target.dataRootUrl);
-    if (openResult.isErr()) {
-      return { storageUnavailable: openResult.error };
-    }
-    const observer: BoxObserver = openResult.value;
-
-    try {
-      const workflowListResult = observer.listWorkflowsSync();
-      if (workflowListResult.isErr()) {
-        return { storageUnavailable: workflowListResult.error };
-      }
-
-      const storage: WorkspaceStorageWorkflow[] = [];
-      for (const workflow of workflowListResult.value) {
-        const keysResult = observer.listKeysSync(workflow);
-        if (keysResult.isErr()) {
-          continue;
-        }
-        storage.push({
-          workflow,
-          keyList: keysResult.value.map(buildStorageKey),
-        });
-      }
-      return { storage };
-    } finally {
-      observer.closeSync();
-    }
-  }
-
   const observerSet = await openWorkspaceObserverSet(target);
 
   try {
@@ -285,6 +239,32 @@ async function buildStoragePanel(
   }
 }
 
+async function buildWorkflowStatus(
+  target: Pick<StoreTarget, 'workspaceName' | 'targetFolder'>,
+  workspaceDir: string,
+  workflowPath: string,
+  entryList: readonly RunRegistryEntry[],
+  probe: ProbeFn,
+  summarize: SummarizeLatestRun,
+): Promise<WorkspaceWorkflowStatus> {
+  const { name, resolved, loadError } = await resolveWorkflowName(workspaceDir, workflowPath);
+  const [latest] = await listWorkflowRuns(entryList, {
+    targetFolder: target.targetFolder,
+    workspace: target.workspaceName,
+    workflow: name,
+    probe,
+  });
+  const latestRun = latest === undefined ? undefined : await buildLatestRun(latest, summarize);
+
+  return {
+    workflowPath,
+    workflowName: name,
+    nameResolved: resolved,
+    ...(loadError !== undefined ? { loadError } : {}),
+    ...(latestRun !== undefined ? { latestRun } : {}),
+  };
+}
+
 /**
  * Builds one `workspace status` snapshot. `target` must have resolved to a
  * workspace document (`workspaceDoc`/`workspaceDocPath` set) — the caller is
@@ -296,23 +276,15 @@ export async function buildWorkspaceStatusSnapshot(
   options: BuildStatusOptions = {},
 ): Promise<WorkspaceStatusSnapshot> {
   const probe = options.probe ?? probeProcess;
+  const summarize = options.summarize ?? createLatestRunSummarizer();
   const workspaceDir = path.dirname(target.workspaceDocPath);
-
   const entryList = await listRegistryEntries(target.targetFolder);
 
   const workflowList: WorkspaceWorkflowStatus[] = [];
   for (const workflowPath of target.workspaceDoc.workflowPathList) {
-    const { name, resolved, loadError } = await resolveWorkflowName(workspaceDir, workflowPath);
-    const latestEntry = latestEntryFor(entryList, name);
-    const latestRun = latestEntry !== undefined ? await buildLatestRun(latestEntry, probe) : undefined;
-
-    workflowList.push({
-      workflowPath,
-      workflowName: name,
-      nameResolved: resolved,
-      ...(loadError !== undefined ? { loadError } : {}),
-      ...(latestRun !== undefined ? { latestRun } : {}),
-    });
+    workflowList.push(
+      await buildWorkflowStatus(target, workspaceDir, workflowPath, entryList, probe, summarize),
+    );
   }
 
   const storagePart = await buildStoragePanel(target);

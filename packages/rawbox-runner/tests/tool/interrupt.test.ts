@@ -1,12 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BoxStoreLmdb } from '@rawbox/store/box-store-lmdb';
 
-import {
-  INTERRUPT_GRACE_MS,
-  runWorkflowInstance,
-} from '../../src/tool/run-workflow.js';
+import { runWorkflowInstance } from '../../src/tool/run-workflow.js';
 import {
   MemoryRunEventSink,
   OUTCOME,
@@ -23,7 +21,7 @@ import {
 // the contract under test is behavioural — after an abort no new step starts,
 // the stream's final event is a `run.end` with `outcome: "interrupted"` (no
 // `severity`, no `error`), the sinks are flushed and closed, and the whole
-// conclusion happens within the documented grace bound even with a step
+// conclusion happens promptly even with a step
 // handler blocked mid-flight.
 // ---------------------------------------------------------------------------
 
@@ -77,6 +75,7 @@ function echoStep(index: number): string[] {
   return [
     `  - label: echo-${index}`,
     `    plugin: "${DEFAULT_PLUGIN}"`,
+    '    specifier: "*"',
     '    operation: value-ops/echo',
     '    inputs:',
     '      value: greeting',
@@ -91,9 +90,6 @@ const MULTI_STEP_YAML = [
   'kind: Workflow',
   'formatVersion: "1.0"',
   'name: interrupt-multi-step',
-  '',
-  'plugins:',
-  `  "${DEFAULT_PLUGIN}": "*"`,
   '',
   'storage:',
   '  defaultStrategy:',
@@ -110,6 +106,7 @@ const MULTI_STEP_YAML = [
   ...echoStep(1),
   '  - label: halt-step',
   `    plugin: "${DEFAULT_PLUGIN}"`,
+  '    specifier: "*"',
   '    operation: control-flow/halt',
   '    inputs:',
   '      reason: halt_reason',
@@ -121,9 +118,6 @@ const SLEEPING_YAML = [
   'kind: Workflow',
   'formatVersion: "1.0"',
   'name: interrupt-sleeping',
-  '',
-  'plugins:',
-  `  "${DEFAULT_PLUGIN}": "*"`,
   '',
   'storage:',
   '  defaultStrategy:',
@@ -138,6 +132,7 @@ const SLEEPING_YAML = [
   'steps:',
   '  - label: sleep-step',
   `    plugin: "${DEFAULT_PLUGIN}"`,
+  '    specifier: "*"',
   '    operation: time/sleep',
   '    inputs:',
   '      ms: sleep_ms',
@@ -146,6 +141,7 @@ const SLEEPING_YAML = [
   '',
   '  - label: halt-step',
   `    plugin: "${DEFAULT_PLUGIN}"`,
+  '    specifier: "*"',
   '    operation: control-flow/halt',
   '    inputs:',
   '      reason: halt_reason',
@@ -232,8 +228,51 @@ describe('graceful shutdown — abort between steps', () => {
   }, 30_000);
 });
 
+describe('graceful shutdown — abort from a sink, in the middle of an event', () => {
+  // The sink runs inside the runner's own phase change, the least forgiving
+  // moment for a stop to land.
+  it.each([
+    { kind: RUN_EVENT.STEP_START, stepsTotal: 0 },
+    { kind: RUN_EVENT.STEP_END, stepsTotal: 1 },
+  ])('writes nothing to the store after aborting on $kind', async ({ kind, stepsTotal }) => {
+    const { workspacePath, workflowPath, logPath } = await writeWorkspace(
+      `from-sink-${kind.replace('.', '-')}`,
+      MULTI_STEP_YAML,
+    );
+    const transact = vi.spyOn(BoxStoreLmdb.prototype, 'transact');
+    const sink = new MemoryRunEventSink();
+    const controller = new AbortController();
+    let transactionsAtAbort: number | undefined;
+    const abortOnEvent: RunEventSink = {
+      emit(event): void {
+        if (event.event === kind) {
+          transactionsAtAbort = transact.mock.calls.length;
+          controller.abort();
+        }
+      },
+    };
+
+    const result = await runWorkflowInstance(workspacePath, workflowPath, logPath, undefined, {
+      sinkList: [sink, abortOnEvent],
+      signal: controller.signal,
+    });
+    const transactionsAtEnd = transact.mock.calls.length;
+    transact.mockRestore();
+
+    expect(result._unsafeUnwrap()).toEqual({ outcome: OUTCOME.INTERRUPTED });
+    expect(transactionsAtAbort).toBeGreaterThan(0);
+    expect(transactionsAtEnd).toBe(transactionsAtAbort);
+    expect(sink.ofKind(RUN_EVENT.STEP_START)).toHaveLength(1);
+    expect(sink.eventList.at(-1)).toMatchObject({
+      event: RUN_EVENT.RUN_END,
+      outcome: OUTCOME.INTERRUPTED,
+      steps_total: stepsTotal,
+    });
+  }, 30_000);
+});
+
 describe('graceful shutdown — abort with a step handler in flight', () => {
-  it('abandons the blocked handler and resolves within the grace bound', async () => {
+  it('abandons the blocked handler and resolves promptly', async () => {
     const { workspacePath, workflowPath, logPath, errorLogPath } = await writeWorkspace(
       'in-flight',
       SLEEPING_YAML,
@@ -254,8 +293,8 @@ describe('graceful shutdown — abort with a step handler in flight', () => {
 
     const result = await runPromise;
     // The whole point: a handler blocked for 8s more does not hold the run
-    // hostage — conclusion is prompt, bounded by the documented grace window.
-    expect(Date.now() - abortedAtMs).toBeLessThan(INTERRUPT_GRACE_MS);
+    // hostage — conclusion is prompt.
+    expect(Date.now() - abortedAtMs).toBeLessThan(2000);
 
     expect(result.isOk(), `run failed: ${result.isErr() ? result.error : ''}`).toBe(true);
     expect(result._unsafeUnwrap()).toEqual({ outcome: OUTCOME.INTERRUPTED });

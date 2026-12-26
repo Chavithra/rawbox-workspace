@@ -1,6 +1,13 @@
 import { err, ok } from '@rawbox/plugin/neverthrow';
 import { createOperationDefinition } from '../contract-registry.js';
 
+const ORDER_OPERATORS = {
+  gt: (a: number | string, b: number | string) => a > b,
+  gte: (a: number | string, b: number | string) => a >= b,
+  lt: (a: number | string, b: number | string) => a < b,
+  lte: (a: number | string, b: number | string) => a <= b,
+} as const;
+
 const compareDefinition = createOperationDefinition(
   './value-ops/compare.definition.js',
   async (input) => {
@@ -24,16 +31,7 @@ const compareDefinition = createOperationDefinition(
       });
     }
 
-    switch (operator) {
-      case 'gt':
-        return ok({ result: a > b });
-      case 'gte':
-        return ok({ result: a >= b });
-      case 'lt':
-        return ok({ result: a < b });
-      case 'lte':
-        return ok({ result: a <= b });
-    }
+    return ok({ result: ORDER_OPERATORS[operator](a, b) });
   },
 );
 

@@ -6,11 +6,10 @@ const switchDefinition = createControlFlowDefinition(
   async (input) => {
     const { value, caseMap, defaultLabel } = input;
 
-    if (Object.hasOwn(caseMap, value)) {
-      return ok({ label: caseMap[value]! });
-    }
+    // Own keys only: `value` may be "constructor" or "__proto__".
+    const mappedLabel = Object.hasOwn(caseMap, value) ? caseMap[value] : undefined;
 
-    return ok({ label: defaultLabel });
+    return ok({ label: mappedLabel ?? defaultLabel });
   },
 );
 

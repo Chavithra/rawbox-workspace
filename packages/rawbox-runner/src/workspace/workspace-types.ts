@@ -7,6 +7,7 @@ import { StrictObject } from '@rawbox/store';
 import { BackendMap } from './backends.js';
 import { WorkspaceLogs } from './logs.js';
 import { SeedOverrideMap } from './seed-overrides.js';
+import { isPlainObject } from '../utils/guards.js';
 
 /**
  * `kind: Workspace` identifies a workspace file directly. Consumers must
@@ -60,7 +61,7 @@ export const Workspace = StrictObject({
    * which makes this document the one place its address belongs.
    *
    * `Workspace` stays closed around it. A record's *keys* are the author's own
-   * ids and so are open, exactly as `plugins:` and `storage.keys` are;
+   * ids and so are open, exactly as `storage.keys` is;
    * its *values* are closed (`BackendConnection`), so a misspelt field inside
    * one is still an error rather than a dropped setting.
    */
@@ -133,12 +134,9 @@ export const Workspace = StrictObject({
    * is off unless both of its fields are declared, so an existing workspace
    * that adds this block keeps exactly the log files it has today.
    *
-   * **Closed, and that is the point.** These bounds used to live in an untyped
-   * `rawbox.config.json` whose reader silently discarded anything of the wrong
-   * type — `"maxBytes": "50mb"` was not an error there, it was the default and
-   * no diagnostic. Moving them into this validated document is what turns a
-   * mistyped retention bound into a verify-time error naming the field, instead
-   * of into a full disk three weeks later.
+   * **Closed, and that is the point.** A mistyped retention bound
+   * (`maxBytes: "50mb"`) is a verify-time error naming the field, instead of a
+   * silent default and a full disk three weeks later.
    */
   logs: Type.Optional(WorkspaceLogs),
 });
@@ -161,10 +159,7 @@ export function workspaceKindError(
   document: unknown,
   source: string,
 ): string | undefined {
-  const kind =
-    typeof document === 'object' && document !== null
-      ? (document as { kind?: unknown }).kind
-      : undefined;
+  const kind = isPlainObject(document) ? document.kind : undefined;
 
   if (kind === WORKSPACE_KIND) {
     return undefined;

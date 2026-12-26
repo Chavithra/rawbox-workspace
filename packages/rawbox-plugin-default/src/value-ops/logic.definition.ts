@@ -12,7 +12,8 @@ const logicDefinition = createOperationDefinition(
           message: `Operator 'not' requires exactly one value, got ${values.length}`,
         });
       }
-      return ok({ result: !values[0]! });
+      const [only] = values;
+      return ok({ result: !only });
     }
 
     if (values.length === 0) {

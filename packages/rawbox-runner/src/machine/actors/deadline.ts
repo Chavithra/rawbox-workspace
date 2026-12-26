@@ -6,7 +6,7 @@
  *
  * - **A bounded step** (`run-actor.ts`) — the step's authored `timeoutMs`
  *   bounding its definition load and its handler call together.
- * - **The preflight bound** (`start-actor.ts`) — the runner-level
+ * - **The preflight bound** (`../preflight.ts`) — the runner-level
  *   `preflightTimeoutMs` bounding the definition preload that happens before
  *   any step exists.
  *
@@ -50,6 +50,8 @@ export interface Deadline {
   race<Value>(work: Promise<Value>): Promise<Value | typeof TIMED_OUT>;
   /** Clears the timer. Idempotent, and a no-op on an unbounded deadline. */
   cancel(): void;
+  /** `true` once the bound timer has fired. Always `false` when unbounded. */
+  readonly expired: boolean;
 }
 
 /**
@@ -65,6 +67,7 @@ export interface Deadline {
 const UNBOUNDED_DEADLINE: Deadline = {
   race: <Value>(work: Promise<Value>): Promise<Value | typeof TIMED_OUT> => work,
   cancel: (): void => {},
+  expired: false,
 };
 
 /**
@@ -86,9 +89,8 @@ const UNBOUNDED_DEADLINE: Deadline = {
  * heartbeat timer in `producer.ts` is the point rather than an oversight. The
  * heartbeat unrefs because it is a *repeating* timer that concludes nothing —
  * left refed, it would hang the very process whose hang it exists to make
- * visible — and `INTERRUPT_GRACE_MS` unrefs because it is a backstop behind a
- * conclusion that has already happened. This timer is the opposite of both: a
- * **one-shot timer whose firing is what concludes the run**. Unrefing it would
+ * visible. This timer is the opposite: a **one-shot timer whose firing is what
+ * concludes the run**. Unrefing it would
  * make the bound conditional on something *else* keeping the event loop alive,
  * so a workflow whose only remaining work is a hung handler — or a hung module
  * evaluation, which holds nothing open at all — would exit without ever
@@ -97,16 +99,25 @@ const UNBOUNDED_DEADLINE: Deadline = {
  * @param timeoutMs - The bound in milliseconds: a positive finite number means
  *   bounded, anything else means deliberately unbounded.
  */
-export function startDeadline(timeoutMs: number | undefined): Deadline {
+export function startDeadline(
+  timeoutMs: number | undefined,
+  onExpire?: () => void,
+): Deadline {
   if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     return UNBOUNDED_DEADLINE;
   }
 
   let timer: NodeJS.Timeout | undefined;
+  let hasExpired = false;
   // Created once, awaited by every `race` call: one timer per deadline,
   // whatever its owner ends up awaiting.
   const expired = new Promise<typeof TIMED_OUT>((resolve) => {
-    timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+    timer = setTimeout(() => {
+      timer = undefined;
+      hasExpired = true;
+      resolve(TIMED_OUT);
+      onExpire?.();
+    }, timeoutMs);
   });
 
   return {
@@ -118,6 +129,9 @@ export function startDeadline(timeoutMs: number | undefined): Deadline {
       }
       clearTimeout(timer);
       timer = undefined;
+    },
+    get expired(): boolean {
+      return hasExpired;
     },
   };
 }

@@ -1,33 +1,137 @@
 # Rawbox Observability
 
-**Normative.** Where this and the code disagree, the code wins and one of them is a bug.
+**Normative.** If this doc and the code disagree, the code wins and one of them is a bug.
 
-Three surfaces answer three questions: the **run-event stream** says what happened during a
-run, the **run registry** says what ran and what is alive, and **store observation** says what
-state the system holds now.
+Workflows run as persistent, looping, multi-process state machines sharing storage.
+Built-in observability lets you see what happened, prove a loop is healthy, trace why a
+step got its value, and inspect live queues safely — with zero setup locally.
+
+Three surfaces answer three questions:
+
+- **Run-event stream (§2):** What happened during a run.
+- **Run registry (§3):** What ran, what is alive, and what crashed.
+- **Store observation (§4):** What state the system holds right now.
 
 ---
 
-## 1. The run-event stream
+## 1. Observability at every step
 
-One NDJSON object per line, under `<targetFolder>/logs/`. Append-only, never rewritten. The
-terminal is a rendering of this stream, not a separate output.
+Mapped to the five stages of the CNCF TAG Observability lifecycle — what each stage solves
+and what each feature gives you.
 
-A run's stream is **one or more segment files**, not necessarily one. `<run_id>.ndjson` is
-segment 0 and the oldest; its successors are `<run_id>.1.ndjson`, `<run_id>.2.ndjson`, … A
-segment is immutable once superseded, is never renamed or truncated, and always ends at a
-line boundary. Rotation is on by default and its bounds are the workspace document's
-`logs.rotate:` (FORMAT.md, §3.3.1). A reader of a run's stream MUST enumerate its segments,
-starting at the lowest one that exists — the oldest is deleted once `logs.rotate.maxFiles`
-is exceeded, so a gap at the low end is a normal retained window.
+### 1.1. Observability Signals
 
-**Durability.** Writes are synchronous by default: each event is on disk before the run
-continues, so a process killed mid-workflow keeps the lines that explain why.
-`logs.async: true` (or `--log-async`) buffers instead, trading that for throughput; it is a
-deliberate opt-in. `run.end` is flushed synchronously in both modes, because a stream ending
-without one means "the process died", not "the run failed".
+*Capture structured facts automatically — no ad-hoc print statements or guesswork.*
 
-### 1.1. Envelope
+- **Typed NDJSON event stream ([§2](#2-the-run-event-stream)):** Records every lifecycle,
+  step input/output, heartbeat, progress, and error event automatically so every run has a
+  complete timeline.
+- **OpenTelemetry traces and metrics
+  ([`@rawbox/runner` §6](packages/rawbox-runner/README.md#6-opentelemetry)):** Turns the
+  same stream into per-run traces, step spans, and duration/count metrics without manual
+  instrumentation.
+- **Read-only state snapshots ([§4](#4-store-observation)):** Peeks at live KV cells and
+  FIFO queues (`store list`/`get`/`watch`) without dequeuing items or blocking writers.
+- **Static and runtime TypeBox checks
+  ([`workflow verify`](packages/rawbox-cli/README.md#b-workflow-verification-workflow-verify)
+  / [`@rawbox/plugin`](packages/rawbox-plugin/README.md#1-goal)):** Catches bad bindings
+  before step 0 and schema mismatches at the offending step before corrupt data spreads.
+
+### 1.2. Correlating Observability Signals
+
+*Link every log, error, span, and key back to the exact step execution that caused it.*
+
+- **Uniform envelope (`ts`, `run_id`, `workspace`, `workflow`, [§2.1](#21-envelope)):**
+  Keeps concurrent workflows separate when merging logs (`workspace logs`) or querying a
+  central backend.
+- **Per-execution step identity (`index`, `label`, `plugin`, `operation`, `registry_hash`,
+  `iteration`, [§2.2](#22-event-kinds)):** Pinpoints the exact loop pass and plugin
+  contract version when a repeated step fails.
+- **`run.plan` repeated on rotation ([§2.2](#22-event-kinds)):** Re-logs step-to-key
+  bindings on every new segment so rotated logs still map steps to storage keys.
+- **OTel log-to-span correlation
+  ([`@rawbox/runner` §6.2](packages/rawbox-runner/README.md#62-the-mapping)):** Attaches
+  logs, heartbeats, and progress to the active step span so failing spans show their exact
+  context.
+
+### 1.3. Collection
+
+*Get signals out reliably — zero setup locally, one flag in production.*
+
+- **One stream, three sinks ([§2](#2-the-run-event-stream), [§5](#5-cli-surfaces)):** Fans
+  one event stream to disk, terminal (`pretty`/`ndjson`/`quiet`), and OTel so live output
+  always matches saved logs.
+- **Synchronous writes by default ([§2](#2-the-run-event-stream)):** Flushes each event to
+  disk before continuing (`--log-async` is opt-in), keeping failure evidence even after a
+  `SIGKILL` or OOM crash.
+- **Zero-cost OTLP/HTTP bridge
+  ([`@rawbox/runner` §6.1](packages/rawbox-runner/README.md#61-turning-it-on)):** Stays
+  unloaded until `--otel` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set — export anywhere with
+  no workflow changes.
+
+### 1.4. Storage
+
+*Keep history bounded, crash-aware, and fast to query over days or weeks.*
+
+- **Log rotation with `log.rotate` markers ([§2.6](#26-logrotate)):** Caps disk use per
+  run (`logs.rotate`) and records `deleted_segment` when old segments are dropped so gaps
+  are never silent.
+- **Liveness-safe retention (`runs prune`, [§3.2](#32-retention)):** Bounds kept runs and
+  bytes (`olderThanDays`, `keep`, `maxBytes`) while never deleting live runs or the last
+  surviving run.
+- **Out-of-store run registry ([§3](#3-the-run-registry)):** Tracks status, log paths,
+  `pid`, and `pid_started_at` in small JSON files so liveness and crash checks are instant
+  and immune to PID reuse.
+
+### 1.5. Alerting and Analysis
+
+*Turn raw events into quiet alerts, stall detection, and fast root-cause answers.*
+
+- **Alarm-only `severity` tags ([§2.3](#23-severity)):** Marks only real errors and
+  warnings (including deleted segments), never heartbeats or routine rolls, so alerts do
+  not cry wolf.
+- **Freshness health verdicts (`workspace health`, [§6](#6-workflow-health)):** Checks
+  latest run status plus recent committed writes on `maxAgeMs` keys (`healthy` /
+  `unhealthy` / `unknown`) to catch alive-but-stalled loops.
+- **Causal tracing (`runs explain`, [§7](#7-step-explanation)):** Walks backward across
+  workflows to show which steps, seeds, and keys fed a step — reporting `unknown` with a
+  reason instead of guessing.
+- **Read-only CLI with `--output json` ([§5](#5-cli-surfaces)):** Spans rotated segments
+  automatically so humans, scripts, and coding agents can diagnose live workspaces safely.
+
+---
+
+## 2. The run-event stream
+
+One append-only NDJSON object per line under `<targetFolder>/logs/`. Never rewritten.
+
+The terminal is a rendering of this stream, not a separate output.
+
+A run's stream spans **one or more segment files**: `<run_id>.ndjson` (segment 0, oldest),
+then `<run_id>.1.ndjson`, `<run_id>.2.ndjson`, and so on.
+
+A companion **error log** (`<run_id>.error.ndjson`, rotated independently) mirrors
+severity-bearing failure events even when `logs.steps` filters the main log.
+
+Once superseded, a segment is immutable, never renamed or truncated, and always ends on a
+line boundary.
+
+Rotation is on by default (`logs.rotate:`, FORMAT.md §3.3.1).
+
+Readers MUST enumerate existing segments from the lowest one up — deleting the oldest past
+`logs.rotate.maxFiles` is a normal retained window.
+
+**Durability.**
+
+Writes are synchronous by default: each event is on disk before the run continues,
+preserving failure evidence if killed mid-workflow.
+
+`logs.async: true` (or `--log-async`) opts into buffering for throughput.
+
+`run.end` flushes synchronously in both modes, because a stream without one means "the
+process died", not "the run failed".
+
+### 2.1. Envelope
 
 Every event carries:
 
@@ -38,229 +142,433 @@ Every event carries:
 | `event` | yes | One of the kinds below |
 | `workspace` | no | Absent only before the workspace is known |
 | `workflow` | no | Absent only before the workflow is known |
-| `severity` | no | `warn` \| `error` — present only on the kinds that warrant an alarm (§1.3) |
+| `severity` | no | `warn` \| `error` — only on alarm-worthy kinds (§2.3) |
 
-Producers MUST NOT emit an event kind not listed here, and consumers MUST ignore kinds they do
-not recognise rather than failing.
+Producers MUST NOT emit unlisted event kinds.
 
-### 1.2. Event kinds
+Consumers MUST ignore unknown kinds rather than failing.
+
+### 2.2. Event kinds
 
 | `event` | Emitted |
 | --- | --- |
 | `run.start` | Once, when execution begins |
-| `run.end` | Once, carrying `outcome`, `duration_ms`, `steps_total`, `steps_failed` |
-| `step.start` | Before each step, carrying its identity and resolved `input` |
-| `step.end` | After each step, carrying `outcome`, `duration_ms`, and `output` or `error` |
-| `step.progress` | Opt-in, mid-step, by a handler that reports progress |
-| `run.heartbeat` | While a step is in flight (§1.4) |
-| `storage.seed` | Once, if seeds were written — one event for the whole pass |
-| `seed.override.applied` | Once, if any seed override applied — key and source layer only, **never values** |
+| `run.plan` | After workflow resolution (fresh or resumed), and after each `log.rotate`:<br>`workflow:key` bindings for step `input`, `output`, and `error` —<br>**never values** |
+| `run.end` | Once, with `outcome`, `duration_ms`, `steps_total`, `steps_failed` |
+| `step.start` | Before each step, with its identity and resolved `input` |
+| `step.end` | After each step, with `outcome`, `duration_ms`, and `output` or `error` |
+| `step.progress` | Opt-in, mid-step, emitted by a handler |
+| `run.heartbeat` | While a step is in flight (§2.4) |
+| `storage.seed` | Once, if seeds were written (one event for the whole pass) |
+| `seed.override.applied` | Once, if any seed override applied —<br>key and source layer only, **never values** |
 | `log` | A handler's own log line |
-| `log.rotate` | Once per roll of the run's **main** log, as the first line of the new segment (§1.6) |
-| `bootstrap.error` | A failure before or during startup, carrying `stage` (§1.5) |
+| `log.rotate` | First line of each new segment of the **main** log (§2.6) |
+| `bootstrap.error` | Failure before or during startup, with `stage` (§2.5) |
 
-A step's identity is `{ index, label?, plugin, operation, registry_hash, iteration }`. `index`
-and `iteration` together identify one execution of one step inside a loop.
+Step identity is `{ index, label?, plugin, operation, registry_hash, iteration }`.
 
-This table describes what the **producer** emits, which every sink — the terminal renderer,
-the OTel bridge, `-v`/`-vv` — still observes in full. It does not describe what a given **sink**
-writes to disk: `logs.steps:` (FORMAT.md, §3.3.3) lets the main NDJSON log omit
-`step.start`/`step.end`'s `input`/`output` (`summary`) or the two kinds outright (`off`), as a
-property of that one file. Two invariants hold under every value of that policy: `log.rotate`
-remains the first line of every new segment, in every sink (§1.6), and `run.start`, `run.end`
-and `bootstrap.error` are never filtered by it.
+`index` and `iteration` together identify one execution inside a loop.
 
-### 1.3. `severity`
+After its first emission, `run.plan` repeats as line 2 of every new segment (after
+`log.rotate`), with the same `steps` and the roll's `ts`.
 
-`severity` classifies an event for alerting; it is not the log level a handler chose.
+Deleting the oldest segment therefore never loses `run.plan`.
 
-- `bootstrap.error` always carries `error`.
-- A `step.end` or `run.end` whose `outcome` is an error carries `error`.
-- A `log` event carries the level the handler used, projected onto this field: `error` →
-  `error`, `warn` → `warn`, `info`/`debug` → absent.
-- A `log.rotate` carries `warn` **exactly when it carries `deleted_segment`** — a routine
-  roll is not an alarm, a roll that destroyed history is (§1.6).
-- Everything else is absent, `run.heartbeat`, `step.progress` and an `interrupted` `run.end`
-  included: none of those is ever an alarm.
+Readers MUST accept any number of `run.plan` events in a run.
 
-A consumer alerting on `severity: "error"` MUST see every failure, and MUST NOT see a
-successful run.
+These opening lines do not count toward `logs.rotate.maxBytes` (FORMAT.md §3.3.1).
 
-### 1.4. `run.heartbeat`
+**Producer vs. sink.** Every sink (terminal, OTel bridge, `-v`/`-vv`) observes the full
+producer stream above.
 
-Emitted on an interval while a step is in flight, carrying `in_flight_ms`. It exists so a
-**blocked** run is distinguishable from a **dead** one: a long step still emits heartbeats, a
-crashed process stops.
+`logs.steps:` (FORMAT.md §3.3.3) filters only the main NDJSON file: `summary` drops step
+`input`/`output`, and `off` drops `step.start`/`step.end`.
 
-The interval is configurable and MAY be disabled. A run that disables it forfeits that
-distinction.
+Two invariants always hold: `log.rotate` stays line 1 of every new segment in every sink
+(§2.6), and `run.start`, `run.plan`, `run.end`, and `bootstrap.error` are never filtered.
 
-### 1.5. `bootstrap.error` and `stage`
+**Not masking.** `logs.steps` does not hide values.
 
-A failure before the first step names the stage it failed at, so "your document is wrong" is
-distinguishable from "your install is wrong":
+A failed step keeps its `output` and `error` in the error log (not `input`, which lives on
+`step.start`), and `log`/`step.progress` keep `message` and `data`.
 
-`workspace` · `workflow` · `lock` · `resolve` · `seed-validation` · `seed-override` · `store` ·
-`seed`
+Nothing is masked.
 
-`lock`, `resolve`, `seed-validation`, `seed-override`, `store` and `seed` fail **after**
-`run.start` has been emitted, so a run may end with `bootstrap.error` and no `step.start`.
-`workspace` and `workflow` fail before a run has an identity at all.
+### 2.3. `severity`
 
-### 1.6. `log.rotate`
+`severity` classifies events for alerting; it is separate from a handler's log level.
 
-Rotation destroys history — the oldest segment is unlinked once `logs.rotate.maxFiles` is
-exceeded — and this kind is what keeps that fact in the stream, so a reader can tell
-"nothing was logged before this" from "the log was trimmed".
+- `bootstrap.error`: always `error`.
+- `step.end` or `run.end` with error `outcome`: `error`.
+- `log`: `error` → `error`, `warn` → `warn`, `info`/`debug` → absent.
+- `log.rotate`: `warn` **only when `deleted_segment` is present** — routine rolls are not
+  alarms, history loss is (§2.6).
+- Everything else (including `run.heartbeat`, `step.progress`, and `interrupted`
+  `run.end`): absent.
+
+Alerting on `severity: "error"` MUST catch every failure and MUST NOT fire on a successful
+run.
+
+### 2.4. `run.heartbeat`
+
+Emitted on an interval while a step is in flight, carrying `in_flight_ms`.
+
+It distinguishes a **blocked** run (still emitting) from a **dead** one (silent).
+
+The interval is configurable and MAY be disabled, forfeiting that distinction.
+
+### 2.5. `bootstrap.error` and `stage`
+
+Startup failures name the stage they failed at, separating document errors from install
+errors:
+
+`workspace` · `workflow` · `lock` · `resolve` · `seed-validation` · `seed-override` ·
+`store` · `seed`
+
+`lock`, `resolve`, `seed-validation`, `seed-override`, `store`, and `seed` fail **after**
+`run.start` — so a run can end with `bootstrap.error` and no `step.start`.
+
+`workspace` and `workflow` fail before a run has an identity.
+
+### 2.6. `log.rotate`
+
+Rotation deletes the oldest segment past `logs.rotate.maxFiles`.
+
+This event keeps that gap visible so readers know history was trimmed, not empty.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `sealed_segment` | yes | The segment just closed |
-| `live_segment` | yes | The segment now live — this event is its first line |
-| `deleted_segment` | no | The segment unlinked to honour `maxFiles` |
-| `max_bytes`, `max_files` | yes | The `logs.rotate` bounds in force for this sequence |
+| `sealed_segment` | yes | Segment just closed |
+| `live_segment` | yes | New live segment — this event is its line 1 |
+| `deleted_segment` | no | Segment unlinked to honour `maxFiles` |
+| `max_bytes`, `max_files` | yes | Active `logs.rotate` bounds |
 
-- The event MUST be the first line of `live_segment`, in every sink.
-- `deleted_segment` is present **only when a segment was actually unlinked**. A roll that
-  retired nothing, and a retirement that was attempted and failed, both leave it absent: the
-  field never claims a removal that did not happen.
-- `severity: "warn"` is carried exactly when `deleted_segment` is (§1.3).
-- Emitted for the **main** log only, never for the filtered error log's own independent
-  rotation.
+- MUST be line 1 of `live_segment`, in every sink.
+- `deleted_segment` is present **only when unlinking succeeded** — omitted if nothing was
+  retired or if removal failed.
+- `severity: "warn"` appears exactly when `deleted_segment` does (§2.3).
+- Emitted for the **main** log only, not the error log's independent rotation.
 
-### 1.7. Versioning
+### 2.7. Versioning
 
-**Additive only.** A new event kind or a new field MAY be added; an existing field MUST NOT
-change meaning, type, or be removed. `run.start` carries `format` for consumers that need to
-branch.
+**Additive only.** New event kinds and fields MAY be added.
 
-`logs.steps: summary` does not conflict with this. `input` and `output` are optional fields on
-`step.start`/`step.end`; omitting one is indistinguishable, to a reader, from a run that simply
-had nothing to record there. No event's shape changes — a line either carries the field or it
-does not, and both are already legal under the schema.
+Existing fields MUST NOT change meaning, change type, or be removed.
+
+`run.start` carries `format` for consumers that branch.
+
+`logs.steps: summary` stays compatible: `input` and `output` are already optional on
+`step.start`/`step.end`, so omitting them changes no event shape.
+
+### 2.8. When a write is proven
+
+`step.end` is logged **before** outputs commit.
+
+The commit happens with the next step's input read, or on run exit.
+
+So `step.end` proves what a step produced, not that the store holds it.
+
+A write is proven only by the next `step.start` or an `ok` `run.end`.
+
+Any other `run.end` outcome proves nothing — a reader needing committed data MUST wait for
+one of those two events.
+
+An `error` `run.end` also does not prove nothing was written:
+
+- If its `error` matches the last `step.end`, the step threw or timed out and wrote
+  nothing.
+- Otherwise, the last step's outputs or `errors` bindings may be stored: a cross-store
+  commit writes before reading, and a PostgreSQL commit response can be lost.
+
+A resumed run settles it — it replays the same `index` and `iteration` exactly when the
+commit did not happen.
+
+Non-JSON-encodable events (e.g. a bigint output) are dropped.
+
+A `step.start` followed by another step with no `step.end` therefore means the step ended
+and may have written.
 
 ---
 
-## 2. The run registry
+## 3. The run registry
 
-One JSON file per run, outside the store, under `<targetFolder>/runs/`. It answers "what ran,
-what is alive, what crashed" without reading any log.
+One JSON file per run under `<targetFolder>/runs/`, outside the store.
+
+It answers "what ran, what is alive, what crashed" without reading logs.
 
 | Field | Meaning |
 | --- | --- |
 | `run_id`, `workspace`, `workflow` | Identity |
-| `pid`, `pid_started_at` | The process, and enough to detect PID reuse |
+| `pid`, `pid_started_at` | Process identity; detects PID reuse |
 | `started_at`, `ended_at?` | Lifecycle timestamps |
-| `log_path`, `error_log_path` | Where this run's event stream is. Each names **segment 0**, and keeps that name for the life of the run; the run's stream may be several files (§1) |
-| `status` | `bootstrapping` \| `running` \| `ok` \| `error` \| `interrupted` |
-| `steps_total?`, `steps_failed?` | Present once the run has ended |
+| `log_path`, `error_log_path` | Path to **segment 0** of each log;<br>fixed for the run's life even across rotations (§2) |
+| `status` | `bootstrapping` \| `running` \| `ok` \| `error` \| `interrupted` \|<br>`bootstrap-failed` |
+| `steps_total?`, `steps_failed?` | Present after the run ends |
 
-### 2.1. Lifecycle and crash detection
+### 3.1. Lifecycle and crash detection
 
-A run writes `bootstrapping`, then `running`, then exactly one terminal status. A file left in
-`running` whose process is gone is reported as **`crashed`** — a status the file never
-contains, computed at read time by probing the PID.
+A run writes `bootstrapping`, then `running` at `run.start`, then one terminal status:
+`ok`, `error`, `interrupted`, or `bootstrap-failed` (before or after `running`).
 
-`pid_started_at` is what makes that safe: a recycled PID belonging to some other process MUST
-NOT be read as the run still being alive.
+An entry still in `bootstrapping` or `running` whose process is gone is reported as
+**`crashed`** — computed at read time, never stored.
 
-### 2.2. Retention
+Unreaped killed processes count as gone.
 
-Retention is two independent levels: **rotation** bounds one run's log (§1, and FORMAT.md
-§3.3.1), **pruning** bounds how many runs are kept at all. Both are declared on the
-workspace document, and a CLI flag overrides either, per field.
+`pid_started_at` prevents a recycled PID from making a dead run look alive.
 
-Pruning composes three bounds — `olderThanDays` → `keep` → `maxBytes` (FORMAT.md §3.3.2) —
-and runs both as `runs prune` and opportunistically at the start of every run.
+### 3.2. Retention
 
-- **Pruning MUST NOT remove an entry whose run is still alive.** Liveness is the same
-  `pid` + `pid_started_at` probe §2.1 uses, and an inconclusive or failing probe counts as
-  alive: wrongly believing a run dead deletes a file still being written, wrongly believing
-  it alive only defers some bytes to the next pass. A live entry is exempt from all three
-  bounds, and its bytes are still charged against `maxBytes` — so live runs alone MAY leave
-  a directory over budget, which is correct: the only way to honour the bound against a live
-  writer would be to delete the file it is writing.
-- **Pruning MUST NOT delete a log file a surviving entry points at**, segments included.
-- Pruning a run removes **every segment** of both its logs, not only the two paths the
-  registry names. Sizing measures the same set of files.
-- `keep` is the bound always in effect — it defaults to `20` with nothing configured. There
-  is **no built-in `maxBytes` fallback**: `maxBytes` remains the primary bound when a flag or
-  the workspace document sets one, but an unconfigured workspace is bounded by `keep` alone,
-  because rotation already gives each run a ceiling of its own.
-- At least one entry always survives a pass.
+Retention has two independent layers, both configurable in the workspace document and
+overridable per field via CLI flags:
 
----
+- **Rotation** bounds one run's log (§2, FORMAT.md §3.3.1).
+- **Pruning** bounds kept runs via `olderThanDays` → `keep` → `maxBytes` (FORMAT.md
+  §3.3.2), running on `runs prune` and opportunistically at run start.
 
-## 3. Store observation
+Rules:
 
-### 3.1. Peek is not get
+- **Never prune a live run.**
 
-**A `get` on a queue is a consumer operation: it removes the entry it returns.** Every
-observation surface — `peek`, `peekAll`, `depth`, enumeration — MUST leave the store byte-
-identical.
+  Liveness uses the `pid` + `pid_started_at` probe (§3.1); an inconclusive or failed probe
+  counts as alive.
+- **Live runs still count toward `maxBytes`.**
 
-This is the one place a bug is dangerous rather than merely wrong: an inspection command wired
-to `get` would silently eat a running system's data.
+  They are exempt from deletion, so live writers alone MAY leave the directory over
+  budget.
+- **Never delete a log referenced by a surviving entry**, segments included.
+- **Delete and measure all segments** of both logs, not just the segment-0 paths stored in
+  the registry.
+- **`keep` defaults to `20`.**
 
-### 3.2. Enumeration
-
-Enumeration reports **logical** keys as their author wrote them. A backend's derived entries —
-a queue's cursors, its per-element keys — MUST NOT appear as keys, and a real key MUST NOT be
-hidden by being mistaken for one.
-
-`depth` reports `{ used, capacity }`. `capacity` is what the strategy declares it can hold, not
-its declared ceiling restated: an `lmdb-fifo` ring reserves one slot and reports
-`queueSizeMax - 1`, whereas `pg-fifo` reserves no slot and reports `queueSizeMax`.
-
-### 3.3. The out-of-process observer
-
-Inspection from outside a run opens storage **read-only** and MUST create nothing — no
-environment, no database, no key. "Nothing has run yet" is a normal answer for an inspection
-command, reported as such rather than by creating an empty store.
-
-### 3.4. Snapshot hygiene
-
-**An observer MUST NOT hold a read snapshot open across an `await`.**
-
-On LMDB a pinned read transaction stops the *writer's* environment reclaiming pages, so a
-parked observer makes a busy store grow without bound — in another process. The LMDB observer
-is therefore synchronous throughout and returns fully materialised data, never a live iterator,
-and it resets its shared read transaction after every call.
-
-A backend that cannot offer a point-in-time snapshot MUST say so rather than imply parity with
-one that can.
-
-### 3.5. Polling
-
-The supported way to watch storage is one observer, opened once, whose synchronous methods are
-called again on an interval. Nothing is held between polls, and the environment is not
-reopened per poll.
+  There is no built-in `maxBytes` default; when unconfigured, `keep` alone bounds
+  retention because rotation already caps each run.
+- **At least one entry always survives** a pruning pass.
 
 ---
 
-## 4. CLI surfaces
+## 4. Store observation
 
-Rules common to every observability command:
+Workflows exchange state through persistent KV cells and FIFO queues. Store observation
+lets external tools inspect that live state safely without disrupting active runs.
 
-- **Read-only.** No command here writes to the store or the registry, except `runs prune`,
-  which deletes only what §2.2 permits.
-- **Three output shapes.** Human-readable by default; `--output json` emits machine-readable
-  records. On `workflow run` there is a third: `--output ndjson` puts the raw event stream on
-  stdout, byte-for-byte the log file's own lines, through the same synchronous writer — and
-  `--output json` is an accepted alias for exactly that, not a second shape. The JSON shape
-  is the contract — additive only, per §1.7.
-- **Every reader spans segments.** A command reading a run's log — `runs tail`, `runs show`,
-  `workspace logs` (`-f` included), `workspace status`, and pruning's own sizing —
-  enumerates that run's segments rather than opening the registry's `log_path` alone, so a
-  rotated run is never shown as its oldest segment only.
-- **An empty result is not an error.** No runs, no keys, or a workspace never written are
-  reported as such, with exit code 0.
-- **Every figure names its source.** A command reports what it observed, never a value it
-  inferred from a document it did not read.
+### 4.1. Peek is not get
+
+**`get` on a queue consumes and removes the entry.**
+
+Every observation surface (`peek`, `peekAll`, `depth`, enumeration) MUST leave the store
+byte-identical.
+
+Wiring inspection to `get` would silently eat a running system's data.
+
+### 4.2. Enumeration
+
+Enumeration reports **logical** keys as authored.
+
+Backend-internal entries (queue cursors, per-element keys) MUST NOT appear, and real keys
+MUST NOT be mistaken for them.
+
+`depth` returns `{ used, capacity }`, using what the strategy can actually hold:
+`lmdb-fifo` reserves one slot (`queueSizeMax - 1`), while `pg-fifo` reports
+`queueSizeMax`.
+
+### 4.3. The out-of-process observer
+
+External inspection opens storage **read-only** and MUST create nothing — no environment,
+database, or key.
+
+"Nothing has run yet" is a normal result, not a reason to create an empty store.
+
+### 4.4. Snapshot hygiene
+
+**An observer MUST NOT hold a read snapshot across an `await`.**
+
+On LMDB, a pinned read transaction blocks page reclamation and makes a busy writer's store
+grow without bound.
+
+The LMDB observer is therefore synchronous, returns materialised data (never live
+iterators), and resets its read transaction after every call.
+
+A backend without point-in-time snapshots MUST state that explicitly.
+
+### 4.5. Polling
+
+Watch storage by opening one observer once and calling its synchronous methods on an
+interval.
+
+Nothing is held between polls, and the environment is not reopened per poll.
+
+---
+
+## 5. CLI surfaces
+
+These commands expose the three observability surfaces (§2–§4) and analysis tools
+(§6–§7) from the terminal and scripts.
+
+Common rules across observability commands:
+
+- **Read-only.** Nothing writes to the store or registry, except `runs prune` within §3.2.
+- **Output shapes.** Human-readable by default; `--output json` for machines (additive
+  only, per §2.7).
+
+  On `workflow run`, `--output ndjson` (alias: `--output json`) mirrors the raw
+  synchronous log stream to stdout.
+- **Span all segments.** `runs tail`, `runs show`, `runs explain`, `workspace logs`
+  (`-f`), `workspace status`, `workspace health`, and pruning sizing all enumerate every
+  segment — never just `log_path`.
+- **Empty is not an error.** No runs, no keys, or an unused workspace exit `0`.
+
+  Exception: `workspace health` exits with its verdict, and an empty workspace is
+  `unknown` (§6).
+- **`workspace health` exit codes.** `0` healthy, `2` unhealthy, `3` unknown, `1` command
+  error.
+- **Report observed sources.** Commands never infer values from documents they did not
+  read.
 
 | Command | Answers |
 | --- | --- |
-| `runs list` / `runs tail` | What ran, what is alive, what crashed |
+| `runs list` / `runs show` / `runs tail` | What ran, what is alive, what crashed |
 | `store list` / `store get` / `store watch` | What state is held now |
 | `workspace status` | One snapshot of every workflow and its storage |
-| `workspace logs` | The merged event stream across workflows |
+| `workspace logs` | Merged event stream across workflows |
+| `workspace health` | Whether each workflow is doing its job, and why not (§6) |
+| `runs explain` | Which earlier steps and keys led to one step execution (§7) |
+
+---
+
+## 6. Workflow health
+
+`workspace health` judges each workflow on its **latest run** and when its recorded runs
+last wrote its freshness-tracked keys.
+
+Run status alone is not enough — a looping workflow can be alive and stuck.
+
+Only runs from the same workspace count (workspaces MAY share a target folder).
+
+The latest run is the live one, else the last active one by `ended_at` (or last log event
+for a crashed run).
+
+`started_at` does not decide because resumed runs keep theirs.
+
+It is used only when a crashed run's last event cannot be found (log missing, or buried
+under > ~8 MiB from other runs).
+
+`workspace status` uses the same rule.
+
+If runs share a log file (`--log-file`), each run is judged only on events carrying its
+`run_id`.
+
+Only keys declaring `maxAgeMs` (FORMAT.md §2.1) are checked. Ages are measured at the
+start of reading.
+
+### 6.1. Verdicts
+
+The first matching row wins:
+
+| Verdict | Given when |
+| --- | --- |
+| `unhealthy` | Latest run is `error`, `bootstrap-failed`, or `crashed`;<br>or a `maxAgeMs` key is stale |
+| `unknown` | Evidence for a key is missing (§6.3); never run or unreadable document;<br>or no `maxAgeMs` key and latest run is not `ok` |
+| `healthy` | Every `maxAgeMs` key has a recent proven write;<br>or, with none declared, latest run is `ok` |
+
+A running workflow with no `maxAgeMs` keys is `unknown` — nothing defines how often it
+should write.
+
+The workspace verdict is the worst of its workflows: `unhealthy` > `unknown` (including
+zero workflows) > `healthy`.
+
+Fresh keys keep a workflow `healthy` even after an `interrupted` run, with a warning
+noting the stop.
+
+### 6.2. Freshness
+
+A key is **fresh** only on a committed, successful write no older than `maxAgeMs` — an
+`ok` step output proven per §2.8.
+
+`errors` bindings and seeds do not count. The newest proven write across all recorded runs
+counts.
+
+A key is **stale** when:
+
+- its last proven write is older than `maxAgeMs` and no later write can be missing (§6.3);
+- a later write can be missing, but only before `maxAgeMs` ago; or
+- no recorded run wrote it, and the first run started longer than `maxAgeMs` ago.
+
+Earlier runs are scanned backwards only while they can change the verdict.
+
+So a stale age MAY be reported as a lower bound (e.g. "not written for at least 6m").
+
+Steps missing `step.end`, or runs ending before commit proof, leave outputs unproven.
+
+Unproven writes never make a key fresh: within `maxAgeMs` they yield `unknown` (§6.3);
+older than `maxAgeMs` they are skipped with a note.
+
+The last write of an `error` run stays unproven even after a resume (§2.8).
+
+### 6.3. Missing evidence
+
+Missing evidence yields `unknown`, never a guess, unless a proven write is already recent
+enough.
+
+A run may have written without showing it when:
+
+- its log is missing or unreadable;
+- its log lacks `run.plan` (an older run);
+- its log has no step events (`logs.steps: off` or no step started); or
+- rotation deleted the segment that could hold the write.
+
+Any such write is bounded by the run's last activity — or the start of its kept window
+(first event of that run in a shared log).
+
+If that bound is older than `maxAgeMs`, the key is stale.
+
+A crashed run with no readable log has no bound, so it stays `unknown`.
+
+Three other cases are `unknown`:
+
+- an unproven write exists within `maxAgeMs` (§6.2);
+- no recorded run wrote the key, and the first started within `maxAgeMs`; or
+- the last write is > 5 seconds ahead of this clock (smaller leads count as age `0`).
+
+---
+
+## 7. Step explanation
+
+`runs explain <run-id> <step>` shows which earlier steps and keys led to one step
+execution.
+
+It reads remaining logs across workflows and changes nothing.
+
+- **Bindings and values.** Bindings come from `run.plan` (§2.2).
+
+  Values come from `step.start` (inputs) and `step.end` (outputs/errors). Seeds are named
+  as sources too.
+- **Links are inferred.**
+
+  Read/write instants are not logged, so links are inferred from log order and timestamps
+  and marked as inferred.
+
+  Links note when values match, when time-only (always true for seeds), when another write
+  could match, or when log history is missing.
+- **Doubt, not absence.**
+
+  Unprovable writes count as possible: the last step of a non-`ok` run (§2.8), steps
+  missing `step.end`, and missing steps detected via `iteration`, step order, or
+  `steps_total`.
+
+  A log starting mid-resume lacks its beginning.
+- **A reason, not a guess.**
+
+  Unsupported links report `unknown` with a reason from `UNKNOWN_SOURCE` in
+  `@rawbox/runner/observe`.
+
+  Nothing is falsely attributed.
+- **Queues are not traced.** Queue-bound inputs report `unknown`.
+
+  Both the store and current workflow documents are checked; either calling a key a queue
+  suffices.
+- **Depth is bounded.** Steps beyond `--depth` are named without expanding their inputs.
+- **Blind spots.** With `logs.async`, a killed process can lose its log tail (visible only
+  on resume).
+
+  A resumed run logging to a new file from step 0's first execution looks fresh.

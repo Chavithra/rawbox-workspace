@@ -105,6 +105,8 @@ import {
   type StorageSeedEvent,
 } from './event-types.js';
 import type { RunEventSink } from './sink.js';
+import { stepLabel } from './step-label.js';
+import { encodeJson } from '../utils/json.js';
 
 // ---------------------------------------------------------------------------
 // Names
@@ -267,11 +269,6 @@ export interface OtelSinkOptions {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-/** A step's span name and `rawbox.step.label`: the authored label, or `step-<index>`. */
-function stepLabel(step: RunEventStep): string {
-  return step.label ?? `step-${step.index}`;
-}
-
 /** The map key that pairs a `step.start` with its `step.end` (and any `log` between them). */
 function stepKey(step: RunEventStep): string {
   return `${step.index}:${step.iteration}`;
@@ -302,41 +299,20 @@ function stepAttributes(step: RunEventStep): Attributes {
   };
 }
 
-/**
- * The human-readable message inside a failure, whatever shape it arrived in.
- *
- * A `step.end`'s `error` is a `Record<string, unknown>` the *plugin's*
- * `errorSchema` describes, so `message` is a convention rather than a
- * guarantee; `run.end`/`bootstrap.error` carry the runner's own
- * `{ message, stack? }`. Both are probed, and an unrecognisable record is
- * JSON-encoded rather than stringified to `[object Object]`.
- */
-function errorMessageOf(error: unknown): string {
-  if (typeof error === 'string') {
-    return error;
-  }
-  if (error !== null && typeof error === 'object') {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === 'string') {
-      return message;
-    }
-    const encoded = encodeRecord(error);
-    if (encoded !== undefined) {
-      return encoded;
-    }
-  }
-  return String(error);
-}
+/** A failure as events carry it: a plugin's own error record, or a `RunEventError`. */
+type FailureRecord = Readonly<{ message?: unknown; stack?: unknown }>;
 
-/** A failure's `stack`, when it came from a thrown `Error` and kept one. */
-function errorStackOf(error: unknown): string | undefined {
-  if (error !== null && typeof error === 'object') {
-    const stack = (error as { stack?: unknown }).stack;
-    if (typeof stack === 'string') {
-      return stack;
-    }
-  }
-  return undefined;
+/**
+ * The human-readable message inside a failure.
+ *
+ * A `step.end`'s `error` is whatever the *plugin's* `errorSchema` describes, so
+ * `message` is a convention rather than a guarantee. A record without a string
+ * one is JSON-encoded rather than stringified to `[object Object]`.
+ */
+function errorMessageOf(error: FailureRecord): string {
+  return typeof error.message === 'string'
+    ? error.message
+    : (encodeRecord(error) ?? String(error));
 }
 
 /**
@@ -348,12 +324,7 @@ function errorStackOf(error: unknown): string | undefined {
  * destination fail a run.
  */
 function encodeRecord(value: unknown): string | undefined {
-  try {
-    const encoded = JSON.stringify(value);
-    return typeof encoded === 'string' ? encoded : undefined;
-  } catch {
-    return undefined;
-  }
+  return encodeJson(value).unwrapOr(undefined);
 }
 
 /** The `log` event's level as an OTel severity. */
@@ -391,12 +362,11 @@ function severityNumberOf(severity: Severity): SeverityNumber {
  */
 function recordFailure(
   span: Span,
-  error: unknown,
+  error: FailureRecord,
   errorType: string,
   time: TimeInput,
 ): void {
   const message = errorMessageOf(error);
-  const stack = errorStackOf(error);
 
   span.setStatus({ code: SpanStatusCode.ERROR, message });
   span.setAttribute(ATTRIBUTE_ERROR_TYPE, errorType);
@@ -404,16 +374,14 @@ function recordFailure(
     {
       name: errorType,
       message,
-      ...(stack !== undefined ? { stack } : {}),
+      ...(typeof error.stack === 'string' ? { stack: error.stack } : {}),
     },
     time,
   );
 
-  if (error !== undefined && error !== null && typeof error === 'object') {
-    const encoded = encodeRecord(error);
-    if (encoded !== undefined) {
-      span.setAttribute(OTEL_ATTRIBUTE.ERROR_RECORD, encoded);
-    }
+  const encoded = encodeRecord(error);
+  if (encoded !== undefined) {
+    span.setAttribute(OTEL_ATTRIBUTE.ERROR_RECORD, encoded);
   }
 }
 
@@ -824,6 +792,7 @@ export function createOtelSink(options: OtelSinkOptions = {}): RunEventSink {
   }
 
   return {
+    // One flat dispatch over the event kinds, one handler each.
     emit(event: RunEvent): void {
       switch (event.event) {
         case RUN_EVENT.RUN_START:

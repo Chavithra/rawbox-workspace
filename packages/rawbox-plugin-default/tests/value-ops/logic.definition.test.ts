@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import logicDefinition from '../../src/value-ops/logic.definition.js';
+import { inputIssues, notAnyOf, wrongType } from '../support/input-issues.js';
 
 describe('logic.definition', () => {
   it('should AND multiple values', async () => {
@@ -67,7 +68,9 @@ describe('logic.definition', () => {
     if (result.isOk()) {
       expect(result.value.isErr()).toBe(true);
       if (result.value.isErr()) {
-        expect(result.value.error.message).toContain('and');
+        expect(result.value.error.message).toBe(
+          "Operator 'and' requires at least one value",
+        );
       }
     }
   });
@@ -79,6 +82,11 @@ describe('logic.definition', () => {
     expect(result.isOk()).toBe(true);
     if (result.isOk()) {
       expect(result.value.isErr()).toBe(true);
+      if (result.value.isErr()) {
+        expect(result.value.error.message).toBe(
+          "Operator 'not' requires exactly one value, got 2",
+        );
+      }
     }
   });
 
@@ -87,7 +95,7 @@ describe('logic.definition', () => {
     // @ts-expect-error intentionally testing invalid operator
     const result = await handler({ operator: 'xor', values: [true] });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toContainEqual(notAnyOf('/operator'));
   });
 
   it('should return an outer validation error for a non-boolean array member', async () => {
@@ -95,6 +103,6 @@ describe('logic.definition', () => {
     // @ts-expect-error intentionally testing invalid array member type
     const result = await handler({ operator: 'or', values: [true, 1] });
 
-    expect(result.isErr()).toBe(true);
+    expect(inputIssues(result)).toEqual([wrongType('/values/1', 'boolean')]);
   });
 });

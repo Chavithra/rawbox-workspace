@@ -1,15 +1,17 @@
-import { describe, it, expect } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { describe, it, expect, afterEach } from 'vitest';
 import type { RunEvent, RunEventStep } from '@rawbox/runner';
 
 import {
   createTerminalSink,
+  ensureEpipeGuard,
+  openCommandOutput,
   resolveDefaultOutputMode,
 } from '../src/render/terminal-sink.js';
 
 // ---------------------------------------------------------------------------
-// A captured writer, plus an ANSI-stripping accessor — same technique
-// `run.test.ts` uses for `@clack/prompts` output, applied here to the raw
-// lines the sink writes directly to its `write` callback.
+// A captured writer, plus an ANSI-stripping accessor, for the raw lines the sink
+// writes to its `write` callback.
 // ---------------------------------------------------------------------------
 
 function makeCapture(): { write: (text: string) => void; lines: () => string[]; text: () => string } {
@@ -660,5 +662,288 @@ describe('resolveDefaultOutputMode', () => {
 
   it('defaults to json when piped (not a TTY)', () => {
     expect(resolveDefaultOutputMode(false)).toBe('json');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Per-kind rendering: the kinds and modes the tests above leave out.
+// ---------------------------------------------------------------------------
+
+function storageSeed(): RunEvent {
+  return {
+    ts: new Date().toISOString(),
+    run_id: RUN_ID,
+    workspace: WORKSPACE,
+    workflow: WORKFLOW,
+    event: 'storage.seed',
+    seed_count: 2,
+    key_count: 3,
+    keys: ['a', 'b', 'c'],
+    duration_ms: 4,
+  };
+}
+
+function seedOverrideApplied(): RunEvent {
+  return {
+    ts: new Date().toISOString(),
+    run_id: RUN_ID,
+    workspace: WORKSPACE,
+    workflow: WORKFLOW,
+    event: 'seed.override.applied',
+    overrides: [
+      { key: 'greeting', source: 'the --seed flag' },
+      { key: 'limit', source: 'workspace.yaml' },
+    ],
+  };
+}
+
+function renderLines(options: Parameters<typeof createTerminalSink>[0], eventList: RunEvent[]): string[] {
+  const capture = makeCapture();
+  const sink = createTerminalSink({ ...options, write: capture.write });
+  for (const event of eventList) {
+    sink.emit(event);
+  }
+  return capture.lines();
+}
+
+describe('createTerminalSink — run.plan', () => {
+  const plan: RunEvent = {
+    ts: new Date().toISOString(),
+    run_id: RUN_ID,
+    workspace: WORKSPACE,
+    workflow: WORKFLOW,
+    event: 'run.plan',
+    steps: [
+      { index: 0, label: 'tick', input: { data: 'wf:t_minus' }, output: { at: 'wf:tick_at' }, error: {} },
+      { index: 1, input: {}, output: {}, error: { message: 'wf:oops' } },
+    ],
+  };
+
+  it('prints the plan once, however often a log roll repeats it', () => {
+    const roll = logRotate(0, 1, undefined);
+    expect(renderLines({ mode: 'pretty', verbosity: 3 }, [plan, roll, plan, roll, plan])).toEqual(
+      renderLines({ mode: 'pretty', verbosity: 3 }, [plan]),
+    );
+  });
+
+  it('prints each step binding only at -vvv in pretty', () => {
+    expect(renderLines({ mode: 'pretty', verbosity: 2 }, [plan])).toEqual([]);
+    expect(renderLines({ mode: 'quiet', verbosity: 3 }, [plan])).toEqual([]);
+    expect(renderLines({ mode: 'pretty', verbosity: 3 }, [plan])).toEqual([
+      '  plan: tick {"input":{"data":"wf:t_minus"},"output":{"at":"wf:tick_at"},"error":{}}',
+      '  plan: step-1 {"input":{},"output":{},"error":{"message":"wf:oops"}}',
+    ]);
+  });
+});
+
+describe('createTerminalSink — storage.seed and seed.override.applied', () => {
+  it('prints the seed counts only at -vvv in pretty', () => {
+    expect(renderLines({ mode: 'pretty', verbosity: 2 }, [storageSeed()])).toEqual([]);
+    expect(renderLines({ mode: 'pretty', verbosity: 3 }, [storageSeed()])).toEqual([
+      '  seed: 3 key(s), 2 write(s) in 4ms — a, b, c',
+    ]);
+  });
+
+  it('prints one line per seed override in pretty at every verbosity, and nothing in quiet', () => {
+    expect(renderLines({ mode: 'pretty' }, [seedOverrideApplied()])).toEqual([
+      '  seed override: greeting ← the --seed flag',
+      '  seed override: limit ← workspace.yaml',
+    ]);
+    expect(renderLines({ mode: 'quiet' }, [seedOverrideApplied(), storageSeed()])).toEqual([]);
+  });
+});
+
+describe('createTerminalSink — run.start details and bootstrap errors', () => {
+  it('prints run_id and format at -vvv and the registry hash under each step', () => {
+    const s = step();
+    expect(renderLines({ mode: 'pretty', verbosity: 3 }, [runStart(), stepStart(s)])).toEqual([
+      expect.stringContaining('WORKFLOW wf-example'),
+      `  run_id=${RUN_ID} format=1`,
+      '      registry=deadbeef',
+    ]);
+  });
+
+  it('indents the continuation lines of a multi-line bootstrap error and prints the log paths when no run.start came', () => {
+    const lineList = renderLines({ mode: 'pretty', logFilePath: LOG_FILE, errorLogFilePath: ERROR_LOG_FILE }, [
+      bootstrapError('workflow', 'first line\nsecond\nthird'),
+    ]);
+    expect(lineList).toEqual([
+      '✘ bootstrap error (workflow): first line',
+      '    second',
+      '    third',
+      `  logs: ${LOG_FILE}`,
+      `  errors: ${ERROR_LOG_FILE}`,
+    ]);
+  });
+
+  it('leaves the log paths and a repeated error message to the RECAP once run.start was seen', () => {
+    const failed: RunEvent = { ...runEnd('error', 0, 0, 5), error: { message: 'first line' } } as RunEvent;
+    const lineList = renderLines({ mode: 'pretty', logFilePath: LOG_FILE, errorLogFilePath: ERROR_LOG_FILE }, [
+      runStart(),
+      bootstrapError('store', 'first line'),
+      failed,
+    ]);
+    expect(lineList.filter((line) => line.includes('first line'))).toEqual(['✘ bootstrap error (store): first line']);
+    expect(lineList.filter((line) => line.includes('logs:'))).toEqual([`  logs: ${LOG_FILE}`]);
+  });
+
+  it('prints a run.end error message in the RECAP when no bootstrap error already said it', () => {
+    const failed: RunEvent = { ...runEnd('error', 1, 1, 5), error: { message: 'kaboom' } } as RunEvent;
+    expect(renderLines({ mode: 'pretty' }, [runStart(), failed])).toContain('  error: kaboom');
+  });
+});
+
+describe('createTerminalSink — log levels and data', () => {
+  it('tags each level and appends the data payload from -vv', () => {
+    const withData: RunEvent = { ...logEvent('info', 'hello'), data: { n: 1 } } as RunEvent;
+    expect(renderLines({ mode: 'pretty' }, [logEvent('error', 'e'), logEvent('warn', 'w'), withData])).toEqual([
+      '    [error] e',
+      '    [warn] w',
+      '    [info] hello',
+    ]);
+    expect(renderLines({ mode: 'pretty', verbosity: 2 }, [withData])).toEqual(['    [info] hello {"n":1}']);
+  });
+
+  it('quiet prints an error log and drops an info one', () => {
+    expect(renderLines({ mode: 'quiet' }, [logEvent('info', 'quiet down'), logEvent('error', 'bad')])).toEqual([
+      '  ✘ log: bad',
+    ]);
+  });
+});
+
+describe('createTerminalSink — step detail records', () => {
+  it('prints in:/out: at -v, dropping oversized values to a byte count, and full values at -vv', () => {
+    const s = step();
+    const big = 'x'.repeat(100);
+    const eventList = [stepStart(s, { small: 'ok', big }), stepEndOk(s, 3, { result: 1 })];
+    const v1 = renderLines({ mode: 'pretty', verbosity: 1 }, eventList);
+    expect(v1.slice(1)).toEqual(['      in: small=ok big=<100 bytes>', '      out: result=1']);
+    const v2 = renderLines({ mode: 'pretty', verbosity: 2 }, eventList);
+    expect(v2.slice(1)).toEqual([`      in: small=ok big=${big}`, '      out: result=1']);
+  });
+
+  it('truncates one value past 500 characters with an ellipsis at -vv, and shows an empty record as (empty)', () => {
+    const s = step();
+    const eventList = [stepStart(s, {}), stepEndOk(s, 3, { long: 'y'.repeat(600) })];
+    const lineList = renderLines({ mode: 'pretty', verbosity: 2 }, eventList);
+    expect(lineList.slice(1)).toEqual(['      in: (empty)', `      out: long=${'y'.repeat(500)}…`]);
+  });
+
+  it('renders values JSON cannot print as their string form', () => {
+    const s = step();
+    const circular: Record<string, unknown> = {};
+    circular['self'] = circular;
+    const lineList = renderLines({ mode: 'pretty', verbosity: 1 }, [
+      stepStart(s),
+      stepEndOk(s, 3, { loop: circular, nothing: undefined }),
+    ]);
+    expect(lineList.at(-1)).toBe('      out: loop=[object Object] nothing=undefined');
+  });
+
+  it('shows a step error without a message as the rendered record', () => {
+    const s = step();
+    const failed = { ...stepEndError(s, 3, 'unused'), error: { code: 'E_X' } } as RunEvent;
+    expect(renderLines({ mode: 'pretty' }, [stepStart(s), failed]).at(-1)).toBe('      error: {"code":"E_X"}');
+  });
+});
+
+describe('createTerminalSink — quiet falls back on the pre-severity heuristic for old streams', () => {
+  function withoutSeverity(event: RunEvent): RunEvent {
+    const { severity: _severity, ...rest } = event as RunEvent & { severity?: unknown };
+    return rest as RunEvent;
+  }
+
+  it('treats an error step.end, an error log and a bootstrap.error with no severity field as errors', () => {
+    const s = step();
+    const lineList = renderLines({ mode: 'quiet' }, [
+      withoutSeverity(stepEndErrorWithSeverity(s, 2, 'no good')),
+      withoutSeverity(logEvent('error', 'old log')),
+      withoutSeverity(bootstrapError('lock', 'old bootstrap')),
+      withoutSeverity(logEvent('warn', 'old warn')),
+    ]);
+    expect(lineList).toEqual([
+      expect.stringContaining('sleep-step'),
+      '      error: no good',
+      '  ✘ log: old log',
+      '✘ bootstrap error (lock): old bootstrap',
+    ]);
+  });
+});
+
+describe('ensureEpipeGuard', () => {
+  const originalExitCode = process.exitCode;
+  afterEach(() => {
+    process.exitCode = originalExitCode;
+  });
+
+  it('installs one listener per stream, however many times it is called', () => {
+    const stream = new EventEmitter();
+    ensureEpipeGuard(stream as never);
+    ensureEpipeGuard(stream as never);
+    expect(stream.listenerCount('error')).toBe(1);
+  });
+
+  it('swallows EPIPE (and resets the exit code) but rethrows any other stream error', () => {
+    const stream = new EventEmitter();
+    ensureEpipeGuard(stream as never);
+
+    process.exitCode = 1;
+    expect(() => stream.emit('error', Object.assign(new Error('closed'), { code: 'EPIPE' }))).not.toThrow();
+    expect(process.exitCode).toBe(0);
+
+    expect(() => stream.emit('error', Object.assign(new Error('disk gone'), { code: 'EIO' }))).toThrow('disk gone');
+  });
+
+  it('guards each stream separately', () => {
+    const first = new EventEmitter();
+    const second = new EventEmitter();
+    ensureEpipeGuard(first as never);
+    ensureEpipeGuard(second as never);
+    expect(second.listenerCount('error')).toBe(1);
+  });
+});
+
+describe('openCommandOutput', () => {
+  const originalExitCode = process.exitCode;
+  afterEach(() => {
+    process.exitCode = originalExitCode;
+  });
+
+  function fakeStream(): EventEmitter & { write: (text: string) => boolean; textList: string[] } {
+    const textList: string[] = [];
+    return Object.assign(new EventEmitter(), {
+      textList,
+      write: (text: string) => {
+        textList.push(text);
+        return true;
+      },
+    });
+  }
+
+  it('reports the pipe closed after EPIPE, to every output on that stream', () => {
+    const stream = fakeStream();
+    const first = openCommandOutput(undefined, stream as never);
+    const second = openCommandOutput(undefined, stream as never);
+    first.write('line\n');
+    expect(stream.textList).toEqual(['line\n']);
+    expect(first.isClosed()).toBe(false);
+
+    stream.emit('error', Object.assign(new Error('closed'), { code: 'EPIPE' }));
+
+    expect(first.isClosed()).toBe(true);
+    expect(second.isClosed()).toBe(true);
+    expect(stream.listenerCount('error')).toBe(1);
+  });
+
+  it('leaves the stream alone when a writer is injected', () => {
+    const stream = fakeStream();
+    const textList: string[] = [];
+    const output = openCommandOutput((text) => textList.push(text), stream as never);
+    output.write('line\n');
+
+    expect(textList).toEqual(['line\n']);
+    expect(stream.textList).toEqual([]);
+    expect(stream.listenerCount('error')).toBe(0);
+    expect(output.isClosed()).toBe(false);
   });
 });

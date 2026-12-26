@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,10 +7,15 @@ import * as p from '@clack/prompts';
 
 import { workspaceStatusCommand } from '../src/commands/workspace/status.js';
 import { runWorkflowCommand } from '../src/commands/workflow/run.js';
-import { registryFilePathFor, runsDirFor } from '../src/runs/registry-io.js';
-import { RUN_REGISTRY_FORMAT, RUN_STATUS, type RunRegistryEntry } from '../src/runs/types.js';
-import type { ProcessProbe } from '../src/runs/pid-probe.js';
-import { getProcessStartedAtMs } from '../src/runs/pid-probe.js';
+import {
+  registryFilePathFor,
+  runsDirFor,
+  RUN_REGISTRY_FORMAT,
+  RUN_STATUS,
+  type RunRegistryEntry,
+} from '@rawbox/runner/observe';
+import type { ProcessProbe } from '@rawbox/runner';
+import { getProcessStartedAtMs } from '@rawbox/runner';
 
 // ---------------------------------------------------------------------------
 // `workspace status` — synthetic registry/log fixtures for the liveness
@@ -22,13 +28,13 @@ const repoRoot = path.resolve(__dirname, '..', '..', '..');
 const rootDir = path.join(__dirname, 'temp-workspace-status-test');
 
 let logSpy: ReturnType<typeof vi.spyOn>;
-let exitSpy: ReturnType<typeof vi.spyOn>;
+let exitCode: number | undefined;
 
 beforeEach(async () => {
   await fs.rm(rootDir, { recursive: true, force: true });
   await fs.mkdir(rootDir, { recursive: true });
   logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-  exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  exitCode = undefined;
   vi.spyOn(p.log, 'error').mockImplementation((() => undefined) as never);
   vi.spyOn(p.log, 'info').mockImplementation((() => undefined) as never);
   vi.spyOn(p.log, 'warn').mockImplementation((() => undefined) as never);
@@ -51,7 +57,6 @@ const MINIMAL_WORKFLOW = (name: string): string =>
 kind: Workflow
 formatVersion: "1.0"
 name: ${name}
-plugins: {}
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -102,7 +107,7 @@ async function writeRun(
   const entry: RunRegistryEntry = {
     format: RUN_REGISTRY_FORMAT,
     run_id: runId,
-    workspace: 'ws',
+    workspace: path.basename(fixture.workspaceDir),
     workflow,
     pid: 999999,
     pid_started_at: 0,
@@ -114,6 +119,32 @@ async function writeRun(
   };
   await fs.writeFile(registryFilePathFor(fixture.targetFolder, runId), JSON.stringify(entry), 'utf-8');
 }
+
+describe('workspace status — runs that share a --log-file', () => {
+  it('shows the run that ended last, not one that crashed before it', async () => {
+    const fixture = await makeWorkspaceFixture('status-shared-log', ['grid']);
+    const at = (secondsAgo: number): string => new Date(Date.now() - secondsAgo * 1000).toISOString();
+    const log_path = path.join(fixture.targetFolder, 'bot.log');
+    await writeRun(fixture, 'run-crashed', 'grid', { status: RUN_STATUS.RUNNING, started_at: at(300), log_path }, []);
+    await writeRun(fixture, 'run-good', 'grid', { started_at: at(200), ended_at: at(100), log_path }, []);
+    const lineList = [
+      { ts: at(300), run_id: 'run-crashed', event: 'run.start' },
+      { ts: at(200), run_id: 'run-good', event: 'run.start' },
+      { ts: at(100), run_id: 'run-good', event: 'run.end', outcome: 'ok' },
+    ];
+    await fs.writeFile(log_path, lineList.map((line) => `${JSON.stringify(line)}\n`).join(''));
+
+    await workspaceStatusCommand(fixture.workspaceDir, {
+      cwd: rootDir,
+      output: 'json',
+      probe: () => ({ alive: false }),
+    });
+    expect(JSON.parse(loggedText()).workflowList[0].latestRun).toMatchObject({
+      runId: 'run-good',
+      displayStatus: 'ok',
+    });
+  });
+});
 
 describe('workspace status — liveness matrix', () => {
   it('reports a running workflow with a verified live pid, its last event and step counts', async () => {
@@ -130,13 +161,13 @@ describe('workspace status — liveness matrix', () => {
     );
 
     const aliveProbe = (): ProcessProbe => ({ alive: true, startedAtMs: 0 });
-    await workspaceStatusCommand(fixture.workspaceDir, {
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       probe: aliveProbe,
     });
 
-    expect(exitSpy).not.toHaveBeenCalled();
+    expect(exitCode).toBe(0);
     const snapshot = JSON.parse(logSpy.mock.calls[0]![0] as string);
     const grid = snapshot.workflowList.find((w: { workflowName: string }) => w.workflowName === 'grid');
     expect(grid.latestRun.displayStatus).toBe('running');
@@ -170,7 +201,7 @@ describe('workspace status — liveness matrix', () => {
     );
 
     const aliveProbe = (): ProcessProbe => ({ alive: true, startedAtMs: 0 });
-    await workspaceStatusCommand(fixture.workspaceDir, {
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       probe: aliveProbe,
@@ -181,7 +212,7 @@ describe('workspace status — liveness matrix', () => {
     expect(grid.latestRun.heartbeat).toEqual({ stepLabel: 'websocket-wait', inFlightMs: 240_000 });
 
     logSpy.mockClear();
-    await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'text', probe: aliveProbe });
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'text', probe: aliveProbe });
     expect(loggedText()).toContain('in websocket-wait for 4m');
     // Never the bare "run.heartbeat @<ts>" a generic last-event render would show.
     expect(loggedText()).not.toContain('run.heartbeat @');
@@ -192,7 +223,7 @@ describe('workspace status — liveness matrix', () => {
     await writeRun(fixture, 'run-crashed', 'grid', { status: RUN_STATUS.RUNNING }, []);
 
     const deadProbe = (): ProcessProbe => ({ alive: false });
-    await workspaceStatusCommand(fixture.workspaceDir, {
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       probe: deadProbe,
@@ -213,34 +244,60 @@ describe('workspace status — liveness matrix', () => {
       [JSON.stringify({ ts: '2026-01-01T00:00:00.000Z', run_id: 'run-bootstrap-failed', event: 'bootstrap.error', stage: 'resolve' })],
     );
 
-    await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'json' });
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'json' });
     const snapshot = JSON.parse(logSpy.mock.calls[0]![0] as string);
     const grid = snapshot.workflowList.find((w: { workflowName: string }) => w.workflowName === 'grid');
     expect(grid.latestRun.displayStatus).toBe('bootstrap-failed');
 
     logSpy.mockClear();
-    await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'text' });
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'text' });
     expect(loggedText()).toContain('bootstrap-failed');
   });
 
   it('shows "never run" for a workflow the workspace lists with no registry entry at all', async () => {
     const fixture = await makeWorkspaceFixture('status-never-run', ['scanner']);
 
-    await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'json' });
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'json' });
     const snapshot = JSON.parse(logSpy.mock.calls[0]![0] as string);
     const scanner = snapshot.workflowList.find((w: { workflowName: string }) => w.workflowName === 'scanner');
     expect(scanner.latestRun).toBeUndefined();
 
     logSpy.mockClear();
-    await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'text' });
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'text' });
     expect(loggedText()).toContain('never run');
+  });
+
+  it('ignores the runs of another workspace that shares the target folder', async () => {
+    const fixture = await makeWorkspaceFixture('shared', ['grid']);
+    await writeRun(fixture, 'run-other', 'grid', { workspace: 'other' }, []);
+
+    expect(await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir })).toBe(0);
+    expect(loggedText()).toContain('never run');
+  });
+
+  it('shows the run that was active last, though a resumed one keeps its started_at', async () => {
+    const fixture = await makeWorkspaceFixture('resumed', ['grid']);
+    const ended = (startedAt: string, endedAt: string) => ({ started_at: startedAt, ended_at: endedAt });
+    await writeRun(fixture, 'run-resumed', 'grid', { ...ended('2026-01-01T00:00:00.000Z', '2026-01-01T03:00:00.000Z'), status: RUN_STATUS.ERROR }, []);
+    await writeRun(fixture, 'run-newer', 'grid', { ...ended('2026-01-01T01:00:00.000Z', '2026-01-01T02:00:00.000Z'), status: RUN_STATUS.OK }, []);
+
+    await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir, output: 'json' });
+    expect(JSON.parse(loggedText()).workflowList[0].latestRun.runId).toBe('run-resumed');
+  });
+
+  it('fails when runs is a file, not a folder', async () => {
+    const fixture = await makeWorkspaceFixture('runs-file', ['grid']);
+    await fs.mkdir(fixture.targetFolder);
+    await fs.writeFile(runsDirFor(fixture.targetFolder), '');
+
+    expect(await workspaceStatusCommand(fixture.workspaceDir, { cwd: rootDir })).toBe(1);
   });
 
   it('--watch re-renders on an interval, bounded by maxPolls in tests', async () => {
     const fixture = await makeWorkspaceFixture('status-watch', ['grid']);
     await writeRun(fixture, 'run-watch', 'grid', { status: RUN_STATUS.OK, steps_total: 1, steps_failed: 0 }, []);
 
-    await workspaceStatusCommand(fixture.workspaceDir, {
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, {
       cwd: rootDir,
       output: 'json',
       watch: true,
@@ -256,9 +313,48 @@ describe('workspace status — liveness matrix', () => {
     }
   });
 
+  it('--watch follows a growing log, then a newer run, reading each byte once', async () => {
+    const fixture = await makeWorkspaceFixture('status-watch-grows', ['grid']);
+    const logDir = path.join(fixture.targetFolder, 'logs', 'grid');
+    const firstLog = path.join(logDir, 'run-first.ndjson');
+    const newerLog = path.join(logDir, 'run-newer.ndjson');
+    const error_log_path = path.join(logDir, 'none.error.ndjson');
+    const stepEnd = JSON.stringify({ event: 'step.end', outcome: 'ok' });
+    await writeRun(fixture, 'run-newer', 'grid', { started_at: '2025-01-01T00:00:00.000Z', ended_at: '2025-01-01T00:01:00.000Z', error_log_path }, Array(5).fill(stepEnd));
+    await writeRun(fixture, 'run-first', 'grid', { started_at: '2026-01-01T00:00:00.000Z', ended_at: '2026-01-01T00:01:00.000Z', error_log_path }, [stepEnd]);
+    const opened = vi.spyOn(fsSync, 'createReadStream');
+    const okCounts: number[] = [];
+    logSpy.mockImplementation((text: string) => {
+      okCounts.push(JSON.parse(text).workflowList[0].latestRun.steps.ok);
+      if (okCounts.length === 1) {
+        fsSync.appendFileSync(firstLog, `${stepEnd}\n`);
+      }
+      if (okCounts.length === 3) {
+        const entryPath = registryFilePathFor(fixture.targetFolder, 'run-newer');
+        const entry = JSON.parse(fsSync.readFileSync(entryPath, 'utf-8'));
+        fsSync.writeFileSync(entryPath, JSON.stringify({ ...entry, started_at: '2026-02-01T00:00:00.000Z', ended_at: '2026-02-01T00:01:00.000Z' }));
+      }
+    });
+
+    exitCode = await workspaceStatusCommand(fixture.workspaceDir, {
+      cwd: rootDir,
+      output: 'json',
+      watch: true,
+      watchIntervalMs: 5,
+      maxPolls: 4,
+      clearScreen: false,
+    });
+
+    expect(okCounts).toEqual([1, 2, 2, 5]);
+    const bytesRead = opened.mock.results
+      .map((result) => result.value as fsSync.ReadStream)
+      .reduce((sum, stream) => sum + stream.bytesRead, 0);
+    expect(bytesRead).toBe(fsSync.statSync(firstLog).size + fsSync.statSync(newerLog).size);
+  });
+
   it('rejects a bare workspace name — this command needs the resolved document', async () => {
-    await workspaceStatusCommand('some-bare-name', { cwd: rootDir });
-    expect(exitSpy).toHaveBeenCalledWith(1);
+    exitCode = await workspaceStatusCommand('some-bare-name', { cwd: rootDir });
+    expect(exitCode).toBe(1);
   });
 });
 
@@ -285,8 +381,6 @@ describe('workspace status — end to end', () => {
 kind: Workflow
 formatVersion: "1.0"
 name: e2e-workflow
-plugins:
-  "${PLUGIN_PACKAGE}": "file:${PLUGIN_DIR}"
 storage:
   defaultStrategy:
     name: lmdb-kv
@@ -297,6 +391,7 @@ storage:
 steps:
   - label: sleep-step
     plugin: "${PLUGIN_PACKAGE}"
+    specifier: "file:${PLUGIN_DIR}"
     operation: time/sleep
     inputs:
       ms: sleep_ms
@@ -308,10 +403,10 @@ steps:
       'utf-8',
     );
 
-    await runWorkflowCommand(workflowPath, { workspace: workspacePath });
-    expect(exitSpy).not.toHaveBeenCalled();
+    exitCode = await runWorkflowCommand(workflowPath, { workspace: workspacePath });
+    expect(exitCode).toBe(0);
 
-    await workspaceStatusCommand(workspaceDir, { cwd: rootDir, output: 'json' });
+    exitCode = await workspaceStatusCommand(workspaceDir, { cwd: rootDir, output: 'json' });
     const snapshot = JSON.parse(logSpy.mock.calls[logSpy.mock.calls.length - 1]![0] as string);
     const workflow = snapshot.workflowList.find(
       (w: { workflowName: string }) => w.workflowName === 'e2e-workflow',

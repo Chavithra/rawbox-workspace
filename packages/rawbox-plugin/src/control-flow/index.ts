@@ -14,8 +14,4 @@ export {
   OutputSchema as ControlFlowOutputSchema,
   ReservedLabel,
 } from './definition/control-flow-definition.js';
-export {
-  ControlFlowDefinitionCache,
-  loadControlFlowDefinition,
-  ControlFlowDynamicCaller,
-} from './definition/control-flow-definition-cache.js';
+export { loadControlFlowDefinition } from './definition/load-control-flow-definition.js';

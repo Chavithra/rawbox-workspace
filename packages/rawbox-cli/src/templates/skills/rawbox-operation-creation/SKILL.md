@@ -7,13 +7,16 @@ description: >-
 
 # Creating and Testing Rawbox Operations
 
-This guide provides a comprehensive walkthrough for creating, implementing, and unit testing new **Operations** in a Rawbox plugin using [rawbox-cli](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli).
+This guide provides a comprehensive walkthrough for creating, implementing, and unit
+testing new **Operations** in a Rawbox plugin using
+[rawbox-cli](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli).
 
 ---
 
 ## 1. Creating a New Operation
 
-To create a new operation, run the operation scaffolding command inside your plugin package directory:
+To create a new operation, run the operation scaffolding command inside your plugin
+package directory:
 
 ```bash
 npx rawbox-cli operation create --name <operation-name>
@@ -25,22 +28,28 @@ npx rawbox-cli operation create --name sum-numbers
 ```
 
 ### Behind the Scenes:
-As implemented in [operation/create.ts](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/commands/operation/create.ts):
-1. **Definition Scaffolding:** Generates a template operation definition at `src/operations/sum-numbers.definition.ts`.
-2. **Registry Registration:** Automatically registers the operation in `src/contract-registry.ts` under the `operationsRecord` with default schema properties.
+As implemented in
+[operation/create.ts](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-cli/src/commands/operation/create.ts):
+1. **Definition Scaffolding:** Generates a template operation definition at
+   `src/operations/sum-numbers.definition.ts`.
+2. **Registry Registration:** Automatically registers the operation in
+   `src/contract-registry.ts` under the `operationsRecord` with default schema properties.
 
 > [!TIP]
-> Before writing a new operation, check whether a built-in one already covers the
-> need: `@rawbox/rawbox-plugin-default` ships timing (`sleep`, `workflow-throttle`), data
-> plumbing (`echo`, `compare`, `logic`, `increment`, `assert`), observability
-> (`log`), and control-flows (`jump`, `branch`, `switch`, `loop-gate`, `halt`).
-> See its [README](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-plugin-default/README.md).
+> Before writing a new operation, check whether a built-in one already covers the need:
+> `@rawbox/rawbox-plugin-default` ships timing (`sleep`, `workflow-throttle`), data
+> plumbing (`echo`, `compare`, `logic`, `increment`, `assert`), observability (`log`), and
+> control-flows (`jump`, `branch`, `switch`, `loop-gate`, `halt`).
+>
+> See its
+> [README](https://github.com/chavithra/rawbox-workspace/blob/main/packages/rawbox-plugin-default/README.md).
 
 ---
 
 ## 2. Defining the Contract
 
-Open `src/contract-registry.ts` and modify the schema properties for your new operation inside the `operationsRecord` object.
+Open `src/contract-registry.ts` and modify the schema properties for your new operation
+inside the `operationsRecord` object.
 
 You will need to specify:
 - **`inputSchema`**: TypeBox schema mapping incoming parameters.
@@ -77,7 +86,10 @@ const operationsRecord = {
 
 ## 3. Implementing the Handler
 
-Open the generated definition file (e.g., `src/operations/sum-numbers.definition.ts`). It wraps the contract with type-safe handler logic using `neverthrow` for functional error handling.
+Open the generated definition file (e.g., `src/operations/sum-numbers.definition.ts`).
+
+It wraps the contract with type-safe handler logic using `neverthrow` for functional error
+handling.
 
 ### Example Implementation:
 ```typescript
@@ -100,11 +112,22 @@ const sumNumbersDefinition = createOperationDefinition(
 export default sumNumbersDefinition;
 ```
 
+### Emitting Logs or Progress from a Handler:
+Handlers may optionally accept a second `context: HandlerContext` parameter
+(`async (input, context) => ...`) to emit structured `log` or `step.progress` events to
+the host (for example `@rawbox/runner`) via `context.emitRunEvent(...)`.
+
+It returns `true` if a host accepted the event and `false` when running standalone (so you
+can fall back to `console.*` if needed).
+
 ---
 
 ## 4. Testing the Operation
 
-Rawbox plugins use [Vitest](https://vitest.dev/) for unit testing. Write test cases by calling the `validatedHandler` property of your operation definition, which validates the inputs and outputs against the defined schemas.
+Rawbox plugins use [Vitest](https://vitest.dev/) for unit testing.
+
+Write test cases by calling the `validatedHandler` property of your operation definition,
+which validates the inputs and outputs against the defined schemas.
 
 ### Example Test File (`tests/sum-numbers.definition.test.ts`):
 ```typescript

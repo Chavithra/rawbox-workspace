@@ -3,6 +3,7 @@ import { ok, err, type Result } from 'neverthrow';
 
 import { type BoxLocation, type BoxStrategy } from '../box.js';
 import { measureValueSize } from '../box-size.js';
+import { errorMessage } from '../error-message.js';
 import { descriptorFor, STRATEGY_NAME_LIST } from '../strategy/descriptor.js';
 import {
   fifoDataKey,
@@ -12,6 +13,7 @@ import {
   ringCapacity,
   ringIndexList,
   ringUsed,
+  type DerivedFifoKey,
 } from './fifo-ring.js';
 
 // This module reads the descriptor (`emptyReadMessage`, `hasDepth`) and the
@@ -186,10 +188,9 @@ export type { DerivedFifoKey } from './fifo-ring.js';
  *
  * Absent is normal and not an error: `putStatic` writes `head` on the first
  * enqueue and `tail` only on the first dequeue, so a queue that has been
- * filled but never drained legitimately has no `tail` entry. The writer
- * spells this `(dbi.get(k) as number) || 0`; this is stricter, because a
- * cursor that is present but not a non-negative integer is corruption and
- * `|| 0` would silently rebase the whole ring on it.
+ * filled but never drained legitimately has no `tail` entry. A cursor that
+ * is present but not a non-negative integer is corruption: reading it as 0
+ * would silently rebase the whole ring on it.
  */
 function readCursor(
   dbi: BoxReadDbi,
@@ -212,7 +213,7 @@ function readCursor(
   return ok(raw);
 }
 
-interface FifoCursorPair {
+export interface FifoCursorPair {
   readonly head: number;
   readonly tail: number;
 }
@@ -226,7 +227,7 @@ interface FifoCursorPair {
  * describing. Every piece of arithmetic below would then be quietly wrong.
  * A named `Err` beats a plausible wrong answer.
  */
-function readFifoCursors(
+export function readFifoCursors(
   dbi: BoxReadDbi,
   key: string,
   queueSizeMax: number,
@@ -261,6 +262,10 @@ function readFifoCursors(
   return ok({ head, tail });
 }
 
+export function missingTailEntryMessage(key: string, tail: number): string {
+  return `FIFO '${key}' is missing the entry at its tail (ring index ${tail})`;
+}
+
 // ---------------------------------------------------------------------------
 // The peek surface
 // ---------------------------------------------------------------------------
@@ -279,48 +284,56 @@ function readFifoCursors(
  * `lmdb-fifo`; see `strategy/descriptor.ts`) — so a caller can swap `getSync`
  * for `peekSync` without re-reading its error handling.
  */
-export function peekStatic(
+function readBox<T>(
   dbi: BoxReadDbi,
   boxLocation: BoxLocation,
-): Result<unknown, string> {
-  const key = boxLocation.key;
-  const strategy = boxLocation.strategy;
+  handlers: {
+    readonly kv: (value: unknown) => Result<T, string>;
+    readonly fifo: (
+      cursors: FifoCursorPair,
+      strategy: Extract<BoxStrategy, { name: 'lmdb-fifo' }>,
+    ) => Result<T, string>;
+  },
+): Result<T, string> {
+  const { key, strategy } = boxLocation;
 
   if (strategy.name === 'lmdb-kv') {
     const value = dbi.get(key);
 
     return value !== undefined
-      ? ok(value)
+      ? handlers.kv(value)
       : err(descriptorFor(strategy).emptyReadMessage);
   }
 
   if (strategy.name === 'lmdb-fifo') {
-    const cursorsResult = readFifoCursors(dbi, key, strategy.queueSizeMax);
-
-    if (cursorsResult.isErr()) {
-      return err(cursorsResult.error);
-    }
-
-    const { head, tail } = cursorsResult.value;
-
-    if (head === tail) {
-      return err(descriptorFor(strategy).emptyReadMessage);
-    }
-
-    const content = dbi.get(fifoDataKey(key, tail));
-
-    if (content === undefined) {
-      return err(
-        `FIFO '${key}' is missing the entry at its tail (ring index ${tail})`,
-      );
-    }
-
-    return ok(content);
+    return readFifoCursors(dbi, key, strategy.queueSizeMax).andThen((cursors) =>
+      handlers.fifo(cursors, strategy),
+    );
   }
 
-  return err(
-    `Invalid strategyName '${String((strategy as { name: unknown }).name)}'`,
-  );
+  return err(`Invalid strategyName '${String(strategy.name)}'`);
+}
+
+export function peekStatic(
+  dbi: BoxReadDbi,
+  boxLocation: BoxLocation,
+): Result<unknown, string> {
+  const { key } = boxLocation;
+
+  return readBox(dbi, boxLocation, {
+    kv: (value) => ok(value),
+    fifo: ({ head, tail }, strategy) => {
+      if (head === tail) {
+        return err(descriptorFor(strategy).emptyReadMessage);
+      }
+
+      const content = dbi.get(fifoDataKey(key, tail));
+
+      return content !== undefined
+        ? ok(content)
+        : err(missingTailEntryMessage(key, tail));
+    },
+  });
 }
 
 /**
@@ -342,46 +355,29 @@ export function peekAllStatic(
   dbi: BoxReadDbi,
   boxLocation: BoxLocation,
 ): Result<unknown[], string> {
-  const key = boxLocation.key;
-  const strategy = boxLocation.strategy;
+  const { key } = boxLocation;
 
-  if (strategy.name === 'lmdb-kv') {
-    const value = dbi.get(key);
+  return readBox(dbi, boxLocation, {
+    kv: (value) => ok([value]),
+    fifo: ({ head, tail }, strategy) => {
+      const indexList = ringIndexList(head, tail, strategy.queueSizeMax);
+      const contentList: unknown[] = [];
 
-    return value !== undefined
-      ? ok([value])
-      : err(descriptorFor(strategy).emptyReadMessage);
-  }
+      for (const index of indexList) {
+        const content = dbi.get(fifoDataKey(key, index));
 
-  if (strategy.name === 'lmdb-fifo') {
-    const cursorsResult = readFifoCursors(dbi, key, strategy.queueSizeMax);
+        if (content === undefined) {
+          return err(
+            `FIFO '${key}' is missing the entry at ring index ${index} (head ${head}, tail ${tail})`,
+          );
+        }
 
-    if (cursorsResult.isErr()) {
-      return err(cursorsResult.error);
-    }
-
-    const { head, tail } = cursorsResult.value;
-    const indexList = ringIndexList(head, tail, strategy.queueSizeMax);
-    const contentList: unknown[] = [];
-
-    for (const index of indexList) {
-      const content = dbi.get(fifoDataKey(key, index));
-
-      if (content === undefined) {
-        return err(
-          `FIFO '${key}' is missing the entry at ring index ${index} (head ${head}, tail ${tail})`,
-        );
+        contentList.push(content);
       }
 
-      contentList.push(content);
-    }
-
-    return ok(contentList);
-  }
-
-  return err(
-    `Invalid strategyName '${String((strategy as { name: unknown }).name)}'`,
-  );
+      return ok(contentList);
+    },
+  });
 }
 
 /**
@@ -456,19 +452,101 @@ export function depthStatic(
 // Enumeration
 // ---------------------------------------------------------------------------
 
-interface FifoAccumulator {
-  head: number;
-  tail: number;
-  entryCount: number;
-  depth: number;
-  ringIndexMax: number;
-  valueSizeBytes: number;
-  valueSizeMaxBytes: number;
+/** What the entries of one queue seen so far add up to. */
+interface FifoTally extends BoxFifoInspection {
+  readonly entryCount: number;
+  readonly valueSizeBytes: number;
+  readonly valueSizeMaxBytes: number;
 }
 
-/** Mirrors the writer's `|| 0` coercion, for a cursor read during enumeration. */
+const EMPTY_FIFO_TALLY: FifoTally = {
+  head: 0,
+  tail: 0,
+  depth: 0,
+  ringIndexMax: -1,
+  entryCount: 0,
+  valueSizeBytes: 0,
+  valueSizeMaxBytes: 0,
+};
+
+/**
+ * A cursor read during enumeration, or 0 when it is malformed: one corrupt queue
+ * must not hide every other key. Reading that queue reports it
+ * ({@link readCursor}).
+ */
 function coerceCursor(raw: unknown): number {
   return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : 0;
+}
+
+/** `tally` with one more physical entry of its queue counted in. */
+function addFifoEntry(
+  tally: FifoTally,
+  derived: DerivedFifoKey,
+  value: unknown,
+  dbi: Database<unknown, string>,
+): Result<FifoTally, string> {
+  const entryCount = tally.entryCount + 1;
+
+  switch (derived.kind) {
+    case 'head':
+      return ok({ ...tally, entryCount, head: coerceCursor(value) });
+    case 'tail':
+      return ok({ ...tally, entryCount, tail: coerceCursor(value) });
+    case 'data':
+      return measureValueSize(value, dbi)
+        .map((size) => ({
+          ...tally,
+          entryCount,
+          depth: tally.depth + 1,
+          ringIndexMax: Math.max(tally.ringIndexMax, derived.index),
+          valueSizeBytes: tally.valueSizeBytes + size,
+          valueSizeMaxBytes: Math.max(tally.valueSizeMaxBytes, size),
+        }))
+        .mapErr(
+          (message) =>
+            `Failed to measure element ${derived.index} of FIFO '${derived.key}': ${message}`,
+        );
+  }
+}
+
+function inspectKv(
+  key: string,
+  value: unknown,
+  dbi: Database<unknown, string>,
+): Result<BoxInspection, string> {
+  return measureValueSize(value, dbi)
+    .map((size): BoxInspection => ({
+      key,
+      strategy: 'lmdb-kv',
+      entryCount: 1,
+      valueSizeBytes: size,
+      valueSizeMaxBytes: size,
+    }))
+    .mapErr((message) => `Failed to measure the value of key '${key}': ${message}`);
+}
+
+function inspectFifo(key: string, tally: FifoTally): BoxInspection {
+  const { head, tail, depth, ringIndexMax, entryCount, valueSizeBytes, valueSizeMaxBytes } = tally;
+  return {
+    key,
+    strategy: 'lmdb-fifo',
+    entryCount,
+    valueSizeBytes,
+    valueSizeMaxBytes,
+    fifo: { head, tail, depth, ringIndexMax },
+    queueDepth: depth,
+  };
+}
+
+export const RAWBOX_INTERNAL_KEY_PREFIX = 'rawbox:';
+
+/**
+ * Returns `true` for reserved runner-internal keys (e.g. crash-resume
+ * checkpoints under `rawbox:checkpoint:<runId>`). User-authored keys match
+ * `/^[A-Za-z0-9_.-]+$/` and can never contain `:`.
+ */
+export function isInternalBoxKey(key: string): boolean {
+  return key.startsWith(RAWBOX_INTERNAL_KEY_PREFIX);
 }
 
 /**
@@ -477,7 +555,8 @@ function coerceCursor(raw: unknown): number {
  *
  * The `fifo:<key>:head|tail|data:<n>` family is folded into a single record
  * per logical key; those physical keys are never returned as user keys. A key
- * that is not derived is reported as `lmdb-kv`.
+ * that is not derived is reported as `lmdb-kv`. Reserved internal keys
+ * (matching {@link isInternalBoxKey}) are skipped.
  *
  * **A key may appear twice, once per strategy.** Nothing removes the old
  * entries when a document changes a key from `lmdb-kv` to `lmdb-fifo`, so
@@ -497,106 +576,42 @@ export function inspectStatic(
   dbi: Database<unknown, string>,
 ): Result<BoxInspection[], string> {
   const kvList: BoxInspection[] = [];
-  const fifoMap = new Map<string, FifoAccumulator>();
+  const tallyByKey = new Map<string, FifoTally>();
 
   try {
-    for (const entry of dbi.getRange()) {
-      const dbiKey = entry.key;
-
-      if (typeof dbiKey !== 'string') {
+    for (const { key: dbiKey, value } of dbi.getRange()) {
+      if (typeof dbiKey !== 'string' || isInternalBoxKey(dbiKey)) {
         continue;
       }
 
       const derived = parseDerivedFifoKey(dbiKey);
 
       if (derived === undefined) {
-        const sizeResult = measureValueSize(entry.value, dbi);
+        const kvResult = inspectKv(dbiKey, value, dbi);
 
-        if (sizeResult.isErr()) {
-          return err(
-            `Failed to measure the value of key '${dbiKey}': ${sizeResult.error}`,
-          );
+        if (kvResult.isErr()) {
+          return err(kvResult.error);
         }
 
-        kvList.push({
-          key: dbiKey,
-          strategy: 'lmdb-kv',
-          entryCount: 1,
-          valueSizeBytes: sizeResult.value,
-          valueSizeMaxBytes: sizeResult.value,
-        });
-
+        kvList.push(kvResult.value);
         continue;
       }
 
-      let accumulator = fifoMap.get(derived.key);
+      const tally = tallyByKey.get(derived.key) ?? EMPTY_FIFO_TALLY;
+      const tallyResult = addFifoEntry(tally, derived, value, dbi);
 
-      if (accumulator === undefined) {
-        accumulator = {
-          head: 0,
-          tail: 0,
-          entryCount: 0,
-          depth: 0,
-          ringIndexMax: -1,
-          valueSizeBytes: 0,
-          valueSizeMaxBytes: 0,
-        };
-        fifoMap.set(derived.key, accumulator);
+      if (tallyResult.isErr()) {
+        return err(tallyResult.error);
       }
 
-      accumulator.entryCount += 1;
-
-      if (derived.kind === 'data') {
-        const sizeResult = measureValueSize(entry.value, dbi);
-
-        if (sizeResult.isErr()) {
-          return err(
-            `Failed to measure element ${derived.index} of FIFO '${derived.key}': ${sizeResult.error}`,
-          );
-        }
-
-        accumulator.depth += 1;
-        accumulator.valueSizeBytes += sizeResult.value;
-        accumulator.valueSizeMaxBytes = Math.max(
-          accumulator.valueSizeMaxBytes,
-          sizeResult.value,
-        );
-        accumulator.ringIndexMax = Math.max(
-          accumulator.ringIndexMax,
-          derived.index,
-        );
-      } else if (derived.kind === 'head') {
-        accumulator.head = coerceCursor(entry.value);
-      } else {
-        accumulator.tail = coerceCursor(entry.value);
-      }
+      tallyByKey.set(derived.key, tallyResult.value);
     }
   } catch (e: unknown) {
-    const error = e instanceof Error ? e.message : String(e);
-
-    return err(`Failed to scan the workflow database: ${error}`);
+    return err(`Failed to scan the workflow database: ${errorMessage(e)}`);
   }
 
-  const inspectionList: BoxInspection[] = [...kvList];
-
-  for (const [key, accumulator] of fifoMap) {
-    inspectionList.push({
-      key,
-      strategy: 'lmdb-fifo',
-      entryCount: accumulator.entryCount,
-      valueSizeBytes: accumulator.valueSizeBytes,
-      valueSizeMaxBytes: accumulator.valueSizeMaxBytes,
-      fifo: {
-        head: accumulator.head,
-        tail: accumulator.tail,
-        depth: accumulator.depth,
-        ringIndexMax: accumulator.ringIndexMax,
-      },
-      queueDepth: accumulator.depth,
-    });
-  }
-
-  inspectionList.sort((left, right) =>
+  const fifoList = [...tallyByKey].map(([key, tally]) => inspectFifo(key, tally));
+  const inspectionList = [...kvList, ...fifoList].sort((left, right) =>
     left.key === right.key
       ? left.strategy.localeCompare(right.strategy)
       : left.key.localeCompare(right.key),
